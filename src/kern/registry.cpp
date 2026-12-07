@@ -2,10 +2,13 @@
 #include "arch/arch_hooks.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <format>
+#include <functional>
 #include <map>
 #include <set>
+#include <string_view>
 #include <tuple>
 
 #include "core/error.h"
@@ -15,46 +18,107 @@
 
 namespace vx::kern {
 
+namespace {
+
+using FeatureAlias = std::pair<std::string_view, std::string_view>;
+
+inline constexpr std::array<FeatureAlias, 72> kFeatureAliases{{
+    {"cpu_act_q8", "cpu-act-q8"},
+    {"gdn_fp16", "gdn-fp16"},
+    {"h6-combine-u", "h6_combine_u"},
+    {"hc-combine-u", "h6_combine_u"},
+    {"hc-q8", "hc_q8"},
+    {"hc-up-m6", "hc_up_m6"},
+    {"hc3-int8", "hc3"},
+    {"hc3_expert", "hc3"},
+    {"hc3_int8", "hc3"},
+    {"hc_combine_u", "h6_combine_u"},
+    {"kv-fp16", "kv_fp16"},
+    {"kv-int8", "kv_int8"},
+    {"kv-k32", "kv_k32"},
+    {"kv-v32", "kv_v32"},
+    {"l1_relax_g", "l1-relax-g"},
+    {"l1_relax_wave", "l1-relax-wave"},
+    {"late_join", "late-join"},
+    {"layer_topk", "p3-layer-topk"},
+    {"mass_k", "mass-k"},
+    {"moe_cpu_act", "cpu-act-q8"},
+    {"mtp3_runner_up", "mtp3-runner-up"},
+    {"p1_cache_route", "p1-cache-route"},
+    {"p2_down_sparse", "p2-down-sparse"},
+    {"p3_layer_topk", "p3-layer-topk"},
+    {"pf-f32-tc", "pf_f32_tc"},
+    {"pf-far", "pf_far"},
+    {"pf-gdn-gch", "pf_gdn_gch"},
+    {"pf-hi", "pf_hi"},
+    {"prose_v2_tier", "prose-v2-tier"},
+    {"q2_live_diag", "q2-live-diag"},
+    {"q2_live_r7", "q2-live-r7"},
+    {"q2_live_r8", "q2-live-r8"},
+    {"q2_live_spec", "q2-live-spec"},
+    {"q2_skip_r7", "q2-skip-r7"},
+    {"q2_skip_r8", "q2-skip-r8"},
+    {"s3_cache_route", "p1-cache-route"},
+    {"s3_cpu_act_q8", "cpu-act-q8"},
+    {"s3_down_sparse", "p2-down-sparse"},
+    {"s3_late_join", "late-join"},
+    {"s3_layer_topk", "p3-layer-topk"},
+    {"s3_mass_k", "mass-k"},
+    {"s3_q2_live_diag", "q2-live-diag"},
+    {"s3_q2_live_r7", "q2-live-r7"},
+    {"s3_q2_live_r8", "q2-live-r8"},
+    {"s3_q2_live_spec", "q2-live-spec"},
+    {"s3_q2_skip", "q2-skip-r8"},
+    {"s3_q2_skip_r7", "q2-skip-r7"},
+    {"s3_tail_defer", "tail-defer"},
+    {"s3_tail_depth", "tail-depth"},
+    {"s3_tail_depth_r6", "tail-depth-r6"},
+    {"s3_tail_skip", "tail-skip-r7"},
+    {"s3_tail_skip_aggr", "tail-skip-aggr"},
+    {"s3_tail_vram", "tail-vram"},
+    {"s3_tier_window_tail", "tier-window-tail"},
+    {"s3_union_cap", "union-cap"},
+    {"s5-window-tail", "tier-window-tail"},
+    {"spec_gdn_fp16", "gdn-fp16"},
+    {"spec_l1_relax_g", "l1-relax-g"},
+    {"spec_l1_relax_wave", "l1-relax-wave"},
+    {"spec_mtp3_runner_up", "mtp3-runner-up"},
+    {"spec_prose_v2_tier", "prose-v2-tier"},
+    {"spec_relax", "relax"},
+    {"tail-skip-r8", "tail-skip-r7"},
+    {"tail_defer", "tail-defer"},
+    {"tail_depth", "tail-depth"},
+    {"tail_depth_r6", "tail-depth-r6"},
+    {"tail_skip_aggr", "tail-skip-aggr"},
+    {"tail_skip_r7", "tail-skip-r7"},
+    {"tail_skip_r8", "tail-skip-r7"},
+    {"tail_vram", "tail-vram"},
+    {"tier_window_tail", "tier-window-tail"},
+    {"union_cap", "union-cap"},
+}};
+
+constexpr bool feature_alias_table_valid() noexcept {
+  for (size_t i = 0; i < kFeatureAliases.size(); ++i) {
+    if (kFeatureAliases[i].first.empty() || kFeatureAliases[i].second.empty()) return false;
+    if (i > 0 && !(kFeatureAliases[i - 1].first < kFeatureAliases[i].first)) return false;
+  }
+  return true;
+}
+
+static_assert(feature_alias_table_valid(), "kFeatureAliases must be strictly ascending with non-empty keys and targets");
+
+constexpr std::string_view canonical_feature_view(std::string_view raw) noexcept {
+  const auto it = std::lower_bound(
+      kFeatureAliases.begin(), kFeatureAliases.end(), raw,
+      [](const FeatureAlias& entry, std::string_view key) noexcept { return entry.first < key; });
+  if (it != kFeatureAliases.end() && it->first == raw) return it->second;
+  return raw;
+}
+
+}  // namespace
+
 std::string canonical_feature_name(std::string_view raw) {
-  if (raw == "kv-int8") return "kv_int8";
-  if (raw == "kv-k32") return "kv_k32";
-  if (raw == "kv-fp16") return "kv_fp16";
-  if (raw == "kv-v32") return "kv_v32";
-  if (raw == "hc-q8") return "hc_q8";
-  if (raw == "hc3-int8" || raw == "hc3_int8" || raw == "hc3_expert") return "hc3";
-  if (raw == "spec_relax") return "relax";
-  if (raw == "gdn_fp16" || raw == "spec_gdn_fp16") return "gdn-fp16";
-  if (raw == "l1_relax_g" || raw == "spec_l1_relax_g") return "l1-relax-g";
-  if (raw == "l1_relax_wave" || raw == "spec_l1_relax_wave") return "l1-relax-wave";
-  if (raw == "mtp3_runner_up" || raw == "spec_mtp3_runner_up") return "mtp3-runner-up";
-  if (raw == "prose_v2_tier" || raw == "spec_prose_v2_tier") return "prose-v2-tier";
-  if (raw == "h6-combine-u" || raw == "hc_combine_u" || raw == "hc-combine-u") return "h6_combine_u";
-  if (raw == "hc-up-m6") return "hc_up_m6";
-  if (raw == "pf-hi") return "pf_hi";
-  if (raw == "pf-far") return "pf_far";
-  if (raw == "pf-gdn-gch") return "pf_gdn_gch";
-  if (raw == "pf-f32-tc") return "pf_f32_tc";
-  if (raw == "s3_tier_window_tail" || raw == "s5-window-tail" || raw == "tier_window_tail") return "tier-window-tail";
-  if (raw == "s3_tail_vram" || raw == "tail_vram") return "tail-vram";
-  if (raw == "s3_tail_depth" || raw == "tail_depth") return "tail-depth";
-  if (raw == "s3_tail_depth_r6" || raw == "tail_depth_r6") return "tail-depth-r6";
-  if (raw == "q2_live_spec" || raw == "s3_q2_live_spec") return "q2-live-spec";
-  if (raw == "q2_live_r7" || raw == "s3_q2_live_r7") return "q2-live-r7";
-  if (raw == "q2_live_r8" || raw == "s3_q2_live_r8") return "q2-live-r8";
-  if (raw == "q2_live_diag" || raw == "s3_q2_live_diag") return "q2-live-diag";
-  if (raw == "s3_layer_topk" || raw == "p3_layer_topk" || raw == "layer_topk") return "p3-layer-topk";
-  if (raw == "s3_cpu_act_q8" || raw == "cpu_act_q8" || raw == "moe_cpu_act") return "cpu-act-q8";
-  if (raw == "s3_q2_skip" || raw == "q2_skip_r8") return "q2-skip-r8";
-  if (raw == "s3_q2_skip_r7" || raw == "q2_skip_r7") return "q2-skip-r7";
-  if (raw == "s3_cache_route" || raw == "p1_cache_route") return "p1-cache-route";
-  if (raw == "s3_down_sparse" || raw == "p2_down_sparse") return "p2-down-sparse";
-  if (raw == "s3_union_cap" || raw == "union_cap") return "union-cap";
-  if (raw == "s3_mass_k" || raw == "mass_k") return "mass-k";
-  if (raw == "s3_late_join" || raw == "late_join") return "late-join";
-  if (raw == "s3_tail_defer" || raw == "tail_defer") return "tail-defer";
-  if (raw == "s3_tail_skip_aggr" || raw == "tail_skip_aggr") return "tail-skip-aggr";
-  if (raw == "s3_tail_skip" || raw == "tail_skip_r7" || raw == "tail-skip-r8" || raw == "tail_skip_r8") return "tail-skip-r7";
-  return std::string(raw);
+  return std::string(canonical_feature_view(raw));
 }
 
 namespace {
@@ -139,16 +203,60 @@ std::string_view trim_selection_token(std::string_view sv) noexcept {
   while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
   return sv;
 }
+
+bool matches_op_impl(std::string_view sv, std::string_view op, std::string_view impl) noexcept {
+  return sv.size() == op.size() + 1 + impl.size() &&
+         sv.substr(0, op.size()) == op &&
+         sv[op.size()] == '/' &&
+         sv.substr(op.size() + 1) == impl;
+}
+
+bool format_matches_name(uint32_t f, std::string_view name) {
+  if (f == kAnyFormat) return name == "any";
+  if ((f & 0xffff0000u) == kKvTag) {
+    const std::string_view kn = ggml_type_name((f >> 8) & 0xffu);
+    const std::string_view vn = ggml_type_name(f & 0xffu);
+    return name.size() == 2 + kn.size() + 3 + vn.size() &&
+           name.substr(0, 2) == "K " &&
+           name.substr(2, kn.size()) == kn &&
+           name.substr(2 + kn.size(), 3) == "/V " &&
+           name.substr(2 + kn.size() + 3) == vn;
+  }
+  return name == ggml_type_name(f);
+}
+
+bool op_impl_disabled(const Selection& s, std::string_view op, std::string_view impl, uint32_t format) {
+  for (const std::string& raw_d : s.disable) {  // "op/impl", "*/impl" (a whole family), "op/*", "op", "feature", or "op/impl@FMT" (one format)
+    const std::string_view d = trim_selection_token(raw_d);
+    if (d.empty()) continue;
+    if (!op.empty()) {
+      if (d == op) return true;
+      if (d.size() == op.size() + 2 && d.substr(0, op.size()) == op && d.substr(op.size()) == "/*") return true;
+    }
+    if (!impl.empty()) {
+      if (d.size() == impl.size() + 2 && d.substr(0, 2) == "*/" && d.substr(2) == impl) return true;
+      if (!op.empty()) {
+        if (matches_op_impl(d, op, impl)) return true;
+        const size_t at = d.find('@');
+        if (at != std::string_view::npos && matches_op_impl(d.substr(0, at), op, impl) &&
+            format_matches_name(format, d.substr(at + 1))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 }  // namespace
 
 bool Selection::has_opt_in(std::string_view feat) const {
   const std::string_view tf = trim_selection_token(feat);
   if (tf.empty()) return false;
-  const std::string cf = canonical_feature_name(tf);
+  const std::string_view cf = canonical_feature_view(tf);
   for (const std::string& raw : opt_in) {
     const std::string_view s = trim_selection_token(raw);
     if (s.empty()) continue;
-    if (s == "all" || s == "*" || canonical_feature_name(s) == cf) return true;
+    if (s == "all" || s == "*" || canonical_feature_view(s) == cf) return true;
   }
   return false;
 }
@@ -156,12 +264,12 @@ bool Selection::has_opt_in(std::string_view feat) const {
 bool Selection::has_disable(std::string_view feat, bool include_wildcards) const {
   const std::string_view tf = trim_selection_token(feat);
   if (tf.empty()) return false;
-  const std::string cf = canonical_feature_name(tf);
+  const std::string_view cf = canonical_feature_view(tf);
   for (const std::string& raw : disable) {
     const std::string_view d = trim_selection_token(raw);
     if (d.empty()) continue;
     if (include_wildcards && cf != "kv_fp16" && (d == "all" || d == "*")) return true;
-    if (d == tf || (!cf.empty() && canonical_feature_name(d) == cf)) return true;
+    if (d == tf || (!cf.empty() && canonical_feature_view(d) == cf)) return true;
   }
   return false;
 }
@@ -174,14 +282,7 @@ bool Entry::allowed(const Selection& s, int rows) const {
     if (s.has_disable(feature) || (feature == "tail-depth-r6" && s.has_disable("tail-depth", false)))
       return false;
   }
-  for (const std::string& raw_d : s.disable) {  // "op/impl", "*/impl" (a whole family), "op/*", "op", "feature", or "op/impl@FMT" (one format)
-    const std::string_view d = trim_selection_token(raw_d);
-    if (d == op + "/" + impl || d == "*/" + impl || d == op + "/*" || d == op) return false;
-    const size_t at = d.find('@');
-    if (at != std::string_view::npos && d.substr(0, at) == op + "/" + impl &&
-        d.substr(at + 1) == fmt_name(format))
-      return false;
-  }
+  if (op_impl_disabled(s, op, impl, format)) return false;
   switch (grade(rows)) {
     case Precision::Unverified: return s.verify;  // only a reference-check run uses an unchecked entry
     case Precision::Exact: return true;
@@ -216,14 +317,7 @@ bool Entry::compat_allowed(const Selection& s, int rows) const {
     if (s.has_disable(feature) || (feature == "tail-depth-r6" && s.has_disable("tail-depth", false)))
       return false;
   }
-  for (const std::string& raw_d : s.disable) {
-    const std::string_view d = trim_selection_token(raw_d);
-    if (d == op + "/" + impl || d == "*/" + impl || d == op + "/*" || d == op) return false;
-    const size_t at = d.find('@');
-    if (at != std::string_view::npos && d.substr(0, at) == op + "/" + impl &&
-        d.substr(at + 1) == fmt_name(format))
-      return false;
-  }
+  if (op_impl_disabled(s, op, impl, format)) return false;
   if (lossy == Lossy::Rejected) return false;
   if (feature.empty()) return true;
   const bool named = s.has_opt_in(feature);
@@ -1078,14 +1172,36 @@ const Registry& validation_registry() {
 }
 
 namespace {
+struct StringPairLess {
+  using is_transparent = void;
+  template <class A1, class A2, class B1, class B2>
+  bool operator()(const std::pair<A1, A2>& a, const std::pair<B1, B2>& b) const noexcept {
+    const std::string_view a1(a.first), b1(b.first);
+    if (a1 != b1) return a1 < b1;
+    return std::string_view(a.second) < std::string_view(b.second);
+  }
+};
+
+struct StringTripleLess {
+  using is_transparent = void;
+  template <class A1, class A2, class A3, class B1, class B2, class B3>
+  bool operator()(const std::tuple<A1, A2, A3>& a, const std::tuple<B1, B2, B3>& b) const noexcept {
+    const std::string_view a0(std::get<0>(a)), b0(std::get<0>(b));
+    if (a0 != b0) return a0 < b0;
+    const std::string_view a1(std::get<1>(a)), b1(std::get<1>(b));
+    if (a1 != b1) return a1 < b1;
+    return std::string_view(std::get<2>(a)) < std::string_view(std::get<2>(b));
+  }
+};
+
 struct ValidationCatalog {
-  std::set<std::string> features;
+  std::set<std::string, std::less<>> features;
   std::string features_csv;
-  std::set<std::string> ops;
-  std::set<std::string> impls;
-  std::set<std::pair<std::string, std::string>> op_impls;
-  std::set<std::tuple<std::string, std::string, std::string>> op_impl_fmts;
-  std::set<std::string> gguf_fmts;
+  std::set<std::string, std::less<>> ops;
+  std::set<std::string, std::less<>> impls;
+  std::set<std::pair<std::string, std::string>, StringPairLess> op_impls;
+  std::set<std::tuple<std::string, std::string, std::string>, StringTripleLess> op_impl_fmts;
+  std::set<std::string, std::less<>> gguf_fmts;
 };
 
 const ValidationCatalog& validation_catalog() {
@@ -1122,6 +1238,7 @@ std::vector<std::string> split_selection_csv(std::string_view csv, const char* f
     return {};
   }
   std::vector<std::string> out;
+  out.reserve(1u + static_cast<size_t>(std::count(csv.begin(), csv.end(), ',')));
   size_t pos = 0;
   for (;;) {
     const size_t comma = csv.find(',', pos);
@@ -1159,35 +1276,36 @@ void validate_selection_options(const Selection& sel) {
   for (const std::string& raw_tok : sel.opt_in) {
     const std::string_view tok = trim_selection_token(raw_tok);
     if (tok == "all" || tok == "*") continue;
-    if (tok.empty() || !cat.features.count(canonical_feature_name(tok))) {
+    if (tok.empty() || !cat.features.count(canonical_feature_view(tok))) {
       fail("unknown --opt-in feature '{}'; valid features: {}", raw_tok, cat.features_csv);
     }
   }
   for (const std::string& raw_tok : sel.disable) {
-    const std::string tok(trim_selection_token(raw_tok));
+    const std::string_view tok = trim_selection_token(raw_tok);
     if (tok == "none" || tok == "all" || tok == "*" || tok == "s3") continue;
-    if (!tok.empty() && cat.features.count(canonical_feature_name(tok))) continue;
+    if (!tok.empty() && cat.features.count(canonical_feature_view(tok))) continue;
     if (cat.ops.count(tok)) continue;
     bool ok = false;
     const size_t at = tok.find('@');
-    if (at == std::string::npos) {
+    if (at == std::string_view::npos) {
       const size_t slash = tok.find('/');
-      if (slash != std::string::npos && tok.find('/', slash + 1) == std::string::npos) {
-        const std::string lhs = tok.substr(0, slash);
-        const std::string rhs = tok.substr(slash + 1);
+      if (slash != std::string_view::npos && tok.find('/', slash + 1) == std::string_view::npos) {
+        const std::string_view lhs = tok.substr(0, slash);
+        const std::string_view rhs = tok.substr(slash + 1);
         if (lhs == "*" && cat.impls.count(rhs)) ok = true;
         else if (rhs == "*" && cat.ops.count(lhs)) ok = true;
-        else if (cat.op_impls.count({lhs, rhs})) ok = true;
+        else if (cat.op_impls.count(std::pair<std::string_view, std::string_view>{lhs, rhs})) ok = true;
       }
     } else {
-      const std::string lhs_pair = tok.substr(0, at);
-      const std::string fmt_part = tok.substr(at + 1);
+      const std::string_view lhs_pair = tok.substr(0, at);
+      const std::string_view fmt_part = tok.substr(at + 1);
       const size_t slash = lhs_pair.find('/');
-      if (!fmt_part.empty() && slash != std::string::npos && lhs_pair.find('/', slash + 1) == std::string::npos) {
-        const std::string op_part = lhs_pair.substr(0, slash);
-        const std::string impl_part = lhs_pair.substr(slash + 1);
-        if (cat.op_impls.count({op_part, impl_part}) &&
-            (cat.op_impl_fmts.count({op_part, impl_part, fmt_part}) || cat.gguf_fmts.count(fmt_part))) {
+      if (!fmt_part.empty() && slash != std::string_view::npos && lhs_pair.find('/', slash + 1) == std::string_view::npos) {
+        const std::string_view op_part = lhs_pair.substr(0, slash);
+        const std::string_view impl_part = lhs_pair.substr(slash + 1);
+        if (cat.op_impls.count(std::pair<std::string_view, std::string_view>{op_part, impl_part}) &&
+            (cat.op_impl_fmts.count(std::tuple<std::string_view, std::string_view, std::string_view>{op_part, impl_part, fmt_part}) ||
+             cat.gguf_fmts.count(fmt_part))) {
           ok = true;
         }
       }
