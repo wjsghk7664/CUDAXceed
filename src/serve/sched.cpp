@@ -67,6 +67,7 @@ struct Scheduler::Req {
   spec::ProseState prose;         // per-request prose / structured-output state
   std::vector<int32_t> hist;      // every token in the slot (prompt + fed generated tokens), for parking
   int generated = 0;
+  int cache_skips = 0;
   uint64_t last_served = 0;
   bool shared_needed = false;     // snapshot the shared prefix when the prefill reaches it
   PrefillPath prefill_path = PrefillPath::Existing;
@@ -314,6 +315,7 @@ SchedStats Scheduler::stats() const {
     out.stagger_probes += ps.stagger_probes;
     out.radix_hits += ps.radix_hits;
     out.radix_nodes += ps.radix_nodes;
+    out.cache_sched_reorders += ps.cache_sched_reorders;
   }
   return out;
 }
@@ -1094,6 +1096,23 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
   return best;
 }
 
+size_t Scheduler::radix_lcp_len(const std::vector<int32_t>& prompt) const {
+  std::lock_guard lk(radix_mu_);
+  if (!radix_on_ || !radix_root_ || static_cast<int>(prompt.size()) < c_.min_reuse_tokens) return 0;
+  const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
+  const RadixNode* cur = radix_root_.get();
+  size_t off = 0;
+  while (off + pt <= prompt.size()) {
+    std::vector<int32_t> chunk(prompt.begin() + static_cast<std::ptrdiff_t>(off),
+                               prompt.begin() + static_cast<std::ptrdiff_t>(off + pt));
+    auto it = cur->page_children.find(chunk);
+    if (it == cur->page_children.end()) break;
+    cur = it->second.get();
+    off += pt;
+  }
+  return (off < prompt.size() && static_cast<int>(off) >= c_.min_reuse_tokens) ? off : 0;
+}
+
 bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, PrefillPath path,
                              const std::vector<float>& logits, bool shared) {
   if (backend_faulted_) return false;
@@ -1231,9 +1250,55 @@ void Scheduler::trim_cache() {
       if (lru == cache_.size() || (e.shared < cache_[lru].shared) || (e.shared == cache_[lru].shared && e.last < cache_[lru].last)) lru = i;
     }
     if (lru == cache_.size()) return;
+    if (too_many_parked && radix_on_ && cache_[lru].snap < 0 &&
+        static_cast<int>(cache_[lru].tokens.size()) >= c_.min_reuse_tokens) {
+      (void)radix_insert(cache_[lru].tokens, cache_[lru].slot, cache_[lru].prefill_path,
+                         cache_[lru].logits, cache_[lru].shared);
+      if (backend_faulted_) return;
+    }
     drop_cached(lru);
     if (backend_faulted_) return;
   }
+}
+
+PrefillPath Scheduler::effective_prefill_path(const Req& r) const {
+  if (r.prefill_path != PrefillPath::Auto) return r.prefill_path;
+  const int cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
+  return (c_.reproducible && cap > 0 && c_.prefill_chunk_min == cap &&
+          cap == b_.info().measured_short_prefill_cap)
+             ? PrefillPath::CertainChain
+             : PrefillPath::Existing;
+}
+
+size_t Scheduler::cache_match_len(const Req& r, bool* parked_hit, PrefixId* radix_pid) const {
+  if (parked_hit) *parked_hit = false;
+  if (radix_pid) *radix_pid = -1;
+  if (!r.g.reuse || static_cast<int>(r.g.prompt.size()) < c_.min_reuse_tokens) return 0;
+  const PrefillPath path = effective_prefill_path(r);
+  size_t best_len = 0;
+  bool best_parked = false;
+  for (const Cached& e : cache_) {
+    if (e.prefill_path != path) continue;
+    if (static_cast<int>(e.tokens.size()) < c_.min_reuse_tokens || !is_prefix(e.tokens, r.g.prompt)) continue;
+    if (e.tokens.size() == r.g.prompt.size() && e.logits.empty()) continue;
+    const bool is_p = (e.slot >= 0);
+    if (e.tokens.size() > best_len || (e.tokens.size() == best_len && is_p && !best_parked)) {
+      best_len = e.tokens.size();
+      best_parked = is_p;
+    }
+  }
+  if (radix_on_) {
+    std::lock_guard lk(radix_mu_);
+    size_t rx_len = 0;
+    RadixNode* rn = radix_match(r.g.prompt, path, &rx_len);
+    if (rn && (rx_len > best_len || (rx_len == best_len && !best_parked))) {
+      best_len = rx_len;
+      best_parked = false;
+      if (radix_pid) *radix_pid = rn->prefix_id;
+    }
+  }
+  if (parked_hit) *parked_hit = best_parked;
+  return best_len;
 }
 
 void Scheduler::lookup_reuse(Req& r) {
@@ -1391,6 +1456,10 @@ void Scheduler::lookup_reuse(Req& r) {
       if (q.get() != &r) check_lcp(q->g.prompt);
     for (const auto& a : active_)
       if (a.get() != &r) check_lcp(a->g.prompt);
+    if (radix_on_) {
+      const size_t rx_lcp = radix_lcp_len(p);
+      if (rx_lcp > r.fed && rx_lcp > best_lcp) best_lcp = rx_lcp;
+    }
     if (radix_on_ && best_lcp > 0) {
       const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
       const size_t page_lcp = (best_lcp / pt) * pt;
@@ -1474,7 +1543,10 @@ void Scheduler::admit() {
   }
   if (b_.has_inflight_overlap() || any_lane_busy()) return;  // drain in-flight L1 PW / async PP lanes before slot/snapshot ops
   admit_blocked_ = false;
-  std::stable_sort(queue_.begin(), queue_.end(), [](const auto& a, const auto& b) { return a->g.priority > b->g.priority; });
+  std::stable_sort(queue_.begin(), queue_.end(), [](const auto& a, const auto& b) {
+    if (a->g.priority != b->g.priority) return a->g.priority > b->g.priority;
+    return a->id < b->id;
+  });
   auto calc_reserved_active_pages = [&]() -> int {
     if (b_.kv_total_pages() < 0) return 0;
     int res_p = 0;
@@ -1489,7 +1561,33 @@ void Scheduler::admit() {
     }
     return res_p;
   };
-  for (size_t qi = 0; qi < queue_.size() && static_cast<int>(active_.size()) < c_.max_active;) {
+  auto is_aged = [&](const Req& q) -> bool {
+    return (c_.cache_sched_max_skips > 0 && q.cache_skips >= c_.cache_sched_max_skips) ||
+           (c_.cache_sched_max_wait_ms > 0.0 && ms_between(q.t_submit, now) >= c_.cache_sched_max_wait_ms);
+  };
+  auto pick_candidate = [&]() -> size_t {
+    if (!c_.cache_aware_sched || c_.reproducible || queue_.size() <= 1 || is_aged(*queue_[0])) return 0;
+    const int top_prio = queue_[0]->g.priority;
+    const size_t scan_lim = std::min<size_t>(queue_.size(), 128);
+    size_t best_qi = 0;
+    bool best_parked = false;
+    size_t best_len = cache_match_len(*queue_[0], &best_parked);
+    for (size_t i = 1; i < scan_lim; ++i) {
+      const Req& q = *queue_[i];
+      if (q.g.priority != top_prio) break;
+      if (is_aged(q)) return i;
+      bool parked = false;
+      const size_t len = cache_match_len(q, &parked);
+      if (len > best_len || (len == best_len && parked && !best_parked)) {
+        best_qi = i;
+        best_len = len;
+        best_parked = parked;
+      }
+    }
+    return best_qi;
+  };
+  while (!queue_.empty() && static_cast<int>(active_.size()) < c_.max_active) {
+    const size_t qi = pick_candidate();
     Req& r = *queue_[qi];
     if (safe_cancelled(r.g.sink.get())) {
       finish(r, Finish::Cancel);
@@ -1507,6 +1605,7 @@ void Scheduler::admit() {
       queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
       continue;
     }
+    r.prefill_path = effective_prefill_path(r);
     const int total_kv_pages = b_.kv_total_pages();
     if (total_kv_pages >= 0) {
       const int total_req_pages = static_cast<int>(pages_for_len(r.g.prompt.size()));
@@ -1516,36 +1615,57 @@ void Scheduler::admit() {
         queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
         continue;
       }
-      const bool has_parked_prefix = r.g.reuse && std::any_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
-        return e.slot >= 0 && static_cast<int>(e.tokens.size()) >= c_.min_reuse_tokens && is_prefix(e.tokens, r.g.prompt);
-      });
+      PrefixId pin_pid = -1;
+      bool has_parked_prefix = false;
+      const size_t est_match = r.g.reuse ? cache_match_len(r, &has_parked_prefix, &pin_pid) : 0;
       if (!has_parked_prefix) {
-        const size_t first_slice = std::min(r.g.prompt.size(), static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
-        const int need_admit_pages = std::max(1, static_cast<int>(pages_for_len(first_slice)));
-        int total_need_pages = calc_reserved_active_pages() + need_admit_pages;
-        const int free_pages = ensure_free_kv_pages(total_need_pages);
-        if (backend_faulted_) break;
-        total_need_pages = calc_reserved_active_pages() + need_admit_pages;
-        if (free_pages >= 0 && free_pages < total_need_pages) {
-          if (!active_.empty()) {
-            admit_blocked_ = true;
-            break;  // active requests hold KV pages: keep queued requests waiting
+        const size_t rem_prompt = est_match < r.g.prompt.size() ? (r.g.prompt.size() - est_match) : 0;
+        const size_t first_slice = std::min(rem_prompt, static_cast<size_t>(std::max(1, c_.prefill_chunk_min)));
+        int need_admit_pages = 0;
+        if (rem_prompt > 0) {
+          const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
+          need_admit_pages = (est_match > 0)
+                                 ? (pages_for_growth(est_match, first_slice) + ((est_match % pt) != 0 ? 1 : 0))
+                                 : std::max(1, static_cast<int>(pages_for_len(first_slice)));
+        }
+        if (need_admit_pages > 0) {
+          int total_need_pages = calc_reserved_active_pages() + need_admit_pages;
+          int free_pages = -1;
+          {
+            struct PinGuard {
+              std::recursive_mutex& mu;
+              PrefixId& pin;
+              ~PinGuard() {
+                std::lock_guard lk(mu);
+                pin = -1;
+              }
+            } pin_guard{radix_mu_, pinned_prefix_id_};
+            if (pin_pid >= 0) {
+              std::lock_guard lk(radix_mu_);
+              pinned_prefix_id_ = pin_pid;
+            }
+            free_pages = ensure_free_kv_pages(total_need_pages);
           }
-          finish(r, Finish::Error, std::format("KV page pool exhausted ({} free pages, need {})", free_pages, need_admit_pages), 503);
-          queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
-          continue;
+          if (backend_faulted_) break;
+          total_need_pages = calc_reserved_active_pages() + need_admit_pages;
+          if (free_pages >= 0 && free_pages < total_need_pages && pin_pid >= 0 && active_.empty()) {
+            free_pages = ensure_free_kv_pages(total_need_pages);
+            if (backend_faulted_) break;
+            total_need_pages = calc_reserved_active_pages() + need_admit_pages;
+          }
+          if (free_pages >= 0 && free_pages < total_need_pages) {
+            if (!active_.empty()) {
+              admit_blocked_ = true;
+              break;  // active requests hold KV pages: keep queued requests waiting
+            }
+            finish(r, Finish::Error, std::format("KV page pool exhausted ({} free pages, need {})", free_pages, need_admit_pages), 503);
+            queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
+            continue;
+          }
         }
       }
     }
     if (r.g.draft_nodes < 0) r.g.draft_nodes = c_.policy.max_nodes;
-    if (r.prefill_path == PrefillPath::Auto) {
-      // Fix the producer once at admission, after wake and before cache lookup.
-      // A measured cap is one validated configuration, not a crossover for adaptive calls or bulk inputs.
-      const int cap = c_.prefill_chunk_max > 0 ? c_.prefill_chunk_max : b_.info().prefill_rows;
-      r.prefill_path = c_.reproducible && cap > 0 && c_.prefill_chunk_min == cap &&
-                               cap == b_.info().measured_short_prefill_cap
-                           ? PrefillPath::CertainChain : PrefillPath::Existing;
-    }
     lookup_reuse(r);
     if (backend_faulted_) {
       r.slot = -1;
@@ -1574,6 +1694,19 @@ void Scheduler::admit() {
             sample_first(r, lg);
             break;
           }
+      }
+    }
+    if (qi > 0) {
+      bool reordered = false;
+      for (size_t j = 0; j < qi; ++j) {
+        if (queue_[j]->g.priority == r.g.priority && queue_[j]->id < r.id) {
+          ++queue_[j]->cache_skips;
+          reordered = true;
+        }
+      }
+      if (reordered) {
+        std::lock_guard lk(stat_mu_);
+        st_.cache_sched_reorders++;
       }
     }
     active_.push_back(std::move(queue_[qi]));
@@ -1748,18 +1881,24 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
       latch_if_device_fault(e);
     }
   }
-  const bool park = !backend_faulted_ && !b_.has_inflight_overlap() &&
-                    (f == Finish::Stop || f == Finish::Length) && r.g.reuse && c_.park_slots > 0 &&
-                    static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
-                    static_cast<int>(r.hist.size()) == slot_pos;
+  const bool can_reuse_done = !backend_faulted_ && !b_.has_inflight_overlap() &&
+                              (f == Finish::Stop || f == Finish::Length) && r.g.reuse &&
+                              static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
+                              static_cast<int>(r.hist.size()) == slot_pos;
+  const bool park = can_reuse_done && c_.park_slots > 0;
   if (park) {
     cache_.push_back(Cached{std::move(r.hist), -1, r.slot, false, {}, ++clock_, r.prefill_path});
     trim_cache();
-  } else if (!backend_faulted_) {
-    try {
-      b_.close(r.slot);
-    } catch (const std::exception& e) {
-      latch_if_device_fault(e);
+  } else {
+    if (can_reuse_done && radix_on_ && r.hist.size() > r.g.prompt.size()) {
+      (void)radix_insert(r.hist, r.slot, r.prefill_path);
+    }
+    if (!backend_faulted_) {
+      try {
+        b_.close(r.slot);
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+      }
     }
   }
   r.slot = -1;

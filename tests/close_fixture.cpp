@@ -138,6 +138,7 @@ bool matches_gbnf(const std::string& gsrc, const std::string& wire) {
 void run_phases_22_25();
 void run_phases_26_28();
 void run_phase_29();
+void run_phase_30();
 }  // namespace
 
 int main() try {
@@ -4637,6 +4638,7 @@ int main() try {
             run_phases_22_25();
             run_phases_26_28();
             run_phase_29();
+            run_phase_30();
           }
         }
       }
@@ -6384,5 +6386,129 @@ void run_phase_29() {
       check(matches_gbnf(g_bs, "\"\\b\""));
     }
   }
+}
+
+void run_phase_30() {
+  // Phase 30: Cache-aware LPM admission scheduling + pinning-aware Radix KV reuse vs FIFO baseline, and aging bound
+  struct GatedMockBackend final : vx::serve::Backend {
+    std::unique_ptr<vx::serve::Backend> inner;
+    std::atomic<bool> hold_decode{false};
+    std::atomic<int> decode_calls{0};
+    std::mutex ord_mu;
+    std::vector<int32_t> prefill_tags;
+    explicit GatedMockBackend(const vx::serve::MockConfig& mc) : inner(vx::serve::make_mock_backend(mc)) {}
+    const vx::serve::BackendInfo& info() const override { return inner->info(); }
+    int open() override { return inner->open(); }
+    void close(int s) override { inner->close(s); }
+    int position(int s) const override { return inner->position(s); }
+    void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+      { std::lock_guard lk(ord_mu); for (const auto& it : items) if (!it.tokens.empty()) prefill_tags.push_back(it.tokens.back()); }
+      inner->prefill(items);
+    }
+    void decode(std::vector<vx::serve::DecodeItem>& items) override {
+      decode_calls.fetch_add(1);
+      while (hold_decode.load()) std::this_thread::yield();
+      inner->decode(items);
+    }
+    vx::serve::PrefixId save_prefix(int s) override { return inner->save_prefix(s); }
+    bool restore_prefix(vx::serve::PrefixId id, int s) override { return inner->restore_prefix(id, s); }
+    void drop_prefix(vx::serve::PrefixId id) override { inner->drop_prefix(id); }
+    int prefix_position(vx::serve::PrefixId id) const override { return inner->prefix_position(id); }
+    uint64_t prefix_host_bytes(vx::serve::PrefixId id) const override { return inner->prefix_host_bytes(id); }
+    void set_kv_evict_callback(std::function<int(int)> cb) override { inner->set_kv_evict_callback(std::move(cb)); }
+    int kv_free_pages() const override { return inner->kv_free_pages(); }
+    int kv_total_pages() const override { return inner->kv_total_pages(); }
+    int kv_pages_needed(int s, size_t c, size_t a) const override { return inner->kv_pages_needed(s, c, a); }
+    vx::serve::BackendStats stats() const override { return inner->stats(); }
+  };
+
+  auto make_prompt = [](int32_t base, size_t len, int32_t tail = -1) {
+    std::vector<int32_t> p(len);
+    for (size_t i = 0; i < len; ++i) p[i] = base + static_cast<int32_t>(i % 17);
+    if (tail >= 0 && !p.empty()) p.back() = tail;
+    return p;
+  };
+  struct RunRes { uint64_t pf, reused; int hits; };
+  auto run_interleaved = [&](bool cache_aware) -> RunRes {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 256; mc.eos = {255}; mc.max_slots = 4; mc.max_context = 2048;
+    mc.max_rows = 8; mc.page_tokens = 16; mc.kv_pool_pages = 21;
+    GatedMockBackend gb(mc);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 3; sc.park_slots = 0; sc.max_snapshots = 0; sc.max_radix_nodes = 8;
+    sc.mix.mode = vx::gpu::MixPolicy::Mode::Separate;
+    sc.min_reuse_tokens = 16; sc.cache_aware_sched = cache_aware; sc.cache_sched_max_skips = 4;
+    vx::serve::Scheduler sched(gb, sc);
+    for (int s = 0; s < 3; ++s) {
+      auto sk = std::make_shared<WaitSink>();
+      vx::serve::GenRequest r; r.prompt = make_prompt(20 + s * 20, 96); r.max_tokens = 1; r.reuse = true; r.sink = sk;
+      sched.submit(std::move(r)); sk->wait(); check(sk->fin == vx::serve::Finish::Length);
+    }
+    gb.hold_decode.store(true); gb.decode_calls.store(0);
+    auto blk = std::make_shared<WaitSink>();
+    vx::serve::GenRequest br; br.prompt = make_prompt(150, 16); br.max_tokens = 2; br.reuse = false; br.sink = blk;
+    sched.submit(std::move(br));
+    while (gb.decode_calls.load() < 1) std::this_thread::yield();
+    std::vector<std::shared_ptr<WaitSink>> cold(3), hot(3);
+    for (int i = 0; i < 3; ++i) {
+      cold[static_cast<size_t>(i)] = std::make_shared<WaitSink>();
+      vx::serve::GenRequest c; c.prompt = make_prompt(180 + i * 20, 88); c.max_tokens = 4; c.reuse = false; c.sink = cold[static_cast<size_t>(i)];
+      sched.submit(std::move(c));
+    }
+    for (int i = 0; i < 3; ++i) {
+      hot[static_cast<size_t>(i)] = std::make_shared<WaitSink>();
+      vx::serve::GenRequest h; h.prompt = make_prompt(20 + i * 20, 96);
+      h.prompt.insert(h.prompt.end(), {10, 11, 12, 13}); h.max_tokens = 1; h.reuse = true; h.sink = hot[static_cast<size_t>(i)];
+      sched.submit(std::move(h));
+    }
+    gb.hold_decode.store(false); blk->wait(); check(blk->fin == vx::serve::Finish::Length);
+    uint64_t burst_pf = 0, burst_reused = 0; int hits = 0;
+    for (auto& sk : cold) { sk->wait(); check(sk->fin == vx::serve::Finish::Length); burst_pf += static_cast<uint64_t>(sk->usage.prompt - sk->usage.reused); }
+    for (auto& sk : hot) {
+      sk->wait(); check(sk->fin == vx::serve::Finish::Length);
+      burst_pf += static_cast<uint64_t>(sk->usage.prompt - sk->usage.reused);
+      burst_reused += static_cast<uint64_t>(sk->usage.reused);
+      if (sk->usage.reused >= 96) ++hits;
+    }
+    check(!sched.backend_faulted()); sched.stop();
+    return {burst_pf, burst_reused, hits};
+  };
+  const auto [base_pf, base_reused, base_hits] = run_interleaved(false);
+  const auto [opt_pf, opt_reused, opt_hits] = run_interleaved(true);
+  std::cout << "cache-aware LPM sched: baseline_prefill=" << base_pf << " reused=" << base_reused << " hits=" << base_hits
+            << "/3 | opt_prefill=" << opt_pf << " reused=" << opt_reused << " hits=" << opt_hits << "/3\n";
+  check(base_hits == 0 && opt_hits == 3 && opt_reused >= 288 && opt_pf * 100 <= base_pf * 80);
+
+  vx::serve::MockConfig amc; amc.n_vocab = 256; amc.eos = {255}; amc.max_slots = 4; amc.max_context = 1024;
+  amc.max_rows = 8; amc.page_tokens = 16; amc.kv_pool_pages = 16;
+  GatedMockBackend agb(amc);
+  vx::serve::SchedConfig asc; asc.max_active = 1; asc.park_slots = 0; asc.max_snapshots = 0;
+  asc.min_reuse_tokens = 16; asc.cache_aware_sched = true; asc.cache_sched_max_skips = 2; asc.cache_sched_max_wait_ms = 60000.0;
+  vx::serve::Scheduler asched(agb, asc);
+  auto as_prime = std::make_shared<WaitSink>();
+  vx::serve::GenRequest ap; ap.prompt = make_prompt(30, 32); ap.max_tokens = 1; ap.reuse = true; ap.sink = as_prime;
+  asched.submit(std::move(ap)); as_prime->wait(); check(as_prime->fin == vx::serve::Finish::Length);
+  agb.hold_decode.store(true); agb.decode_calls.store(0);
+  auto as_blk = std::make_shared<WaitSink>();
+  vx::serve::GenRequest ab; ab.prompt = make_prompt(90, 16); ab.max_tokens = 2; ab.reuse = false; ab.sink = as_blk;
+  asched.submit(std::move(ab));
+  while (agb.decode_calls.load() < 1) std::this_thread::yield();
+  { std::lock_guard lk(agb.ord_mu); agb.prefill_tags.clear(); }
+  auto as_cold = std::make_shared<WaitSink>();
+  vx::serve::GenRequest ac_req; ac_req.prompt = make_prompt(120, 32, 200); ac_req.max_tokens = 1; ac_req.reuse = false; ac_req.sink = as_cold;
+  asched.submit(std::move(ac_req));
+  std::vector<std::shared_ptr<WaitSink>> ahot(4);
+  for (int i = 0; i < 4; ++i) {
+    ahot[static_cast<size_t>(i)] = std::make_shared<WaitSink>();
+    vx::serve::GenRequest ah; ah.prompt = make_prompt(30, 32); ah.prompt.push_back(201 + i);
+    ah.max_tokens = 1; ah.reuse = true; ah.sink = ahot[static_cast<size_t>(i)];
+    asched.submit(std::move(ah));
+  }
+  agb.hold_decode.store(false); as_blk->wait(); as_cold->wait();
+  for (auto& sk : ahot) { sk->wait(); check(sk->fin == vx::serve::Finish::Length); }
+  std::lock_guard lk(agb.ord_mu);
+  auto it_cold = std::find(agb.prefill_tags.begin(), agb.prefill_tags.end(), 200);
+  check(it_cold != agb.prefill_tags.end() && (it_cold - agb.prefill_tags.begin()) <= 2);
+  asched.stop();
 }
 }  // namespace

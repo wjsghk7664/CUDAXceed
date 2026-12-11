@@ -105,6 +105,9 @@ struct SchedConfig {
   std::shared_ptr<const spec::ProseTable> prose;
   bool radix_cache = true;               // VX_RADIX_CACHE (default 1): block-level CoW Radix Tree prefix cache
   int max_radix_nodes = 128;             // max retained checkpoints in the Radix tree (LRU leaf eviction)
+  bool cache_aware_sched = true;         // LPM cache-aware queue admission with aging/starvation bound
+  double cache_sched_max_wait_ms = 250.0;  // max queue wait (ms) before FIFO aging overrides cache reordering
+  int cache_sched_max_skips = 8;         // max times a queued request may be bypassed by a higher-match peer
   static spec::TreePolicy no_draft() {
     spec::TreePolicy p;
     p.max_nodes = 0;
@@ -125,6 +128,7 @@ struct SchedStats {
   int stagger_mode[4] = {-1, -1, -1, -1};
   uint64_t radix_hits = 0;
   int radix_nodes = 0;
+  uint64_t cache_sched_reorders = 0;
 };
 
 class Scheduler {
@@ -162,6 +166,9 @@ class Scheduler {
   void deliver(Req& r, const std::vector<int32_t>& toks);
   int take_slot();
   void lookup_reuse(Req& r);
+  PrefillPath effective_prefill_path(const Req& r) const;
+  size_t cache_match_len(const Req& r, bool* parked_hit = nullptr, PrefixId* radix_pid = nullptr) const;
+  size_t radix_lcp_len(const std::vector<int32_t>& prompt) const;
   void after_prompt(Req& r, const std::vector<float>& logits);
   void sample_first(Req& r, const std::vector<float>& logits);
   void trim_cache();
