@@ -1147,4 +1147,53 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   return out;
 }
 
+AutoContextRecommendation recommend_auto_context_length(const model::DenseModelSpec& model,
+                                                        const HardwareEnvelope& hw,
+                                                        const PlanOptions& base_opts) {
+  AutoContextRecommendation rec;
+  const int model_cap = (model.ctx_train > 0) ? model.ctx_train : 131072;
+  rec.max_model_context = model_cap;
+
+  // Baseline at 4096 (capped by model training length)
+  PlanOptions base = base_opts;
+  const int floor_ctx = std::min(4096, std::max(512, model_cap));
+  base.max_context = floor_ctx;
+  const SplitPlan baseline = build_split_plan(model, hw, base);
+
+  static constexpr int kCandidates[] = {131072, 65536, 32768, 16384, 8192, 4096, 2048};
+  for (int cand : kCandidates) {
+    if (cand > model_cap) continue;
+    PlanOptions po = base_opts;
+    po.max_context = cand;
+    const SplitPlan sp = build_split_plan(model, hw, po);
+    const bool attn_ok = (sp.attn_layers_in_vram == model.n_layer);
+    const bool vram_ok = (sp.total_vram_used_bytes <= sp.usable_vram_budget);
+    // Avoid cannibalizing Full-VRAM FFN residency or losing >10% FFN VRAM share just to inflate unused context
+    const bool ffn_preserved =
+        (baseline.ffn_vram_ratio >= 0.999)
+            ? (sp.ffn_vram_ratio >= 0.999)
+            : (sp.ffn_vram_ratio + 0.10 >= baseline.ffn_vram_ratio);
+    if (attn_ok && vram_ok && ffn_preserved) {
+      rec.recommended_context = cand;
+      rec.kv_vram_bytes = sp.kv_cache_vram_bytes;
+      rec.ffn_vram_ratio = sp.ffn_vram_ratio;
+      rec.reason = (sp.ffn_vram_ratio >= 0.999)
+                       ? "largest context preserving 100% Full-VRAM weights"
+                       : "largest context preserving VRAM attention + hybrid FFN balance";
+      return rec;
+    }
+  }
+
+  // Fallback to 2048 or floor_ctx
+  const int fb_ctx = std::min(2048, std::max(512, model_cap));
+  PlanOptions fb = base_opts;
+  fb.max_context = fb_ctx;
+  const SplitPlan sp_fb = build_split_plan(model, hw, fb);
+  rec.recommended_context = fb_ctx;
+  rec.kv_vram_bytes = sp_fb.kv_cache_vram_bytes;
+  rec.ffn_vram_ratio = sp_fb.ffn_vram_ratio;
+  rec.reason = "minimum safe context fallback for tight VRAM envelope";
+  return rec;
+}
+
 }  // namespace axd::plan

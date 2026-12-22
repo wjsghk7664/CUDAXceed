@@ -147,10 +147,21 @@ struct SplitPlan {
   int paged_kv_swa_blocks = 0;           // Dynamic paged block pool count for SWA layers (16 tok/block)
 };
 
+struct AutoContextRecommendation {
+  int recommended_context = 4096;
+  int max_model_context = 0;
+  uint64_t kv_vram_bytes = 0;
+  double ffn_vram_ratio = 0.0;
+  std::string reason;
+};
+
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
+AutoContextRecommendation recommend_auto_context_length(const model::DenseModelSpec& model,
+                                                        const HardwareEnvelope& hw,
+                                                        const PlanOptions& base_opts);
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

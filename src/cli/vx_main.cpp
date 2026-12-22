@@ -64,6 +64,7 @@
 #include "probe/probe.h"
 #include "quant/dequant.h"
 #include "ref/ref_model.h"
+#include "serve/bundle_discovery.h"
 #include "serve/cli.h"
 
 #include "multi/split_plan.h"
@@ -201,6 +202,13 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
           fail("--{} needs a value", key);
         }
       } else {
+        std::vector<std::string> known_opts;
+        for (const auto& f : flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainBooleanOr01Flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainTriAuto01Flags) known_opts.push_back("--" + f);
+        for (const auto& f : kMainValueOpts) known_opts.push_back("--" + f);
+        const std::string sug = vx::serve::suggest_closest_option("--" + key, known_opts);
+        if (!sug.empty()) fail("unknown option --{} (did you mean '{}'?)", key, sug);
         fail("unknown option --{}", key);
       }
     } else {
@@ -2495,7 +2503,9 @@ int main(int argc, char** argv) {
   }
 #endif
   {
-    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
+    bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "pull" ||
+              cmd == "list" || cmd == "ls" || cmd == "rm" || cmd == "remove" ||
+              cmd == "fetch-mtp" || cmd == "export-tokenizer";
     bool plan_notice_on = false;
     bool plan_notice_invalid = false;
     bool plan_is_ds41 = false;
@@ -2546,7 +2556,16 @@ int main(int argc, char** argv) {
 #endif
     };
     if (!known_cmds.count(cmd)) {
-      std::fprintf(stderr, "vx: unknown subcommand '%s'\n", cmd.c_str());
+      std::vector<std::string> all_cmds = {
+          "serve", "chat", "list", "ls", "rm", "remove", "pull", "ctl", "bench", "fetch-mtp",
+          "export-tokenizer", "dense", "inspect", "probe", "plan", "dequant", "ref", "sim",
+          "env", "arch-matrix", "version", "help"};
+      const std::string sug = vx::serve::suggest_closest_option(cmd, all_cmds, 2);
+      if (!sug.empty()) {
+        std::fprintf(stderr, "vx: unknown subcommand '%s' (did you mean '%s'?)\n", cmd.c_str(), sug.c_str());
+      } else {
+        std::fprintf(stderr, "vx: unknown subcommand '%s'\n", cmd.c_str());
+      }
       usage();
       return 1;
     }

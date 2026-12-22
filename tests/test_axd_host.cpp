@@ -7,7 +7,9 @@
 #include <random>
 #include <vector>
 
+#include "cli/bundle_hub.h"
 #include "core/ggml_types.h"
+#include "core/json.h"
 #include "core/kv_mode.h"
 #include "engine/paged_kv.h"
 #include "gguf/gguf.h"
@@ -21,6 +23,8 @@
 #include "ref/dense_ref.h"
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
+#include "server/protocol_adapters.h"
+#include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
 #include "spec/json_grammar.h"
@@ -2156,6 +2160,191 @@ void test_v070_commercial_features() {
   std::printf(" [PASS] v0.7.0 Paged+Radix KV, LoRA GGUF, Split GGUF Shards, Gemma 4 PLE/Mask, Multi-GPU Plan, FP4-KV & Constrained Tools\n");
 }
 
+void test_v040_usability_suite() {
+  namespace fs = std::filesystem;
+
+  // 1) JsonWriter::raw()
+  {
+    vx::JsonWriter jw;
+    jw.begin_object().key("a").value(int64_t{1}).key("raw_obj").raw(R"({"x":[1,2]})").key("n").null().end_object();
+    AXD_EXPECT(jw.str() == R"({"a":1,"raw_obj":{"x":[1,2]},"n":null})", "JsonWriter::raw() emits valid raw JSON");
+  }
+
+  // 2) bundle_hub: local GGUF split + FITQ discovery, --no-drafter/--no-vision, scan_models_dir, cache list/rm, sha256, config TOML/JSON, flags, Levenshtein
+  {
+    const fs::path tmp_root = fs::temp_directory_path() / ("axd_v040_hub_" + std::to_string(vx::platform::now_ns()));
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    const fs::path gguf_dir = tmp_root / "my-gemma4-q4";
+    const fs::path fitq_dir = tmp_root / "my-muse-fitq";
+    fs::create_directories(gguf_dir, ec);
+    fs::create_directories(fitq_dir, ec);
+    {
+      std::ofstream(gguf_dir / "gemma4-Q4_K_M-00001-of-00002.gguf", std::ios::binary) << std::string(1024, 'A');
+      std::ofstream(gguf_dir / "gemma4-Q4_K_M-00002-of-00002.gguf", std::ios::binary) << std::string(2048, 'B');
+      std::ofstream(gguf_dir / "gemma4-dflash-draft.gguf", std::ios::binary) << std::string(256, 'D');
+      std::ofstream(gguf_dir / "gemma4-mmproj-f16.gguf", std::ios::binary) << std::string(512, 'V');
+      std::ofstream(fitq_dir / "muse-30b-FITQ_T3P5.fitq", std::ios::binary) << std::string(4096, 'F');
+    }
+
+    const auto b_gguf = axd::cli::discover_local_bundle(gguf_dir, false, false, tmp_root);
+    AXD_EXPECT(b_gguf.model_path.filename() == "gemma4-Q4_K_M-00001-of-00002.gguf", "split GGUF picks shard 1");
+    AXD_EXPECT(b_gguf.shard_count == 2 && b_gguf.total_bytes == 3072 && !b_gguf.is_fitq, "split GGUF sums shard sizes");
+    AXD_EXPECT(b_gguf.drafter_path.filename() == "gemma4-dflash-draft.gguf", "auto-discovers sibling drafter");
+    AXD_EXPECT(b_gguf.vision_path.filename() == "gemma4-mmproj-f16.gguf", "auto-discovers sibling vision mmproj");
+
+    const auto b_no = axd::cli::discover_local_bundle(gguf_dir, /*disable_drafter=*/true, /*disable_vision=*/true, tmp_root);
+    AXD_EXPECT(b_no.drafter_path.empty() && b_no.vision_path.empty(), "--no-drafter and --no-vision suppress siblings");
+
+    const auto b_fitq = axd::cli::discover_local_bundle(fitq_dir, false, false, tmp_root);
+    AXD_EXPECT(b_fitq.is_fitq && b_fitq.model_path.filename() == "muse-30b-FITQ_T3P5.fitq" && b_fitq.total_bytes == 4096,
+               "discover_local_bundle resolves .fitq bundle");
+
+    const auto scanned = axd::cli::scan_models_dir(tmp_root);
+    AXD_EXPECT(scanned.size() == 2, "scan_models_dir discovers both GGUF and FITQ bundles without duplicating shards/companions");
+
+    const auto cached = axd::cli::list_cached_bundles(tmp_root);
+    AXD_EXPECT(cached.size() == 2, "list_cached_bundles returns both cached bundles");
+
+    std::string rem_id, rem_err;
+    AXD_EXPECT(axd::cli::remove_cached_bundle("muse", rem_id, rem_err, tmp_root), "remove_cached_bundle deletes matched bundle");
+    AXD_EXPECT(axd::cli::list_cached_bundles(tmp_root).size() == 1, "one bundle remains after remove_cached_bundle");
+
+    // SHA-256 test vector ("abc" -> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)
+    const fs::path sha_f = tmp_root / "abc.bin";
+    { std::ofstream(sha_f, std::ios::binary) << "abc"; }
+    AXD_EXPECT(axd::cli::sha256_file_hex(sha_f) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "sha256_file_hex matches FIPS 180-4 vector");
+
+    // TOML + JSON config loader
+    const fs::path toml_f = tmp_root / "serve.toml";
+    const fs::path json_f = tmp_root / "serve.json";
+    {
+      std::ofstream(toml_f, std::ios::binary)
+          << "# comment\n[server]\nport = 9090\ncors_origin = \"https://app.local\"\nctx = \"auto\"\n";
+      std::ofstream(json_f, std::ios::binary)
+          << R"({"host":"127.0.0.1","port":8181,"no_drafter":true,"tensor_split":"70:30"})";
+    }
+    std::map<std::string, std::string> kv;
+    std::string cerr;
+    AXD_EXPECT(axd::cli::load_config_file(toml_f, kv, cerr) && kv["port"] == "9090" &&
+                   kv["cors-origin"] == "https://app.local" && kv["ctx"] == "auto",
+               "load_config_file parses TOML and normalizes keys");
+    AXD_EXPECT(axd::cli::load_config_file(json_f, kv, cerr) && kv["port"] == "8181" &&
+                   kv["no-drafter"] == "true" && kv["tensor-split"] == "70:30",
+               "load_config_file parses JSON and normalizes keys");
+
+    // HF spec, --ctx auto, --tensor-split (',' and ':' and 'auto'), Levenshtein
+    const auto hf1 = axd::cli::parse_hf_spec("hf:org/my-model:Q4_K_M");
+    AXD_EXPECT(hf1.valid && hf1.repo == "org/my-model" && hf1.quant_filter == "Q4_K_M", "parse_hf_spec parses hf:org/repo:quant");
+    AXD_EXPECT(!axd::cli::parse_hf_spec("C:/models/foo.gguf").valid, "parse_hf_spec rejects Windows drive path");
+
+    int ctx_v = 0;
+    bool ctx_auto = false;
+    std::string perr;
+    AXD_EXPECT(axd::cli::parse_ctx_flag("auto", ctx_v, ctx_auto, perr) && ctx_auto, "parse_ctx_flag accepts auto");
+    AXD_EXPECT(axd::cli::parse_ctx_flag("16384", ctx_v, ctx_auto, perr) && !ctx_auto && ctx_v == 16384, "parse_ctx_flag accepts integer");
+    AXD_EXPECT(!axd::cli::parse_ctx_flag("-5", ctx_v, ctx_auto, perr), "parse_ctx_flag rejects negative");
+
+    std::vector<double> w;
+    bool ts_auto = false;
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("70:30", w, ts_auto, perr) && !ts_auto && w.size() == 2 &&
+                   std::fabs(w[0] - 0.7) < 1e-6 && std::fabs(w[1] - 0.3) < 1e-6,
+               "parse_tensor_split_flag normalizes colon weights");
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("75,25", w, ts_auto, perr) && !ts_auto && w.size() == 2 &&
+                   std::fabs(w[0] - 0.75) < 1e-6,
+               "parse_tensor_split_flag normalizes comma weights");
+    AXD_EXPECT(axd::cli::parse_tensor_split_flag("auto", w, ts_auto, perr) && ts_auto && w.empty(),
+               "parse_tensor_split_flag accepts auto");
+
+    const std::vector<std::string> known_flags = {"--port", "--host", "--models-dir", "--cors-origin"};
+    AXD_EXPECT(axd::cli::suggest_closest_flag("--prot", known_flags) == "--port", "Levenshtein suggests --port for --prot");
+    AXD_EXPECT(axd::cli::suggest_closest_flag("--models-dri", known_flags) == "--models-dir", "Levenshtein suggests --models-dir");
+
+    fs::remove_all(tmp_root, ec);
+  }
+
+  // 3) recommend_auto_context_length (`--ctx auto`)
+  {
+    const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+    axd::plan::PlanOptions po;
+    po.kv_fp8_or_q8 = true;
+    const auto rec_12g = axd::plan::recommend_auto_context_length(g12, axd::plan::make_preset_card("rtx3060-12g"), po);
+    const auto rec_24g = axd::plan::recommend_auto_context_length(g12, axd::plan::make_preset_card("rtx3090-24g"), po);
+    AXD_EXPECT(rec_12g.recommended_context >= 4096 && rec_24g.recommended_context >= rec_12g.recommended_context,
+               "recommend_auto_context_length scales cleanly with VRAM");
+  }
+
+  // 4) protocol_adapters: Anthropic Messages, OpenAI Responses + ResponseStateStore LRU erase hygiene, Ollama, WebUI branding
+  {
+    axd::server::ResponseStateStore store(2);
+    store.put(axd::server::StoredResponse{"resp_1", "m", 100, R"({"id":"resp_1"})", {{"user", "hi", "", "", "", {}, {}}}});
+    store.put(axd::server::StoredResponse{"resp_2", "m", 101, R"({"id":"resp_2"})", {}});
+    AXD_EXPECT(store.size() == 2 && store.get("resp_1").has_value(), "ResponseStateStore stores up to capacity");
+    AXD_EXPECT(store.erase("resp_1") && !store.get("resp_1").has_value() && store.size() == 1,
+               "ResponseStateStore::erase removes cleanly from both map and LRU order");
+    store.put(axd::server::StoredResponse{"resp_3", "m", 102, R"({"id":"resp_3"})", {}});
+    AXD_EXPECT(store.size() == 2 && store.get("resp_2").has_value() && store.get("resp_3").has_value(),
+               "ResponseStateStore does not over-evict after clean erase");
+    store.put(axd::server::StoredResponse{"resp_4", "m", 103, R"({"id":"resp_4"})", {}});
+    AXD_EXPECT(store.size() == 2 && !store.get("resp_2").has_value() && store.get("resp_4").has_value(),
+               "ResponseStateStore LRU evicts oldest entry cleanly");
+
+    // Anthropic Messages parse & response format
+    const auto anth_j = axd::server::JsonValue::parse(
+        R"({"model":"gemma4","max_tokens":128,"system":"Be brief","messages":[{"role":"user","content":"Hi"}]})");
+    axd::server::CanonicalChatRequest creq;
+    std::string aerr;
+    AXD_EXPECT(axd::server::parse_anthropic_messages_request(anth_j, creq, aerr) && creq.messages.size() == 2 &&
+                   creq.messages[0].role == "system" && creq.messages[1].content == "Hi",
+               "parse_anthropic_messages_request parses system + user message");
+    axd::server::CanonicalChatResult cres;
+    cres.content = "Hello!";
+    cres.reasoning = "thought";
+    cres.prompt_tokens = 10;
+    cres.completion_tokens = 5;
+    const std::string anth_out = axd::server::format_anthropic_messages_response("msg_1", "gemma4", cres);
+    AXD_EXPECT(anth_out.find("\"type\":\"message\"") != std::string::npos &&
+                   anth_out.find("\"thinking\":\"thought\"") != std::string::npos &&
+                   anth_out.find("\"text\":\"Hello!\"") != std::string::npos,
+               "format_anthropic_messages_response formats thinking + text blocks");
+
+    // OpenAI Responses parse with previous_response_id + format
+    store.put(axd::server::StoredResponse{"resp_prev", "gemma4", 200, R"({"id":"resp_prev"})",
+                                          {{"user", "first", "", "", "", {}, {}}, {"assistant", "reply1", "", "", "", {}, {}}}});
+    const auto resp_j = axd::server::JsonValue::parse(
+        R"({"model":"gemma4","previous_response_id":"resp_prev","input":"second"})");
+    axd::server::CanonicalChatRequest rreq;
+    std::string rerr;
+    AXD_EXPECT(axd::server::parse_openai_responses_request(resp_j, &store, rreq, rerr) &&
+                   rreq.messages.size() == 3 && rreq.messages[0].content == "first" && rreq.messages[2].content == "second",
+               "parse_openai_responses_request chains previous_response_id history");
+    const std::string resp_out = axd::server::format_openai_responses_object("resp_new", "gemma4", 201, cres);
+    AXD_EXPECT(resp_out.find("\"object\":\"response\"") != std::string::npos &&
+                   resp_out.find("\"output_text\":\"Hello!\"") != std::string::npos,
+               "format_openai_responses_object produces canonical Responses JSON");
+
+    // Ollama chat & tags
+    const auto oll_j = axd::server::JsonValue::parse(
+        R"({"model":"gemma4","messages":[{"role":"user","content":"ping"}],"stream":false})");
+    axd::server::CanonicalChatRequest oreq;
+    std::string oerr;
+    AXD_EXPECT(axd::server::parse_ollama_chat_request(oll_j, oreq, oerr) && !oreq.stream && oreq.messages.size() == 1,
+               "parse_ollama_chat_request parses Ollama payload");
+    const std::string tags = axd::server::format_ollama_tags({}, "gemma4", 1024, "Q4_K_M", "gemma4");
+    AXD_EXPECT(tags.find("\"models\"") != std::string::npos && tags.find("gemma4") != std::string::npos,
+               "format_ollama_tags lists active model");
+
+    // Zero-CDN Bilingual KO/EN WebUI branding
+    const std::string& html = axd::server::webui_playground_html();
+    AXD_EXPECT(html.find("CUDAXceed WebUI") != std::string::npos && html.find("I18N") != std::string::npos &&
+                   html.find("https://cdn") == std::string::npos && html.find("http://cdn") == std::string::npos,
+               "Dense WebUI is branded CUDAXceed WebUI, bilingual KO/EN, and zero-CDN");
+  }
+
+  std::printf(" [PASS] v0.4.0 Dense Usability Suite (bundle_hub, auto-ctx, protocol_adapters, ResponseStateStore, WebUI)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2179,6 +2368,7 @@ int main() {
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
     test_v070_commercial_features();
+    test_v040_usability_suite();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
