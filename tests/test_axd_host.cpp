@@ -2207,7 +2207,11 @@ void test_v040_usability_suite() {
     AXD_EXPECT(cached.size() == 2, "list_cached_bundles returns both cached bundles");
 
     std::string rem_id, rem_err;
-    AXD_EXPECT(axd::cli::remove_cached_bundle("muse", rem_id, rem_err, tmp_root), "remove_cached_bundle deletes matched bundle");
+    AXD_EXPECT(!axd::cli::remove_cached_bundle("muse", rem_id, rem_err, tmp_root),
+               "remove_cached_bundle refuses ambiguous/fuzzy substring 'muse'");
+    AXD_EXPECT(axd::cli::remove_cached_bundle("muse-30b-FITQ_T3P5", rem_id, rem_err, tmp_root) &&
+                   rem_id == "muse-30b-FITQ_T3P5",
+               "remove_cached_bundle deletes exact matched bundle");
     AXD_EXPECT(axd::cli::list_cached_bundles(tmp_root).size() == 1, "one bundle remains after remove_cached_bundle");
 
     // SHA-256 test vector ("abc" -> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)
@@ -2335,14 +2339,240 @@ void test_v040_usability_suite() {
     AXD_EXPECT(tags.find("\"models\"") != std::string::npos && tags.find("gemma4") != std::string::npos,
                "format_ollama_tags lists active model");
 
-    // Zero-CDN Bilingual KO/EN WebUI branding
+    // Zero-CDN Bilingual KO/EN WebUI branding + R2/R12 non-destructive edit & storage-full warning
     const std::string& html = axd::server::webui_playground_html();
     AXD_EXPECT(html.find("CUDAXceed WebUI") != std::string::npos && html.find("I18N") != std::string::npos &&
                    html.find("https://cdn") == std::string::npos && html.find("http://cdn") == std::string::npos,
                "Dense WebUI is branded CUDAXceed WebUI, bilingual KO/EN, and zero-CDN");
+    AXD_EXPECT(html.find("editingState") != std::string::npos && html.find("editBanner") != std::string::npos &&
+                   html.find("clearEditMode") != std::string::npos && html.find("showEditMode") != std::string::npos &&
+                   html.find("deletingEdited") != std::string::npos &&
+                   html.find("Browser storage is full") != std::string::npos &&
+                   html.find("chats.slice(0, 40)") == std::string::npos,
+               "Dense WebUI includes R2/R12 non-destructive editingState + #editBanner + storage-full warning");
   }
 
-  std::printf(" [PASS] v0.4.0 Dense Usability Suite (bundle_hub, auto-ctx, protocol_adapters, ResponseStateStore, WebUI)\n");
+  // 5) Codex R1-R12 Hardening Regressions (Part A):
+  //    - planner extra_fit_check + Pass-3 compact tiers
+  //    - ResponsesSseFormatter independent next_tool_call_idx_
+  //    - Ollama tool_name / tool_call_id reverse lookup + iso8601_utc_now strftime format
+  //    - bundle_hub split expansion, SHA conflict, verifiable identity, atomic commit rollback
+  //    - local incomplete split rejection, (stem, total) coexistence, invariant shard-1 stem IDs, strict rm disambiguation
+  {
+    // 5a. Planner extra_fit_check + Pass-3 compact tiers
+    const auto g12 = axd::model::make_preset_spec("gemma4-12b");
+    axd::plan::PlanOptions po;
+    po.kv_fp8_or_q8 = true;
+    const auto rec_p3 = axd::plan::recommend_auto_context_length(
+        g12, axd::plan::make_preset_card("rtx3090-24g"), po, [](int cand) { return cand <= 512; });
+    AXD_EXPECT(rec_p3.recommended_context == 512,
+               "R12: recommend_auto_context_length probes Pass-3 compact tiers under extra_fit_check");
+
+    // 5b. ResponsesSseFormatter independent next_tool_call_idx_ matching format_openai_responses_object
+    {
+      axd::server::ResponsesSseFormatter fmt("resp_t1", "gemma4", 123456);
+      const std::string ev_r = fmt.emit_reasoning_delta("think");
+      const std::string ev_t = fmt.emit_text_delta("hello");
+      axd::server::ToolCall tc0{"call_a", "lookup", R"({"q":"x"})"};
+      axd::server::ToolCall tc1{"call_b", "calc", R"({"n":2})"};
+      const std::string ev_f0 = fmt.emit_tool_call(tc0);
+      const std::string ev_f1 = fmt.emit_tool_call(tc1);
+      axd::server::CanonicalChatResult cres;
+      cres.reasoning = "think";
+      cres.content = "hello";
+      cres.tool_calls = {tc0, tc1};
+      const std::string obj = axd::server::format_openai_responses_object("resp_t1", "gemma4", 123456, cres);
+      const std::string ev_done = fmt.emit_completed(cres, obj);
+      AXD_EXPECT(ev_r.find("response.reasoning_summary_text.delta") != std::string::npos &&
+                     ev_t.find("response.output_text.delta") != std::string::npos &&
+                     ev_f0.find("\"id\":\"fc_resp_t1_0\"") != std::string::npos &&
+                     ev_f1.find("\"id\":\"fc_resp_t1_1\"") != std::string::npos &&
+                     obj.find("\"id\":\"fc_resp_t1_0\"") != std::string::npos &&
+                     obj.find("\"id\":\"fc_resp_t1_1\"") != std::string::npos &&
+                     ev_done.find("event: response.completed") != std::string::npos,
+                 "R12: ResponsesSseFormatter uses next_tool_call_idx_ matching format_openai_responses_object");
+    }
+
+    // 5c. Ollama tool_name/tool_call_id reverse lookup + iso8601_utc_now strftime format
+    {
+      const std::string ts = axd::server::iso8601_utc_now();
+      AXD_EXPECT(ts.size() == 20 && ts[4] == '-' && ts[10] == 'T' && ts[19] == 'Z',
+                 "R12: iso8601_utc_now formats strict UTC ISO-8601 timestamp");
+      const auto oll_tool = axd::server::JsonValue::parse(
+          R"({"model":"gemma4","stream":false,"messages":[)"
+          R"({"role":"user","content":"weather?"},)"
+          R"({"role":"assistant","content":"","tool_calls":[{"id":"tc_42","function":{"name":"get_weather","arguments":{"city":"Seoul"}}}]},)"
+          R"({"role":"tool","tool_call_id":"tc_42","content":"22C"},)"
+          R"({"role":"tool","tool_name":"explicit_tool","call_id":"tc_99","content":"ok"}]})");
+      axd::server::CanonicalChatRequest oreq;
+      std::string oerr;
+      AXD_EXPECT(axd::server::parse_ollama_chat_request(oll_tool, oreq, oerr) && oreq.messages.size() == 4 &&
+                     oreq.messages[2].tool_call_id == "tc_42" && oreq.messages[2].name == "get_weather" &&
+                     oreq.messages[3].tool_call_id == "tc_99" && oreq.messages[3].name == "explicit_tool",
+                 "R12: parse_ollama_chat_request preserves tool_name/tool_call_id and reverse-resolves missing tool name");
+    }
+
+    // 5d. bundle_hub pull primitives (split expansion, SHA conflict, identity guard, atomic commit + rollback)
+    {
+      const std::vector<std::string> repo_files = {
+          "m-00001-of-00002.gguf", "m-00002-of-00002.gguf",
+          "m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf"};
+      const auto exp2 = axd::cli::expand_and_validate_split_selection(repo_files, {"m-00001-of-00002.gguf"});
+      AXD_EXPECT(exp2.size() == 2 && exp2[0] == "m-00001-of-00002.gguf" && exp2[1] == "m-00002-of-00002.gguf",
+                 "R12: expand_and_validate_split_selection isolates exact (stem, shard_total) group");
+      bool threw_incomplete = false;
+      try {
+        (void)axd::cli::expand_and_validate_split_selection({"m-00001-of-00002.gguf"}, {"m-00001-of-00002.gguf"});
+      } catch (const std::exception&) {
+        threw_incomplete = true;
+      }
+      AXD_EXPECT(threw_incomplete, "R12: expand_and_validate_split_selection rejects incomplete remote split");
+
+      const std::string sha_a(64, 'a');
+      const std::string sha_b(64, 'b');
+      AXD_EXPECT(axd::cli::resolve_verified_expected_sha(sha_a, sha_a, true, "m.gguf") == sha_a,
+                 "R12: resolve_verified_expected_sha accepts matching SHA256SUMS + LFS OID");
+      bool threw_sha_conflict = false;
+      try {
+        (void)axd::cli::resolve_verified_expected_sha(sha_a, sha_b, true, "m.gguf");
+      } catch (const std::exception&) {
+        threw_sha_conflict = true;
+      }
+      AXD_EXPECT(threw_sha_conflict, "R12: resolve_verified_expected_sha rejects conflicting SHA256SUMS vs LFS OID");
+
+      bool threw_no_id = false;
+      try {
+        axd::cli::require_verifiable_pull_identity("", "", "m.gguf");
+      } catch (const std::exception&) {
+        threw_no_id = true;
+      }
+      AXD_EXPECT(threw_no_id, "R12: require_verifiable_pull_identity refuses unverified pull");
+      axd::cli::require_verifiable_pull_identity(sha_a, "", "m.gguf");
+      axd::cli::require_verifiable_pull_identity("", "rev40|oid|1024", "m.gguf");
+
+      // Atomic commit + sidecar removal + rollback on failure
+      const fs::path at_dir = fs::temp_directory_path() / ("axd_r12_atomic_" + std::to_string(vx::platform::now_ns()));
+      std::error_code ec;
+      fs::remove_all(at_dir, ec);
+      fs::create_directories(at_dir, ec);
+      const fs::path f1 = at_dir / "s1.gguf";
+      const fs::path f2 = at_dir / "s2.gguf";
+      const fs::path rev1 = at_dir / "s1.gguf.vx_rev";
+      const fs::path t1 = at_dir / "s1.gguf.vx_dl";
+      const fs::path t2 = at_dir / "s2.gguf.vx_dl";
+      {
+        std::ofstream(f1, std::ios::binary) << "OLD1";
+        std::ofstream(f2, std::ios::binary) << "OLD2";
+        std::ofstream(rev1, std::ios::binary) << "old_rev";
+        std::ofstream(t1, std::ios::binary) << "NEW1";
+        std::ofstream(t2, std::ios::binary) << "NEW2";
+      }
+      // Missing staged file fails before mutating any live file
+      bool threw_missing = false;
+      try {
+        axd::cli::commit_staged_files_atomic({{t1, f1}, {at_dir / "missing.vx_dl", f2}}, {rev1});
+      } catch (const std::exception&) {
+        threw_missing = true;
+      }
+      auto read_str = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      };
+      AXD_EXPECT(threw_missing && read_str(f1) == "OLD1" && read_str(f2) == "OLD2" && fs::exists(rev1, ec),
+                 "R12: commit_staged_files_atomic preserves live files + .vx_rev on pre-commit failure");
+      // Successful atomic commit replaces both files and removes stale .vx_rev
+      axd::cli::commit_staged_files_atomic({{t1, f1}, {t2, f2}}, {rev1});
+      AXD_EXPECT(read_str(f1) == "NEW1" && read_str(f2) == "NEW2" && !fs::exists(rev1, ec) &&
+                     !fs::exists(at_dir / "s1.gguf.vx_bak", ec),
+                 "R12: commit_staged_files_atomic commits swaps + removals atomically and cleans backups");
+      fs::remove_all(at_dir, ec);
+    }
+
+    // 5e. Local split completeness, (stem, total) coexistence, invariant shard-1 IDs, strict rm disambiguation
+    {
+      const fs::path rdir = fs::temp_directory_path() / ("axd_r12_rm_" + std::to_string(vx::platform::now_ns()));
+      std::error_code ec;
+      fs::remove_all(rdir, ec);
+      fs::create_directories(rdir / "org__demo", ec);
+      fs::create_directories(rdir / "org__multi", ec);
+      {
+        // Incomplete split (shard 2 missing) must be ignored
+        std::ofstream(rdir / "broken-00001-of-00002.gguf", std::ios::binary) << "BAD";
+        // Coexisting (m, 2) and (m, 3) split groups
+        std::ofstream(rdir / "coex-00001-of-00002.gguf", std::ios::binary) << "A1";
+        std::ofstream(rdir / "coex-00002-of-00002.gguf", std::ios::binary) << "A2";
+        std::ofstream(rdir / "coex-00001-of-00003.gguf", std::ios::binary) << "B1";
+        std::ofstream(rdir / "coex-00002-of-00003.gguf", std::ios::binary) << "B2";
+        std::ofstream(rdir / "coex-00003-of-00003.gguf", std::ios::binary) << "B3";
+        // Single `m.gguf` colliding with split `m.gguf-00001-of-00002.gguf`
+        std::ofstream(rdir / "m.gguf", std::ios::binary) << "SINGLE";
+        std::ofstream(rdir / "m.gguf-00001-of-00002.gguf", std::ios::binary) << "SP1";
+        std::ofstream(rdir / "m.gguf-00002-of-00002.gguf", std::ios::binary) << "SP2";
+        // Repo-slug vs root model conflict (`org__demo/` + `org__demo.gguf`)
+        std::ofstream(rdir / "org__demo.gguf", std::ios::binary) << "ROOT_DEMO";
+        std::ofstream(rdir / "org__demo" / "inner.gguf", std::ios::binary) << "INNER_DEMO";
+        // Multi-model subdir (`org__multi/a.gguf` + `a.gguf.vx_rev` + `b.gguf`)
+        std::ofstream(rdir / "org__multi" / "a.gguf", std::ios::binary) << "MA";
+        std::ofstream(rdir / "org__multi" / "a.gguf.vx_rev", std::ios::binary) << "revA";
+        std::ofstream(rdir / "org__multi" / "b.gguf", std::ios::binary) << "MB";
+      }
+
+      const auto scanned = axd::cli::scan_models_dir(rdir);
+      auto has_id = [&](std::string_view id) {
+        return std::any_of(scanned.begin(), scanned.end(), [&](const auto& b) { return b.model_id == id; });
+      };
+      AXD_EXPECT(!has_id("broken-00001-of-00002") && !has_id("broken"),
+                 "R12: incomplete local split GGUF is rejected by scan_models_dir");
+      AXD_EXPECT(has_id("coex-00001-of-00002") && has_id("coex-00001-of-00003"),
+                 "R12: coexisting (stem, 2) and (stem, 3) splits get distinct invariant shard-1 stem IDs");
+
+      // Explicit :filter that matches nothing returns empty instead of picking an unrelated model
+      const auto no_match = axd::cli::discover_local_bundle(rdir, false, false, rdir, "nonexistent-quant");
+      AXD_EXPECT(no_match.model_path.empty(),
+                 "R12: discover_local_bundle with unmatched explicit :filter does not silently fall back");
+
+      std::string rem_id, rem_err;
+      // Bare `m.gguf` collides with split `m.gguf-00001-of-00002.gguf` display_name -> MUST refuse!
+      AXD_EXPECT(!axd::cli::remove_cached_bundle("m.gguf", rem_id, rem_err, rdir) &&
+                     rem_err.find("ambiguous") != std::string::npos,
+                 "R12: remove_cached_bundle refuses bare m.gguf colliding with split m.gguf-00001-of-00002");
+      // Repo-slug vs model-ID conflict -> MUST refuse bare `org__demo` and `org/demo`, accept explicit `hf:org/demo`!
+      AXD_EXPECT(!axd::cli::remove_cached_bundle("org__demo", rem_id, rem_err, rdir) &&
+                     rem_err.find("hf:org/repo") != std::string::npos,
+                 "R12: remove_cached_bundle refuses ambiguous org__demo matching both repo dir and root model");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("hf:org/demo", rem_id, rem_err, rdir) &&
+                     !fs::exists(rdir / "org__demo", ec) && fs::exists(rdir / "org__demo.gguf", ec),
+                 "R12: explicit hf:org/demo deletes repo dir without touching root org__demo.gguf");
+
+      // Trailing-slash and `.` cache dir paths resolve via OS canonical path
+      const fs::path trailing_slash = rdir / "";
+      const fs::path dot_root = rdir / ".";
+      AXD_EXPECT(axd::cli::remove_cached_bundle("coex-00001-of-00002", rem_id, rem_err, trailing_slash) &&
+                     !fs::exists(rdir / "coex-00001-of-00002.gguf", ec) &&
+                     !fs::exists(rdir / "coex-00002-of-00002.gguf", ec) &&
+                     fs::exists(rdir / "coex-00001-of-00003.gguf", ec),
+                 "R12: trailing-slash rm removes only target (stem, 2) split shards");
+      // Remaining (coex, 3) split keeps invariant ID `coex-00001-of-00003` (never shifts to `coex`)
+      const auto after_del = axd::cli::scan_models_dir(rdir);
+      AXD_EXPECT(std::any_of(after_del.begin(), after_del.end(),
+                             [](const auto& b) { return b.model_id == "coex-00001-of-00003"; }),
+                 "R12: deleting coexisting split leaves sibling's invariant shard-1 stem ID unchanged");
+
+      // Multi-model subdir: deleting `a` deletes ONLY `a.gguf` + `a.gguf.vx_rev`, preserving `b.gguf`; deleting `b` prunes empty subdir
+      AXD_EXPECT(axd::cli::remove_cached_bundle("a", rem_id, rem_err, dot_root) &&
+                     !fs::exists(rdir / "org__multi" / "a.gguf", ec) &&
+                     !fs::exists(rdir / "org__multi" / "a.gguf.vx_rev", ec) &&
+                     fs::exists(rdir / "org__multi" / "b.gguf", ec),
+                 "R12: removing single model in multi-model subdir preserves sibling models and cleans .vx_rev");
+      AXD_EXPECT(axd::cli::remove_cached_bundle("org__multi/b", rem_id, rem_err, rdir) &&
+                     !fs::exists(rdir / "org__multi", ec),
+                 "R12: removing last model in subdir prunes empty directory");
+
+      fs::remove_all(rdir, ec);
+    }
+  }
+
+  std::printf(" [PASS] v0.4.0 Dense Usability Suite + Codex R1-R12 Hardening\n");
 }
 
 }  // namespace

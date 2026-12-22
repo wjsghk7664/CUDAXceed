@@ -11,6 +11,7 @@
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -159,9 +160,11 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
-AutoContextRecommendation recommend_auto_context_length(const model::DenseModelSpec& model,
-                                                        const HardwareEnvelope& hw,
-                                                        const PlanOptions& base_opts);
+AutoContextRecommendation recommend_auto_context_length(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    const std::function<bool(int)>& extra_fit_check = {});
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

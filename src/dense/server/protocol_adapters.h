@@ -107,6 +107,35 @@ std::string format_openai_responses_object(const std::string& resp_id,
                                            std::string_view status_override = "");
 std::string format_openai_responses_sse_event(std::string_view event_name, std::string_view json_data);
 
+// Stateful SSE event builder for OpenAI Responses API (`/v1/responses`, `stream: true`).
+// Uses independent `next_tool_call_idx_` so streamed `function_call` `item_id`s (`fc_<resp_id>_0`, ...)
+// match `format_openai_responses_object(...)` 1:1 even after reasoning and message output items!
+class ResponsesSseFormatter {
+ public:
+  ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_at);
+
+  std::string emit_created();
+  std::string emit_reasoning_delta(std::string_view delta);
+  std::string emit_text_delta(std::string_view delta);
+  std::string emit_tool_call(const ToolCall& tc);
+  std::string emit_completed(const CanonicalChatResult& res, std::string_view prebuilt_response_json = "");
+
+ private:
+  std::string close_reasoning_if_open();
+  std::string close_text_if_open();
+
+  std::string resp_id_;
+  std::string model_;
+  int64_t created_at_ = 0;
+  int next_output_idx_ = 0;
+  int next_tool_call_idx_ = 0;
+  int reasoning_out_idx_ = -1;
+  int message_out_idx_ = -1;
+  std::string reasoning_acc_;
+  std::string text_acc_;
+  bool created_emitted_ = false;
+};
+
 // ---- 3. Ollama Compatibility API ----
 bool parse_ollama_chat_request(const JsonValue& body,
                                CanonicalChatRequest& out,

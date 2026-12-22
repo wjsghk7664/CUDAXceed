@@ -1149,7 +1149,8 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
 
 AutoContextRecommendation recommend_auto_context_length(const model::DenseModelSpec& model,
                                                         const HardwareEnvelope& hw,
-                                                        const PlanOptions& base_opts) {
+                                                        const PlanOptions& base_opts,
+                                                        const std::function<bool(int)>& extra_fit_check) {
   AutoContextRecommendation rec;
   const int model_cap = (model.ctx_train > 0) ? model.ctx_train : 131072;
   rec.max_model_context = model_cap;
@@ -1160,20 +1161,30 @@ AutoContextRecommendation recommend_auto_context_length(const model::DenseModelS
   base.max_context = floor_ctx;
   const SplitPlan baseline = build_split_plan(model, hw, base);
 
+  auto eval_cand = [&](int cand, bool check_ffn_preserved, SplitPlan& sp_out) -> bool {
+    if (extra_fit_check && !extra_fit_check(cand)) return false;
+    PlanOptions po = base_opts;
+    po.max_context = cand;
+    sp_out = build_split_plan(model, hw, po);
+    const bool attn_ok = (sp_out.attn_layers_in_vram == model.n_layer);
+    const bool vram_ok = (sp_out.total_vram_used_bytes <= sp_out.usable_vram_budget);
+    if (!attn_ok || !vram_ok) return false;
+    if (check_ffn_preserved) {
+      const bool ffn_preserved =
+          (baseline.ffn_vram_ratio >= 0.999)
+              ? (sp_out.ffn_vram_ratio >= 0.999)
+              : (sp_out.ffn_vram_ratio + 0.10 >= baseline.ffn_vram_ratio);
+      if (!ffn_preserved) return false;
+    }
+    return true;
+  };
+
+  // Pass 1: preserve 100% Full-VRAM or hybrid FFN balance across standard context tiers
   static constexpr int kCandidates[] = {131072, 65536, 32768, 16384, 8192, 4096, 2048};
   for (int cand : kCandidates) {
     if (cand > model_cap) continue;
-    PlanOptions po = base_opts;
-    po.max_context = cand;
-    const SplitPlan sp = build_split_plan(model, hw, po);
-    const bool attn_ok = (sp.attn_layers_in_vram == model.n_layer);
-    const bool vram_ok = (sp.total_vram_used_bytes <= sp.usable_vram_budget);
-    // Avoid cannibalizing Full-VRAM FFN residency or losing >10% FFN VRAM share just to inflate unused context
-    const bool ffn_preserved =
-        (baseline.ffn_vram_ratio >= 0.999)
-            ? (sp.ffn_vram_ratio >= 0.999)
-            : (sp.ffn_vram_ratio + 0.10 >= baseline.ffn_vram_ratio);
-    if (attn_ok && vram_ok && ffn_preserved) {
+    SplitPlan sp;
+    if (eval_cand(cand, /*check_ffn_preserved=*/true, sp)) {
       rec.recommended_context = cand;
       rec.kv_vram_bytes = sp.kv_cache_vram_bytes;
       rec.ffn_vram_ratio = sp.ffn_vram_ratio;
@@ -1181,6 +1192,35 @@ AutoContextRecommendation recommend_auto_context_length(const model::DenseModelS
                        ? "largest context preserving 100% Full-VRAM weights"
                        : "largest context preserving VRAM attention + hybrid FFN balance";
       return rec;
+    }
+  }
+
+  // Pass 2: relax FFN preservation when caller supplied an explicit constraint (or tight VRAM)
+  for (int cand : kCandidates) {
+    if (cand > model_cap) continue;
+    SplitPlan sp;
+    if (eval_cand(cand, /*check_ffn_preserved=*/false, sp)) {
+      rec.recommended_context = cand;
+      rec.kv_vram_bytes = sp.kv_cache_vram_bytes;
+      rec.ffn_vram_ratio = sp.ffn_vram_ratio;
+      rec.reason = "largest context fitting VRAM + caller fit constraints";
+      return rec;
+    }
+  }
+
+  // Pass 3 (per-GPU constrained modes like heterogeneous multi-GPU): probe smaller valid context tiers before fallback.
+  if (extra_fit_check) {
+    static constexpr int kPass3[] = {2048, 1024, 512, 256, 128};
+    for (int cand : kPass3) {
+      if (cand > model_cap) continue;
+      SplitPlan sp;
+      if (eval_cand(cand, /*check_ffn_preserved=*/false, sp)) {
+        rec.recommended_context = cand;
+        rec.kv_vram_bytes = sp.kv_cache_vram_bytes;
+        rec.ffn_vram_ratio = sp.ffn_vram_ratio;
+        rec.reason = "largest compact context tier fitting per-GPU constraints";
+        return rec;
+      }
     }
   }
 

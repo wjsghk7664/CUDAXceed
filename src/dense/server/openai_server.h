@@ -364,7 +364,7 @@ struct LoadedModelRuntime {
   uint64_t size_bytes = 0;
   uint64_t vram_bytes = 0;
   int max_context = 4096;
-  int default_spec_window = 16;
+  int default_spec_window = 0;  // 0 = inherit ServerConfig::default_spec_window
 
   // Owned engine objects (populated by async/router loaders).
   // Declaration order ensures reverse destruction frees vision -> dflash -> companion -> target -> tokenizer cleanly!
@@ -412,7 +412,11 @@ class OpenAIServer {
 
   // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
   bool bind_listening_socket();
-  void set_loading_state(bool loading, std::string pending_model = {});
+  void set_loading_state(bool loading, std::string pending_model = {}, std::string load_error = {});
+  // Runs initial startup loading serialized under `swap_mu_` so Router Mode requests never overlap GPU load.
+  bool load_initial_runtime(const std::string& model_id,
+                            std::function<std::unique_ptr<LoadedModelRuntime>()> loader,
+                            std::string& err_out);
   void install_runtime(std::unique_ptr<LoadedModelRuntime> rt);
   void unload_runtime();
   void set_model_catalog(std::vector<ModelCatalogInfo> catalog);
@@ -479,6 +483,12 @@ class OpenAIServer {
   bool handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive);
   bool handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
 
+  struct PreparedCanonicalPrompt;
+  bool prepare_canonical_prompt(ActiveRuntime& rt,
+                                const CanonicalChatRequest& creq,
+                                PreparedCanonicalPrompt& out,
+                                std::string& err_out);
+
   bool run_canonical_chat(ActiveRuntime& rt,
                           uintptr_t sock_handle,
                           const CanonicalChatRequest& creq,
@@ -496,6 +506,7 @@ class OpenAIServer {
   std::vector<ModelCatalogInfo> catalog_;
   std::atomic<bool> loading_{false};
   std::string pending_model_;
+  std::string load_error_;
 
   std::unique_ptr<ResponseStateStore> response_store_;
   std::atomic<uint64_t> req_seq_{0};
