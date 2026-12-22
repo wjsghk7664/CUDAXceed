@@ -202,6 +202,7 @@ void fail_unknown_flag(const char* cmd, std::string_view flag, const std::vector
   vx::fail("{}: unknown argument '{}' (run `{} --help`)", cmd, flag, cmd);
 }
 
+#if defined(AXD_HAVE_CUDA)
 const char* getenv_vx_axd_vxd(const char* vx_name, const char* axd_name, const char* vxd_name = nullptr) {
   if (vx_name) {
     if (const char* v = std::getenv(vx_name); v && *v) return v;
@@ -288,6 +289,7 @@ axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
               d_note.c_str(), v_note.c_str());
   return b;
 }
+#endif  // AXD_HAVE_CUDA
 
 void populate_dense_device_hints(axd::plan::PlanOptions& popts, const vx::probe::Result& pr) {
   popts.device_vram_free_bytes.clear();
@@ -2345,6 +2347,7 @@ int cmd_serve(int argc, char** argv) {
   lp.max_ctx = 4096;
   lp.auto_ctx = true;
   bool explicit_relax_prose = false;
+  bool explicit_alias = false;
   bool cli_positional_model_seen = false;
 
   // 1. Optional TOML/JSON config file (lowest priority: CLI > env > config)
@@ -2365,8 +2368,8 @@ int cmd_serve(int argc, char** argv) {
     if (auto v = get_k("no-vision"); v == "true" || v == "1") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
     if (auto v = get_k("host"); !v.empty()) srv_cfg.host = v;
     if (auto v = get_k("port"); !v.empty()) port_int = axd::cli::parse_strict_int_flag(v, "config:port");
-    if (auto v = get_k("alias"); !v.empty()) srv_cfg.model_id = v;
-    if (auto v = get_k("model-id"); !v.empty()) srv_cfg.model_id = v;
+    if (auto v = get_k("alias"); !v.empty()) { srv_cfg.model_id = v; explicit_alias = true; }
+    if (auto v = get_k("model-id"); !v.empty()) { srv_cfg.model_id = v; explicit_alias = true; }
     if (auto v = get_k("api-key"); !v.empty()) srv_cfg.api_key = v;
     if (auto v = get_k("cors-origin"); !v.empty()) srv_cfg.cors_origin = v;
     if (auto v = get_k("ctx"); !v.empty()) {
@@ -2426,7 +2429,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--allow-remote-images") srv_cfg.allow_remote_images = true;
     else if (a == "--host") srv_cfg.host = std::string(next());
     else if (a == "--port") port_int = axd::cli::parse_strict_int_flag(next(), "--port");
-    else if (a == "--model-id" || a == "--alias") srv_cfg.model_id = std::string(next());
+    else if (a == "--model-id" || a == "--alias") { srv_cfg.model_id = std::string(next()); explicit_alias = true; }
     else if (a == "--api-key") srv_cfg.api_key = std::string(next());
     else if (a == "--cors-origin") srv_cfg.cors_origin = std::string(next());
     else if (a == "--ctx") {
@@ -2514,10 +2517,29 @@ int cmd_serve(int argc, char** argv) {
     srv_cfg.router_mode = true;
   }
 
+  auto canon_model_key = [](const std::filesystem::path& p) -> std::string {
+    std::error_code cec;
+    const auto cp = std::filesystem::canonical(p, cec);
+    if (!cec && !cp.empty()) return vx::platform::path_to_utf8(cp);
+    const auto wp = std::filesystem::weakly_canonical(p, cec);
+    return vx::platform::path_to_utf8(cec ? p : wp);
+  };
+
   axd::cli::DiscoveredBundle primary_bundle;
   if (!model_path.empty()) {
     primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
                                              mmproj_path, explicit_mmproj, no_vision, cache_dir);
+    // AXD P1-7: In Router Mode, match positional/default model against catalog by canonical path FIRST
+    // so `serve models/b/m.gguf --models-dir models` reuses catalog ID `b/m` instead of shadowing `m`!
+    if (srv_cfg.router_mode && !explicit_alias) {
+      const std::string pkey = canon_model_key(vx::platform::utf8_path(model_path));
+      for (const auto& rb : router_bundles) {
+        if (canon_model_key(rb.model_path) == pkey) {
+          srv_cfg.model_id = rb.model_id;
+          break;
+        }
+      }
+    }
     if (srv_cfg.model_id.empty()) srv_cfg.model_id = primary_bundle.model_id;
     primary_bundle.model_id = srv_cfg.model_id;
   } else if (!router_bundles.empty() && srv_cfg.model_id.empty()) {
@@ -2555,12 +2577,21 @@ int cmd_serve(int argc, char** argv) {
       cat.push_back(std::move(mi));
     }
     if (!model_path.empty()) {
+      const std::string pkey = canon_model_key(vx::platform::utf8_path(model_path));
+      auto existing_it = bundle_map.find(primary_bundle.model_id);
+      if (existing_it != bundle_map.end() &&
+          canon_model_key(existing_it->second.b.model_path) != pkey) {
+        vx::fail("vx dense serve: model ID '{}' for '{}' collides with catalog entry pointing to '{}'; "
+                 "specify a distinct --alias",
+                 primary_bundle.model_id, model_path,
+                 vx::platform::path_to_utf8(existing_it->second.b.model_path));
+      }
       RouterEntry pre;
       pre.b = primary_bundle;
       pre.b.model_path = vx::platform::utf8_path(model_path);
       pre.drafter_arg = drafter_arg;
       pre.mmproj_path = mmproj_path;
-      const bool existed = (bundle_map.find(primary_bundle.model_id) != bundle_map.end());
+      const bool existed = (existing_it != bundle_map.end());
       bundle_map[primary_bundle.model_id] = pre;
       axd::server::ModelCatalogInfo mi;
       mi.id = primary_bundle.model_id;
@@ -2597,6 +2628,36 @@ int cmd_serve(int argc, char** argv) {
         std::printf("[ROUTER] Loading dense model '%s' on demand...\n", req_id.c_str());
         return load_dense_server_runtime(m_path, re.drafter_arg, re.mmproj_path, re.b.model_id,
                                          re.b.quant_tag, re.b.total_bytes, pr, hw, lp);
+      } catch (const std::exception& e) {
+        err_out = e.what();
+        return nullptr;
+      }
+    });
+  } else if (!model_path.empty()) {
+    // P1-6: Register single-model catalog & reload callback so POST /v1/models/unload + /v1/models/load
+    // works cleanly instead of permanently bricking a single-model server!
+    axd::server::ModelCatalogInfo mi;
+    mi.id = srv_cfg.model_id;
+    mi.path = model_path;
+    mi.drafter_path = (drafter_arg != "suffix" && drafter_arg != "none") ? drafter_arg : std::string();
+    mi.vision_path = mmproj_path;
+    mi.size_bytes = primary_bundle.total_bytes;
+    mi.quantization = primary_bundle.quant_tag;
+    mi.context_length = lp.max_ctx;
+    mi.loaded = false;
+    server.set_model_catalog({std::move(mi)});
+    const std::string configured_id = srv_cfg.model_id;
+    server.set_model_loader([configured_id, model_path, drafter_arg, mmproj_path, primary_bundle, &pr, &hw, &lp](
+                                const std::string& req_id, std::string& err_out)
+                                -> std::unique_ptr<axd::server::LoadedModelRuntime> {
+      try {
+        if (req_id != configured_id) {
+          err_out = "Unknown model '" + req_id + "' (configured model is '" + configured_id + "')";
+          return nullptr;
+        }
+        std::printf("[SERVE] Reloading dense model '%s'...\n", configured_id.c_str());
+        return load_dense_server_runtime(model_path, drafter_arg, mmproj_path, configured_id,
+                                         primary_bundle.quant_tag, primary_bundle.total_bytes, pr, hw, lp);
       } catch (const std::exception& e) {
         err_out = e.what();
         return nullptr;

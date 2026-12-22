@@ -622,8 +622,103 @@ struct HttpServer::Impl {
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
-    svr.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
+    auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
+      while (true) {
+        {
+          std::unique_lock lk(state_mu);
+          load_cv.wait(lk, [this] { return !loading || shutting_down; });
+          // P1-9: NEVER acquire swap_mu while holding state_mu (strict global lock order: swap_mu BEFORE state_mu)!
+          if (shutting_down) return std::unique_lock<std::mutex>{};
+        }
+        std::unique_lock<std::mutex> slk(swap_mu);
+        std::lock_guard lk(state_mu);
+        if (shutting_down) return std::unique_lock<std::mutex>{};
+        if (!loading) return slk;
+      }
+    };
+    auto execute_swap_locked = [this](const std::string& swap_body, HttpServer::SwapFn& fn_copy) -> HttpReply {
+      struct SwapGuard {
+        Impl* self;
+        ~SwapGuard() {
+          std::lock_guard lk(self->state_mu);
+          self->swapping = false;
+        }
+      } sguard{this};
+      auto publish = [this](Api* next_api) {
+        std::unique_lock lk(state_mu);
+        if (!next_api) {
+          active_api = nullptr;
+          inflight_cv.wait(lk, [this] { return inflight == 0; });
+          cancel_api = nullptr;
+        } else if (!shutting_down) {
+          active_api = next_api;
+          cancel_api = next_api;
+          loading = false;
+          pending_model.clear();
+        }
+      };
+      try {
+        return fn_copy(swap_body, publish);
+      } catch (const std::exception& e) {
+        return HttpReply{500, "application/json", json_error(e.what(), "server_error")};
+      }
+    };
+    svr.Post("/v1/responses", [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
+                                  const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
+      // Optional Router Mode on-demand load/swap when requested model is in catalog (NEVER swaps on unknown models!).
+      std::string want_model;
+      try {
+        const auto j = nlohmann::json::parse(req.body);
+        if (j.is_object() && j.contains("model") && j["model"].is_string()) {
+          want_model = j["model"].get<std::string>();
+        }
+      } catch (...) {
+      }
+      if (!want_model.empty()) {
+        bool need_router_swap = false;
+        {
+          std::lock_guard lk(state_mu);
+          const bool active_matches = (active_api != nullptr && active_api->model_id() == want_model);
+          if (!active_matches && swap_fn) {
+            for (const auto& entry : catalog) {
+              if (entry.id == want_model) {
+                need_router_swap = true;
+                break;
+              }
+            }
+          }
+        }
+        if (need_router_swap) {
+          std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+          if (!slk.owns_lock()) {
+            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+            return;
+          }
+          HttpServer::SwapFn fn_copy;
+          bool already_loaded = false;
+          {
+            std::lock_guard lk(state_mu);
+            if (shutting_down) {
+              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+              return;
+            }
+            if (active_api && active_api->model_id() == want_model) {
+              already_loaded = true;
+            } else {
+              fn_copy = swap_fn;
+              if (fn_copy) swapping = true;
+            }
+          }
+          if (!already_loaded && fn_copy) {
+            const HttpReply sr = execute_swap_locked(nlohmann::json{{"model", want_model}}.dump(), fn_copy);
+            if (sr.status != 200) {
+              reply(res, sr);
+              return;
+            }
+          }
+        }
+      }
       Api::ResponsesResult rr;
       std::shared_ptr<StreamCounterGuard> sg;
       {
@@ -719,20 +814,13 @@ struct HttpServer::Impl {
       nlohmann::ordered_json out = {{"object", "list"}, {"data", std::move(arr)}};
       reply(res, HttpReply{200, "application/json", out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
     });
-    auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
-      while (true) {
-        {
-          std::unique_lock lk(state_mu);
-          load_cv.wait(lk, [this] { return !loading || shutting_down; });
-          if (shutting_down) return std::unique_lock<std::mutex>(swap_mu);
-        }
-        std::unique_lock<std::mutex> slk(swap_mu);
-        std::lock_guard lk(state_mu);
-        if (!loading || shutting_down) return slk;
-      }
-    };
-    auto handle_swap_or_load = [this, wait_for_initial_load_and_lock_swap](const httplib::Request& req, httplib::Response& res) {
+    auto handle_swap_or_load = [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
+                                   const httplib::Request& req, httplib::Response& res) {
       std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+      if (!slk.owns_lock()) {
+        reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+        return;
+      }
       HttpServer::SwapFn fn_copy;
       {
         std::lock_guard lk(state_mu);
@@ -747,36 +835,16 @@ struct HttpServer::Impl {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model hot-swap not enabled on this server","type":"invalid_request_error"}})"});
         return;
       }
-      struct SwapGuard {
-        Impl* self;
-        ~SwapGuard() {
-          std::lock_guard lk(self->state_mu);
-          self->swapping = false;
-        }
-      } sguard{this};
-      auto publish = [this](Api* next_api) {
-        std::unique_lock lk(state_mu);
-        if (!next_api) {
-          active_api = nullptr;
-          inflight_cv.wait(lk, [this] { return inflight == 0; });
-          cancel_api = nullptr;
-        } else if (!shutting_down) {
-          active_api = next_api;
-          cancel_api = next_api;
-          loading = false;
-          pending_model.clear();
-        }
-      };
-      try {
-        reply(res, fn_copy(req.body, publish));
-      } catch (const std::exception& e) {
-        reply(res, HttpReply{500, "application/json", json_error(e.what(), "server_error")});
-      }
+      reply(res, execute_swap_locked(req.body, fn_copy));
     };
     svr.Post("/v1/models/swap", handle_swap_or_load);
     svr.Post("/v1/models/load", handle_swap_or_load);
     svr.Post("/v1/models/unload", [this, wait_for_initial_load_and_lock_swap](const httplib::Request&, httplib::Response& res) {
       std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+      if (!slk.owns_lock()) {
+        reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+        return;
+      }
       HttpServer::UnloadFn fn_copy;
       {
         std::lock_guard lk(state_mu);
@@ -784,8 +852,11 @@ struct HttpServer::Impl {
           reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
           return;
         }
-        fn_copy = unload_fn;
-        if (fn_copy) swapping = true;
+        // P1-6: Never allow unload without a reloadable swap_fn (would permanently brick the server)!
+        if (swap_fn && unload_fn) {
+          fn_copy = unload_fn;
+          swapping = true;
+        }
       }
       if (!fn_copy) {
         reply(res, HttpReply{501, "application/json", R"({"error":{"message":"model unload not enabled on this server","type":"invalid_request_error"}})"});

@@ -32,6 +32,7 @@ struct DiscoveredBundle {
   std::string source_dir;              // Canonical directory holding primary model file
   uint64_t total_bytes = 0;            // Combined size across shards / primary model file
   int shard_count = 1;                 // >1 for split GGUF bundles
+  std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths when shard_count > 1
   bool is_fitq = false;                // True when model_path is a FITQ 1.0 container
 };
 
@@ -46,6 +47,7 @@ struct HfSpec {
   std::string repo;           // "org/repo"
   std::string quant_filter;   // Optional ":Q4_K_M" or ":FITQ" filter (empty = auto)
   std::string revision = "main";
+  bool explicit_revision = false;  // True when user explicitly passed `@rev` / `@tag` / `@sha`
   bool valid = false;
 };
 

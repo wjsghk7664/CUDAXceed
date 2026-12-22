@@ -200,21 +200,15 @@ class DenseBackend final : public Backend {
     ecfg.kv_int8_override = kv_fp4 ? 0 : (kv_int8 ? 1 : 0);
 
     auto finalize_ctx_and_pool = [&](const auto& model_spec) {
-      if (ctx_is_auto) {
-        const auto rec = axd::plan::recommend_auto_context_length(model_spec, hw, plan_opts);
-        req_ctx = rec.recommended_context;
-        plan_opts.max_context = req_ctx;
-      }
-      const int64_t auto_pool_i64 = std::clamp<int64_t>(
-          static_cast<int64_t>(user_slots) * static_cast<int64_t>(req_ctx),
-          static_cast<int64_t>(req_ctx),
-          65536LL);
-      const int paged_kv_toks = has_opt(opt, "paged-kv-tokens")
-                                    ? std::max(0, parse_int_opt(opt, "paged-kv-tokens", static_cast<int>(auto_pool_i64)))
-                                    : static_cast<int>(auto_pool_i64);
-      plan_opts.paged_kv_pool_tokens = paged_kv_toks;
+      const bool has_explicit_pool = has_opt(opt, "paged-kv-tokens");
+      const int explicit_pool = has_explicit_pool ? std::max(0, parse_int_opt(opt, "paged-kv-tokens", 0)) : 0;
+      const auto resolved = axd::plan::resolve_auto_context_and_paged_pool(
+          model_spec, hw, plan_opts, user_slots, ctx_is_auto, req_ctx, has_explicit_pool, explicit_pool);
+      req_ctx = resolved.context;
+      plan_opts.max_context = req_ctx;
+      plan_opts.paged_kv_pool_tokens = resolved.paged_kv_pool_tokens;
       ecfg.max_context = req_ctx;
-      ecfg.paged_kv_pool_tokens = paged_kv_toks;
+      ecfg.paged_kv_pool_tokens = resolved.paged_kv_pool_tokens;
     };
 
     const bool is_fitq1 = fitq::FitqFile::is_fitq_path(mp);

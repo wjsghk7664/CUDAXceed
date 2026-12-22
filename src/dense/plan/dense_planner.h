@@ -156,6 +156,12 @@ struct AutoContextRecommendation {
   std::string reason;
 };
 
+struct AutoContextAndPoolResult {
+  int context = 4096;
+  int paged_kv_pool_tokens = 0;
+  AutoContextRecommendation rec;
+};
+
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
@@ -164,6 +170,17 @@ AutoContextRecommendation recommend_auto_context_length(
     const model::DenseModelSpec& model,
     const HardwareEnvelope& hw,
     const PlanOptions& base_opts,
+    const std::function<bool(int)>& extra_fit_check = {},
+    const std::function<void(int, PlanOptions&)>& customize_opts = {});
+AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    int user_slots,
+    bool ctx_is_auto,
+    int explicit_ctx,
+    bool has_explicit_pool,
+    int explicit_pool_tokens,
     const std::function<bool(int)>& extra_fit_check = {});
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 

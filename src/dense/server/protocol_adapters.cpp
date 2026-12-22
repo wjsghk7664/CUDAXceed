@@ -257,6 +257,9 @@ bool parse_anthropic_messages_request(const JsonValue& body,
     } else {
       out.tool_choice = ToolChoiceMode::Auto;
     }
+    if (const auto* dpt = tc->find("disable_parallel_tool_use"); dpt && dpt->is_bool() && dpt->b) {
+      out.parallel_tool_calls = false;
+    }
   }
 
   // Messages
@@ -534,6 +537,9 @@ bool parse_openai_responses_request(const JsonValue& body,
       out.tools.push_back(std::move(td));
     }
   }
+  if (const auto* ptc = body.find("parallel_tool_calls"); ptc && ptc->is_bool()) {
+    out.parallel_tool_calls = ptc->b;
+  }
   if (const auto* tc = body.find("tool_choice"); tc && !tc->is_null()) {
     if (tc->is_string()) {
       if (tc->str == "none") out.tool_choice = ToolChoiceMode::None;
@@ -724,10 +730,10 @@ std::string ResponsesSseFormatter::emit_created() {
   return format_openai_responses_sse_event("response.created", ev.str());
 }
 
-std::string ResponsesSseFormatter::close_reasoning_if_open() {
+std::string ResponsesSseFormatter::close_reasoning_if_open(std::string_view final_status) {
   if (reasoning_out_idx_ < 0) return {};
   std::string out;
-  const std::string item_id = "rs_" + resp_id_;
+  const std::string item_id = cur_reasoning_id_;
   {
     vx::JsonWriter d;
     d.begin_object()
@@ -747,7 +753,7 @@ std::string ResponsesSseFormatter::close_reasoning_if_open() {
         .key("item").begin_object()
         .key("id").value(item_id)
         .key("type").value("reasoning")
-        .key("status").value("completed")
+        .key("status").value(final_status)
         .key("summary").begin_array()
         .begin_object().key("type").value("summary_text").key("text").value(reasoning_acc_).end_object()
         .end_array()
@@ -755,14 +761,23 @@ std::string ResponsesSseFormatter::close_reasoning_if_open() {
         .end_object();
     out += format_openai_responses_sse_event("response.output_item.done", done.str());
   }
+  CompletedItem ci;
+  ci.kind = ItemKind::Reasoning;
+  ci.output_index = reasoning_out_idx_;
+  ci.id = item_id;
+  ci.status = std::string(final_status);
+  ci.text = reasoning_acc_;
+  completed_items_.push_back(std::move(ci));
   reasoning_out_idx_ = -1;
+  cur_reasoning_id_.clear();
+  reasoning_acc_.clear();
   return out;
 }
 
-std::string ResponsesSseFormatter::close_text_if_open() {
+std::string ResponsesSseFormatter::close_text_if_open(std::string_view final_status) {
   if (message_out_idx_ < 0) return {};
   std::string out;
-  const std::string item_id = "msg_" + resp_id_;
+  const std::string item_id = cur_message_id_;
   {
     vx::JsonWriter d;
     d.begin_object()
@@ -782,7 +797,7 @@ std::string ResponsesSseFormatter::close_text_if_open() {
         .key("item").begin_object()
         .key("id").value(item_id)
         .key("type").value("message")
-        .key("status").value("completed")
+        .key("status").value(final_status)
         .key("role").value("assistant")
         .key("content").begin_array()
         .begin_object()
@@ -795,23 +810,34 @@ std::string ResponsesSseFormatter::close_text_if_open() {
         .end_object();
     out += format_openai_responses_sse_event("response.output_item.done", done.str());
   }
+  CompletedItem ci;
+  ci.kind = ItemKind::Message;
+  ci.output_index = message_out_idx_;
+  ci.id = item_id;
+  ci.status = std::string(final_status);
+  ci.text = text_acc_;
+  completed_items_.push_back(std::move(ci));
   message_out_idx_ = -1;
+  cur_message_id_.clear();
+  text_acc_.clear();
   return out;
 }
 
 std::string ResponsesSseFormatter::emit_reasoning_delta(std::string_view delta) {
   if (delta.empty()) return {};
   std::string out = emit_created();
-  const std::string item_id = "rs_" + resp_id_;
   if (reasoning_out_idx_ < 0) {
     out += close_text_if_open();
     reasoning_out_idx_ = next_output_idx_++;
+    const int seq = next_reasoning_seq_++;
+    cur_reasoning_id_ = (seq == 0) ? ("rs_" + resp_id_) : ("rs_" + resp_id_ + "_" + std::to_string(seq));
+    reasoning_acc_.clear();
     vx::JsonWriter add;
     add.begin_object()
         .key("type").value("response.output_item.added")
         .key("output_index").value(reasoning_out_idx_)
         .key("item").begin_object()
-        .key("id").value(item_id)
+        .key("id").value(cur_reasoning_id_)
         .key("type").value("reasoning")
         .key("status").value("in_progress")
         .key("summary").begin_array().end_array()
@@ -823,7 +849,7 @@ std::string ResponsesSseFormatter::emit_reasoning_delta(std::string_view delta) 
   vx::JsonWriter ev;
   ev.begin_object()
       .key("type").value("response.reasoning_summary_text.delta")
-      .key("item_id").value(item_id)
+      .key("item_id").value(cur_reasoning_id_)
       .key("output_index").value(reasoning_out_idx_)
       .key("summary_index").value(0)
       .key("delta").value(delta)
@@ -835,16 +861,18 @@ std::string ResponsesSseFormatter::emit_reasoning_delta(std::string_view delta) 
 std::string ResponsesSseFormatter::emit_text_delta(std::string_view delta) {
   if (delta.empty()) return {};
   std::string out = emit_created();
-  const std::string item_id = "msg_" + resp_id_;
   if (message_out_idx_ < 0) {
     out += close_reasoning_if_open();
     message_out_idx_ = next_output_idx_++;
+    const int seq = next_message_seq_++;
+    cur_message_id_ = (seq == 0) ? ("msg_" + resp_id_) : ("msg_" + resp_id_ + "_" + std::to_string(seq));
+    text_acc_.clear();
     vx::JsonWriter add;
     add.begin_object()
         .key("type").value("response.output_item.added")
         .key("output_index").value(message_out_idx_)
         .key("item").begin_object()
-        .key("id").value(item_id)
+        .key("id").value(cur_message_id_)
         .key("type").value("message")
         .key("status").value("in_progress")
         .key("role").value("assistant")
@@ -854,10 +882,11 @@ std::string ResponsesSseFormatter::emit_text_delta(std::string_view delta) {
     out += format_openai_responses_sse_event("response.output_item.added", add.str());
   }
   text_acc_.append(delta);
+  total_text_acc_.append(delta);
   vx::JsonWriter ev;
   ev.begin_object()
       .key("type").value("response.output_text.delta")
-      .key("item_id").value(item_id)
+      .key("item_id").value(cur_message_id_)
       .key("output_index").value(message_out_idx_)
       .key("content_index").value(0)
       .key("delta").value(delta)
@@ -927,15 +956,91 @@ std::string ResponsesSseFormatter::emit_tool_call(const ToolCall& tc) {
         .end_object();
     out += format_openai_responses_sse_event("response.output_item.done", done.str());
   }
+  CompletedItem ci;
+  ci.kind = ItemKind::FunctionCall;
+  ci.output_index = idx;
+  ci.id = item_id;
+  ci.status = "completed";
+  ci.call_id = call_id;
+  ci.name = tc.name;
+  ci.arguments = args;
+  completed_items_.push_back(std::move(ci));
   return out;
 }
 
-std::string ResponsesSseFormatter::emit_completed(const CanonicalChatResult& res, std::string_view prebuilt_response_json) {
+std::string ResponsesSseFormatter::close_open_items_for_completion(const CanonicalChatResult& res) {
   std::string out = emit_created();
-  out += close_reasoning_if_open();
-  out += close_text_if_open();
+  const char* term_item_status = (res.finish_reason == "length") ? "incomplete" : "completed";
+  out += close_reasoning_if_open(term_item_status);
+  out += close_text_if_open(term_item_status);
+  return out;
+}
+
+std::string ResponsesSseFormatter::build_final_response_json(const CanonicalChatResult& res) const {
+  if (completed_items_.empty()) {
+    return format_openai_responses_object(resp_id_, model_, created_at_, res);
+  }
+  const bool is_inc = (res.finish_reason == "length");
+  const char* status = is_inc ? "incomplete" : "completed";
+  vx::JsonWriter jw;
+  jw.begin_object();
+  jw.key("id").value(resp_id_);
+  jw.key("object").value("response");
+  jw.key("created_at").value(created_at_);
+  jw.key("status").value(status);
+  if (is_inc) {
+    jw.key("incomplete_details").begin_object().key("reason").value("max_output_tokens").end_object();
+  } else {
+    jw.key("incomplete_details").null();
+  }
+  jw.key("model").value(model_);
+  jw.key("output").begin_array();
+  for (size_t i = 0; i < completed_items_.size(); ++i) {
+    const auto& ci = completed_items_[i];
+    const std::string item_st = (is_inc && i + 1 == completed_items_.size()) ? "incomplete" : ci.status;
+    jw.begin_object();
+    jw.key("id").value(ci.id);
+    if (ci.kind == ItemKind::Reasoning) {
+      jw.key("type").value("reasoning");
+      jw.key("status").value(item_st);
+      jw.key("summary").begin_array();
+      jw.begin_object().key("type").value("summary_text").key("text").value(ci.text).end_object();
+      jw.end_array();
+    } else if (ci.kind == ItemKind::Message) {
+      jw.key("type").value("message");
+      jw.key("status").value(item_st);
+      jw.key("role").value("assistant");
+      jw.key("content").begin_array();
+      jw.begin_object()
+          .key("type").value("output_text")
+          .key("text").value(ci.text)
+          .key("annotations").begin_array().end_array()
+          .end_object();
+      jw.end_array();
+    } else {
+      jw.key("type").value("function_call");
+      jw.key("status").value(item_st);
+      jw.key("call_id").value(ci.call_id);
+      jw.key("name").value(ci.name);
+      jw.key("arguments").value(ci.arguments);
+    }
+    jw.end_object();
+  }
+  jw.end_array();
+  jw.key("output_text").value(!total_text_acc_.empty() ? total_text_acc_ : res.content);
+  jw.key("usage").begin_object();
+  jw.key("input_tokens").value(res.prompt_tokens);
+  jw.key("output_tokens").value(res.completion_tokens);
+  jw.key("total_tokens").value(res.prompt_tokens + res.completion_tokens);
+  jw.end_object();
+  jw.end_object();
+  return jw.str();
+}
+
+std::string ResponsesSseFormatter::emit_completed(const CanonicalChatResult& res, std::string_view prebuilt_response_json) {
+  std::string out = close_open_items_for_completion(res);
   const std::string final_json = prebuilt_response_json.empty()
-                                     ? format_openai_responses_object(resp_id_, model_, created_at_, res)
+                                     ? build_final_response_json(res)
                                      : std::string(prebuilt_response_json);
   const char* term_ev = (res.finish_reason == "length") ? "response.incomplete" : "response.completed";
   vx::JsonWriter fin;

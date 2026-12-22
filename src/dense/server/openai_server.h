@@ -454,7 +454,11 @@ class OpenAIServer {
   };
 
   std::unique_ptr<ActiveRuntime> build_active_runtime(std::unique_ptr<LoadedModelRuntime> rt);
-  bool ensure_model_loaded(const std::string& requested_model, std::string& err_out);
+  bool catalog_contains(const std::string& model_id) const;
+  bool acquire_model_runtime(const std::string& requested_model,
+                             std::shared_lock<std::shared_mutex>& rlk_out,
+                             std::string& err_out,
+                             int& http_status_out);
   std::string cors_headers_block() const;
   bool send_http_response_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
                                std::string_view content_type, std::string_view body,

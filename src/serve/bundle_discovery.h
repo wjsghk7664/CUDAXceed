@@ -23,6 +23,7 @@ struct DiscoveredServeBundle {
   std::string quant_tag;               // Inferred quantization tag (e.g., Q4_K_M, FITQ_T3P5)
   uint64_t total_bytes = 0;            // Combined size across shards / primary file
   int shard_count = 1;                 // >1 for split GGUF bundles
+  std::vector<std::filesystem::path> shard_paths;  // Exact verified 1-per-index shard paths when shard_count > 1
   bool is_fitq = false;
   bool is_ds41_dir = false;
 };

@@ -1,96 +1,142 @@
-#!/usr/bin/env bash
-# CUDAXceed (`vx`) Linux Installer (x86_64 & ARM64)
+#!/usr/bin/env sh
+# CUDAXceed (`vx`) One-Line Linux Installer
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/CUDAXceed/main/scripts/install.sh | bash
-# Optional env vars:
-#   VX_VERSION=v0.4.0              Install a specific release tag (default: latest)
-#   VX_INSTALL_DIR=/usr/local/bin  Destination directory (default: $HOME/.local/bin)
-#   VX_REPO=wjsghk7664/CUDAXceed   Override GitHub repository
-#   VX_ASSET=<asset-name>          Override release asset filename
-set -euo pipefail
+#   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/CUDAXceed/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/wjsghk7664/CUDAXceed/main/scripts/install.sh | sh -s -- --host
+#   VX_VERSION=v0.5.0 VX_INSTALL_DIR=$HOME/.local/bin sh install.sh
+set -eu
 
 REPO="${VX_REPO:-wjsghk7664/CUDAXceed}"
 VERSION="${VX_VERSION:-latest}"
+VARIANT="${VX_VARIANT:-cuda}"
 INSTALL_DIR="${VX_INSTALL_DIR:-$HOME/.local/bin}"
 
-OS="$(uname -s)"
-if [[ "$OS" != "Linux" ]]; then
-  echo "Error: install.sh supports Linux only (detected: $OS). On Windows, use scripts/install.ps1." >&2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host) VARIANT="host"; shift ;;
+    --cuda) VARIANT="cuda"; shift ;;
+    --version) VERSION="${2:?--version requires a tag}"; shift 2 ;;
+    --install-dir) INSTALL_DIR="${2:?--install-dir requires a path}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: install.sh [--cuda|--host] [--version <tag>] [--install-dir <dir>]"
+      exit 0 ;;
+    *)
+      echo "[CUDAXceed] Unknown argument: $1" >&2
+      exit 1 ;;
+  esac
+done
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "amd64" ]; then
+  echo "[CUDAXceed] Unsupported architecture: $ARCH (currently x86_64 Linux is supported)." >&2
   exit 1
 fi
 
-ARCH="$(uname -m)"
-if [[ -n "${VX_ASSET:-}" ]]; then
-  ASSET="$VX_ASSET"
-else
-  case "$ARCH" in
-    x86_64|amd64)
-      ASSET="vx-linux-x86_64-cuda"
-      ;;
-    aarch64|arm64)
-      ASSET="vx-linux-aarch64-cuda"
-      ;;
-    *)
-      echo "Error: unsupported CPU architecture '$ARCH' (expected x86_64 or aarch64)." >&2
-      exit 1
-      ;;
-  esac
+if ! command -v curl >/dev/null 2>&1; then
+  echo "[CUDAXceed] curl is required." >&2
+  exit 1
+fi
+if ! command -v tar >/dev/null 2>&1; then
+  echo "[CUDAXceed] tar is required." >&2
+  exit 1
 fi
 
-if [[ "$VERSION" == "latest" ]]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+# Resolve exact release tag so asset names match `.github/workflows/release.yml`:
+#   cudaxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-allarch.tar.gz
+#   cudaxceed-${SAFE_TAG}-linux-x86_64-host.tar.gz
+#   SHA256SUMS.txt
+TAG="$VERSION"
+if [ "$TAG" = "latest" ]; then
+  TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$TAG" ]; then
+    echo "[CUDAXceed] Failed to resolve latest release tag from https://github.com/$REPO/releases" >&2
+    exit 1
+  fi
 fi
 
+SAFE_TAG="$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9._-' '-')"
+if [ "$VARIANT" = "host" ]; then
+  ASSET="cudaxceed-${SAFE_TAG}-linux-x86_64-host.tar.gz"
+else
+  ASSET="cudaxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-allarch.tar.gz"
+fi
+
+BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+URL="$BASE_URL/$ASSET"
+SHA_URL="$BASE_URL/SHA256SUMS.txt"
+
+mkdir -p "$INSTALL_DIR"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[vx] Downloading ${ASSET} (${VERSION}) from ${REPO}..."
-curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fL --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+TMP_ARCHIVE="$TMP_DIR/$ASSET"
+TMP_SHA="$TMP_DIR/SHA256SUMS.txt"
 
-EXPECTED_SHA="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [[ -z "$EXPECTED_SHA" ]]; then
-  echo "Error: could not find ${ASSET} entry in SHA256SUMS.txt" >&2
+echo "[CUDAXceed] Downloading $ASSET ($TAG)..."
+if ! curl -fL --progress-bar "$URL" -o "$TMP_ARCHIVE"; then
+  echo "[CUDAXceed] Download failed: $URL" >&2
+  echo "[CUDAXceed] Check available releases at https://github.com/$REPO/releases" >&2
   exit 1
 fi
 
+echo "[CUDAXceed] Verifying SHA-256 checksum via SHA256SUMS.txt..."
+if ! curl -fsSL "$SHA_URL" -o "$TMP_SHA"; then
+  echo "[CUDAXceed] Failed to download SHA256SUMS.txt from $SHA_URL; refusing unverified install." >&2
+  exit 1
+fi
+EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f || $2 == "./"f { print tolower($1); exit }' "$TMP_SHA")"
+if [ -z "$EXPECTED" ]; then
+  echo "[CUDAXceed] Checksum entry for $ASSET not found in SHA256SUMS.txt!" >&2
+  exit 1
+fi
 if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+  GOT="$(sha256sum "$TMP_ARCHIVE" | awk '{print tolower($1)}')"
 elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+  GOT="$(shasum -a 256 "$TMP_ARCHIVE" | awk '{print tolower($1)}')"
 else
-  echo "Error: neither sha256sum nor shasum is installed; cannot verify checksum." >&2
+  echo "[CUDAXceed] Neither sha256sum nor shasum found; cannot verify SHA-256." >&2
   exit 1
 fi
-
-if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-  echo "Error: SHA-256 mismatch for ${ASSET}!" >&2
-  echo "  expected: ${EXPECTED_SHA}" >&2
-  echo "  actual  : ${ACTUAL_SHA}" >&2
+if [ "$EXPECTED" != "$GOT" ]; then
+  echo "[CUDAXceed] SHA-256 mismatch! expected=$EXPECTED got=$GOT" >&2
   exit 1
 fi
-echo "[vx] SHA-256 verified (${ACTUAL_SHA:0:16}...)"
+echo "[CUDAXceed] SHA-256 verified ($GOT)."
 
-mkdir -p "$INSTALL_DIR"
-install -m 0755 "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/vx"
+EXTRACT_DIR="$TMP_DIR/extract"
+mkdir -p "$EXTRACT_DIR"
+tar -xzf "$TMP_ARCHIVE" -C "$EXTRACT_DIR"
 
-echo "[vx] Installed to ${INSTALL_DIR}/vx"
-"${INSTALL_DIR}/vx" --version || true
+INSTALLED=0
+for bin_name in vx vx-serve vx-spec vx-prefill; do
+  FOUND="$(find "$EXTRACT_DIR" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
+  if [ -n "$FOUND" ]; then
+    chmod +x "$FOUND"
+    mv -f "$FOUND" "$INSTALL_DIR/$bin_name"
+    echo "[CUDAXceed] Installed $INSTALL_DIR/$bin_name"
+    INSTALLED=$((INSTALLED + 1))
+  fi
+done
+
+if [ "$INSTALLED" -eq 0 ]; then
+  echo "[CUDAXceed] Archive $ASSET did not contain a 'vx' binary!" >&2
+  exit 1
+fi
 
 case ":$PATH:" in
-  *":${INSTALL_DIR}:"*) ;;
+  *":$INSTALL_DIR:"*) ;;
   *)
-    echo ""
-    echo "Add ${INSTALL_DIR} to your PATH:"
-    echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+      if [ -f "$rc" ] && ! grep -q "$INSTALL_DIR" "$rc"; then
+        printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$rc"
+      fi
+    done
+    echo "[CUDAXceed] Added $INSTALL_DIR to PATH (restart shell or run: export PATH=\"$INSTALL_DIR:\$PATH\")."
     ;;
 esac
 
-echo ""
-echo "Quick Start:"
-echo "  vx probe"
-echo "  vx pull --list"
-echo "  vx serve <model.gguf|dir>"
-echo "  vx dense serve <model.gguf|.fitq|dir>"
+echo "[CUDAXceed] Ready! Try:"
+echo "  vx --version"
+echo "  vx serve <model.gguf|model.fitq|dir> --ctx auto"
+echo "  vx dense pull hf:<org>/<repo>:Q4_K_M"

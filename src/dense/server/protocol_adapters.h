@@ -23,6 +23,7 @@ struct CanonicalChatRequest {
   std::vector<ToolDef> tools;
   ToolChoiceMode tool_choice = ToolChoiceMode::Auto;
   std::string forced_tool_name;
+  bool parallel_tool_calls = true;
   std::string json_schema_str;
   std::vector<std::string> stop_sequences;
   bool stream = false;
@@ -108,8 +109,9 @@ std::string format_openai_responses_object(const std::string& resp_id,
 std::string format_openai_responses_sse_event(std::string_view event_name, std::string_view json_data);
 
 // Stateful SSE event builder for OpenAI Responses API (`/v1/responses`, `stream: true`).
-// Uses independent `next_tool_call_idx_` so streamed `function_call` `item_id`s (`fc_<resp_id>_0`, ...)
-// match `format_openai_responses_object(...)` 1:1 even after reasoning and message output items!
+// Tracks per-output-item ID & segment buffers across interleaved `Text A -> Tool call -> Text B`,
+// guarantees matching `output_index` / `item_id`s in final `response.output`, and emits
+// `event: response.incomplete` with `incomplete_details` when truncated (`finish_reason == "length"`).
 class ResponsesSseFormatter {
  public:
   ResponsesSseFormatter(std::string resp_id, std::string model, int64_t created_at);
@@ -118,21 +120,43 @@ class ResponsesSseFormatter {
   std::string emit_reasoning_delta(std::string_view delta);
   std::string emit_text_delta(std::string_view delta);
   std::string emit_tool_call(const ToolCall& tc);
+  // Closes any still-open output item (marking it `"incomplete"` when truncated) and returns its SSE events
+  // along with the exact final response JSON matching every emitted `output_index` and `item_id` 1:1.
+  std::string close_open_items_for_completion(const CanonicalChatResult& res);
+  std::string build_final_response_json(const CanonicalChatResult& res) const;
   std::string emit_completed(const CanonicalChatResult& res, std::string_view prebuilt_response_json = "");
 
  private:
-  std::string close_reasoning_if_open();
-  std::string close_text_if_open();
+  enum class ItemKind : uint8_t { Reasoning = 0, Message = 1, FunctionCall = 2 };
+  struct CompletedItem {
+    ItemKind kind = ItemKind::Message;
+    int output_index = 0;
+    std::string id;
+    std::string status = "completed";
+    std::string text;      // reasoning summary or message output_text
+    std::string call_id;
+    std::string name;
+    std::string arguments;
+  };
+
+  std::string close_reasoning_if_open(std::string_view final_status = "completed");
+  std::string close_text_if_open(std::string_view final_status = "completed");
 
   std::string resp_id_;
   std::string model_;
   int64_t created_at_ = 0;
   int next_output_idx_ = 0;
+  int next_reasoning_seq_ = 0;
+  int next_message_seq_ = 0;
   int next_tool_call_idx_ = 0;
   int reasoning_out_idx_ = -1;
   int message_out_idx_ = -1;
+  std::string cur_reasoning_id_;
+  std::string cur_message_id_;
   std::string reasoning_acc_;
   std::string text_acc_;
+  std::string total_text_acc_;
+  std::vector<CompletedItem> completed_items_;
   bool created_emitted_ = false;
 };
 

@@ -213,33 +213,133 @@ const I18N = {
 
 let lang = localStorage.getItem("cx_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
 let theme = localStorage.getItem("cx_theme") || "dark";
-let chats = [];
-try { chats = JSON.parse(localStorage.getItem("cx_chats") || "[]"); } catch { chats = []; }
-if (!Array.isArray(chats) || !chats.length) chats = [{ id: "c_" + Date.now(), title: "", messages: [] }];
+const CHAT_KEY_PFX = "cx_chat_";
+const CHAT_ORDER_KEY = "cx_chat_order";
+const CHAT_DEL_KEY = "cx_chat_deleted";
+function makeChat(){
+  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], rev: 1, updatedAt: Date.now() };
+}
+function touchChat(c){
+  if (!c) return;
+  c.rev = (c.rev || 0) + 1;
+  c.updatedAt = Date.now();
+}
+function readJsonKey(k, fallback){
+  try { const v = JSON.parse(localStorage.getItem(k) || ""); return v ?? fallback; } catch { return fallback; }
+}
+function loadChatsFromStorage(){
+  const deleted = readJsonKey(CHAT_DEL_KEY, {});
+  const order = readJsonKey(CHAT_ORDER_KEY, []);
+  const byId = new Map();
+  for (let i = 0; i < localStorage.length; i++){
+    const k = localStorage.key(i);
+    if (!k || !k.startsWith(CHAT_KEY_PFX)) continue;
+    const id = k.slice(CHAT_KEY_PFX.length);
+    if (deleted[id]) continue;
+    const rec = readJsonKey(k, null);
+    if (rec && rec.id) byId.set(rec.id, rec);
+  }
+  if (!byId.size){
+    const legacy = readJsonKey("cx_chats", []);
+    if (Array.isArray(legacy)){
+      for (const c of legacy){
+        if (c && c.id && !deleted[c.id]){
+          if (!c.rev) c.rev = 1;
+          if (!c.updatedAt) c.updatedAt = Date.now();
+          byId.set(c.id, c);
+        }
+      }
+    }
+  }
+  const out = [];
+  if (Array.isArray(order)){
+    for (const id of order){
+      if (byId.has(id)){ out.push(byId.get(id)); byId.delete(id); }
+    }
+  }
+  for (const rem of Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))){
+    out.push(rem);
+  }
+  return out;
+}
+function mergeChatLists(localList, remoteList, deleted){
+  const merged = new Map();
+  for (const c of remoteList){
+    if (!c || !c.id || deleted[c.id]) continue;
+    merged.set(c.id, c);
+  }
+  for (const c of localList){
+    if (!c || !c.id || deleted[c.id]) continue;
+    const ex = merged.get(c.id);
+    if (!ex || (c.rev || 0) > (ex.rev || 0) || ((c.rev || 0) === (ex.rev || 0) && (c.updatedAt || 0) >= (ex.updatedAt || 0))){
+      merged.set(c.id, c);
+    }
+  }
+  return Array.from(merged.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+let chats = loadChatsFromStorage();
+if (!chats.length) chats = [makeChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 let editingState = null;  // { chatId, index }
 let abortCtrl = null;
-let serverInfo = { model: "default", vision: false, max_context: 4096 };
+let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
+let loadedModels = new Set();
 
 const $ = id => document.getElementById(id);
 const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function saveChats(){
-  try {
-    localStorage.setItem("cx_chats", JSON.stringify(chats));
-  } catch (e) {
-    const b = $("loadBanner");
-    if (b) {
-      b.textContent = lang === "ko"
-        ? "브라우저 저장 공간이 가득 찼습니다 — 오래된 대화를 내보내거나 삭제해 주세요."
-        : "Browser storage is full — export or delete old chats to continue saving.";
-      b.classList.add("show");
-    }
+function showStorageFullWarning(){
+  const b = $("loadBanner");
+  if (b) {
+    b.textContent = lang === "ko"
+      ? "브라우저 저장 공간이 가득 찼습니다 — 오래된 대화를 내보내거나 삭제해 주세요."
+      : "Browser storage is full — export or delete old chats to continue saving.";
+    b.classList.add("show");
   }
 }
+function saveChats(dirtyChat = null){
+  try {
+    const deleted = readJsonKey(CHAT_DEL_KEY, {});
+    const toWrite = dirtyChat ? [dirtyChat] : chats;
+    for (const c of toWrite){
+      if (!c || !c.id || deleted[c.id]) continue;
+      const disk = readJsonKey(CHAT_KEY_PFX + c.id, null);
+      if (!disk || (c.rev || 0) >= (disk.rev || 0) || (c.updatedAt || 0) >= (disk.updatedAt || 0)){
+        localStorage.setItem(CHAT_KEY_PFX + c.id, JSON.stringify(c));
+      }
+    }
+    const merged = mergeChatLists(chats, loadChatsFromStorage(), deleted);
+    chats = merged.length ? merged : [makeChat()];
+    localStorage.setItem(CHAT_ORDER_KEY, JSON.stringify(chats.map(x => x.id)));
+  } catch (e) {
+    showStorageFullWarning();
+  }
+}
+function deleteChatById(chatId){
+  try {
+    const deleted = readJsonKey(CHAT_DEL_KEY, {});
+    deleted[chatId] = Date.now();
+    localStorage.setItem(CHAT_DEL_KEY, JSON.stringify(deleted));
+    localStorage.removeItem(CHAT_KEY_PFX + chatId);
+  } catch (e) {
+    showStorageFullWarning();
+  }
+}
+window.addEventListener("storage", e => {
+  if (!e || !e.key) return;
+  if (e.key === CHAT_ORDER_KEY || e.key === CHAT_DEL_KEY || e.key.startsWith(CHAT_KEY_PFX)){
+    const deleted = readJsonKey(CHAT_DEL_KEY, {});
+    const remote = loadChatsFromStorage();
+    chats = mergeChatLists(abortCtrl ? [activeChat()] : chats, remote, deleted);
+    if (!chats.length) chats = [makeChat()];
+    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+    renderSidebar();
+    if (!abortCtrl) renderChat();
+  }
+});
 function clearEditMode(resetDraft = false){
   editingState = null;
   const eb = $("editBanner");
@@ -403,7 +503,8 @@ function wireCopyButtons(container, blocks){
         clearEditMode(deletingEdited);
       }
       chats = chats.filter(x => x.id !== c.id);
-      if (!chats.length) chats.push({ id: "c_" + Date.now(), title: "", messages: [] });
+      deleteChatById(c.id);
+      if (!chats.length) chats.push(makeChat());
       if (activeChatId === c.id) activeChatId = chats[0].id;
       saveChats(); renderSidebar(); renderChat();
     };
@@ -459,7 +560,8 @@ function buildMsgNode(msg, idx){
       if (abortCtrl) return;
       clearEditMode(Boolean(editingState));
       activeChat().messages.pop();
-      saveChats(); renderChat();
+      touchChat(activeChat());
+      saveChats(activeChat()); renderChat();
       runAssistantTurn();
     };
     acts.appendChild(rgBtn);
@@ -585,6 +687,8 @@ function authHeaders(){
     }
     banner.classList.remove("show");
     serverInfo = d;
+    loadedModels = new Set();
+    if (d.loaded !== false && d.model) loadedModels.add(d.model);
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.drafter ? "Spec " : "") + (d.kv_mode || t("ready")));
     if (d.max_context) $("maxTok").max = String(d.max_context);
@@ -600,6 +704,7 @@ function authHeaders(){
       const curVal = ms.value || d.model;
       ms.innerHTML = "";
       for (const m of (md.data || [])){
+        if (m.loaded) loadedModels.add(m.id);
         const opt = document.createElement("option");
         opt.value = m.id;
         opt.textContent = (m.loaded ? "* " : "") + m.id;
@@ -662,6 +767,23 @@ async function runAssistantTurn(){
   sendBtn.className = "danger";
 
   try {
+    // Auto-load selected unloaded model (e.g., single-model Router Mode starting idle) before posting chat!
+    const needsLoad = Boolean(chosenModel && chosenModel !== "default" &&
+                              (serverInfo.loaded === false || !loadedModels.has(chosenModel)));
+    if (needsLoad){
+      $("loadBanner").textContent = t("loadingModel") + " (" + chosenModel + ")";
+      $("loadBanner").classList.add("show");
+      const lr = await fetch("/v1/models/load", {
+        method: "POST", headers: authHeaders(),
+        body: JSON.stringify({ model: chosenModel }), signal: abortCtrl.signal
+      });
+      if (!lr.ok && lr.status !== 501){
+        aMsg.text = `HTTP ${lr.status}: ` + await lr.text();
+        bodyEl.textContent = aMsg.text;
+        return;
+      }
+      await pollStatus();
+    }
     const reqBody = {
       model: chosenModel,
       messages: apiMessages,
@@ -758,7 +880,8 @@ async function runAssistantTurn(){
     abortCtrl = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    saveChats(); renderSidebar(); renderChat(); pollStatus();
+    touchChat(c);
+    saveChats(c); renderSidebar(); renderChat(); pollStatus();
     promptEl.focus();
   }
 }
@@ -776,11 +899,12 @@ function sendOrStop(){
   }
   if (!c.title) c.title = (text || "Image chat").slice(0, 34);
   c.messages.push({ role: "user", text, images: pendingImages.slice() });
+  touchChat(c);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  saveChats(); renderSidebar(); renderChat();
+  saveChats(c); renderSidebar(); renderChat();
   runAssistantTurn();
 }
 
@@ -812,9 +936,9 @@ $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.val
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
   clearEditMode(Boolean(editingState));
-  const nc = { id: "c_" + Date.now(), title: "", messages: [] };
+  const nc = makeChat();
   chats.unshift(nc); activeChatId = nc.id;
-  saveChats(); renderSidebar(); renderChat();
+  saveChats(nc); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
 $("exportMdBtn").onclick = () => {
@@ -840,7 +964,7 @@ $("menuBtn").onclick = () => $("sidebar").classList.add("open");
 $("closeSideBtn").onclick = () => $("sidebar").classList.remove("open");
 $("modelSelect").onchange = async () => {
   const id = $("modelSelect").value;
-  if (!id || id === serverInfo.model) return;
+  if (!id || (serverInfo.loaded !== false && loadedModels.has(id))) return;
   try {
     $("loadBanner").textContent = t("loadingModel") + " (" + id + ")";
     $("loadBanner").classList.add("show");
