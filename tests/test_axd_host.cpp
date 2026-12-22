@@ -1,11 +1,27 @@
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "cli/bundle_hub.h"
 #include "core/ggml_types.h"
@@ -2838,9 +2854,130 @@ void test_v040_usability_suite() {
         AXD_EXPECT(sp_g12.total_vram_used_bytes <= sp_g12.usable_vram_budget &&
                        sp_g12.attn_layers_in_vram == g12.n_layer && res_pool.paged_kv_pool_tokens >= res_pool.context,
                    "P1-3: resolve_auto_context_and_paged_pool picks a (ctx, paged_pool) pair that fits usable VRAM");
+
+        // R2 P1-2: gemma4-12b on A100 80GB, 5 slots -> ctx=131072 MUST have pool >= 131072 with zero std::clamp UB!
+        const auto a100 = axd::plan::make_preset_card("a100-80g");
+        AXD_EXPECT(axd::plan::compute_auto_paged_kv_pool_tokens(5, 131072) == 131072 &&
+                       axd::plan::compute_auto_paged_kv_pool_tokens(5, 8192) == 40960 &&
+                       axd::plan::compute_auto_paged_kv_pool_tokens(5, 16384) == 65536,
+                   "R2 P1-2: compute_auto_paged_kv_pool_tokens handles ctx=131072 without lo>hi clamp UB");
+        axd::plan::PlanOptions po_a100;
+        po_a100.kv_fp8_or_q8 = true;
+        po_a100.max_slots = 6;
+        po_a100.drafter_vram_bytes = 0;
+        const auto res_a100 = axd::plan::resolve_auto_context_and_paged_pool(
+            g12, a100, po_a100, /*user_slots=*/5, /*ctx_is_auto=*/true, /*explicit_ctx=*/4096,
+            /*has_explicit_pool=*/false, /*explicit_pool=*/0);
+        po_a100.max_context = res_a100.context;
+        po_a100.paged_kv_pool_tokens = res_a100.paged_kv_pool_tokens;
+        const auto sp_a100 = axd::plan::build_split_plan(g12, a100, po_a100);
+        AXD_EXPECT(res_a100.context == 131072 && res_a100.paged_kv_pool_tokens == 131072 &&
+                       sp_a100.total_vram_used_bytes <= sp_a100.usable_vram_budget &&
+                       sp_a100.attn_layers_in_vram == g12.n_layer &&
+                       sp_a100.pinned_head_vram_bytes >= g12.bytes_head + g12.bytes_norms,
+                   "R2 P1-2: gemma4-12b on A100 80GB 5-slot --ctx auto selects ctx=131072 with pool=131072 parity");
       }
 
-      // VXD P1-6 + AXD P1-9 + AXD P1-10 + P1-10 WebUI
+      // R2 P1-3: Online /revision/main resolves SHA B -> /tree/SHA_B fails -> offline fallback MUST reject cached SHA A!
+      // Also verifies mismatched companion (drafter) revision is rejected!
+      {
+        const std::string sha_a = "0123456789abcdef0123456789abcdef01234567";
+        const std::string sha_b = "fedcba9876543210fedcba9876543210fedcba98";
+        const fs::path r2_cache = p0dir / "r2_p13_cache";
+        const fs::path r2_repo = r2_cache / "org__shatest";
+        fs::create_directories(r2_repo, ec);
+        {
+          std::ofstream(r2_repo / "main-Q4_K_M.gguf", std::ios::binary) << "GGUF_MAIN";
+          std::ofstream(r2_repo / "main-Q4_K_M.gguf.vx_rev", std::ios::binary) << sha_a << "|deadbeef\nref=main\n";
+          std::ofstream(r2_repo / "main-dflash-Q8_0.gguf", std::ios::binary) << "GGUF_DRAFT";
+          std::ofstream(r2_repo / "main-dflash-Q8_0.gguf.vx_rev", std::ios::binary) << sha_a << "|cafebabe\nref=main\n";
+        }
+#if defined(_WIN32)
+        WSADATA wsa_data{};
+        (void)WSAStartup(MAKEWORD(2, 2), &wsa_data);
+        using SockT = SOCKET;
+        const SockT kInvalid = INVALID_SOCKET;
+        auto close_sock = [](SockT s) { closesocket(s); };
+#else
+        using SockT = int;
+        const SockT kInvalid = -1;
+        auto close_sock = [](SockT s) { ::close(s); };
+#endif
+        SockT srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv != kInvalid) {
+          sockaddr_in addr{};
+          addr.sin_family = AF_INET;
+          addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          addr.sin_port = 0;
+          int bind_ok = ::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+          socklen_t alen = sizeof(addr);
+          int sn_ok = (bind_ok == 0) ? ::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) : -1;
+          int lis_ok = (sn_ok == 0) ? ::listen(srv, 16) : -1;
+          if (lis_ok == 0) {
+            const uint16_t port = ntohs(addr.sin_port);
+            std::atomic<bool> stop_mock{false};
+            std::mutex sha_mu;
+            std::string served_sha = sha_b;
+            std::thread mock_th([&]() {
+              while (!stop_mock.load(std::memory_order_acquire)) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(srv, &rfds);
+                timeval tv{0, 50000};
+                const int sel = ::select(static_cast<int>(srv) + 1, &rfds, nullptr, nullptr, &tv);
+                if (sel <= 0) continue;
+                SockT cs = ::accept(srv, nullptr, nullptr);
+                if (cs == kInvalid) continue;
+                char rbuf[2048]{};
+                const int n = static_cast<int>(::recv(cs, rbuf, sizeof(rbuf) - 1, 0));
+                std::string req_str(rbuf, n > 0 ? static_cast<size_t>(n) : 0u);
+                std::string resp;
+                if (req_str.find("/revision/main") != std::string::npos) {
+                  std::string cur_sha;
+                  { std::lock_guard<std::mutex> lk(sha_mu); cur_sha = served_sha; }
+                  const std::string body = "{\"sha\":\"" + cur_sha + "\"}";
+                  resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                } else {
+                  const std::string body = "tree unavailable";
+                  resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                }
+                (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                close_sock(cs);
+              }
+            });
+
+            axd::cli::PullOptions popts_r2;
+            popts_r2.cache_dir = r2_cache;
+            popts_r2.api_base = "http://127.0.0.1:" + std::to_string(port);
+            popts_r2.quiet = true;
+
+            // Case 1: /revision/main -> SHA_B, /tree/SHA_B -> 500 -> MUST reject cached SHA_A even though ref=main!
+            const auto p_stale = axd::cli::pull_hf_model("hf:org/shatest@main", popts_r2);
+            AXD_EXPECT(!p_stale.ok,
+                       "R2 P1-3: offline fallback rejects cached SHA_A when /revision/main already resolved SHA_B");
+
+            // Case 2: /revision/main -> SHA_A, /tree/SHA_A -> 500 -> succeeds when BOTH main and drafter match SHA_A!
+            { std::lock_guard<std::mutex> lk(sha_mu); served_sha = sha_a; }
+            const auto p_match = axd::cli::pull_hf_model("hf:org/shatest@main", popts_r2);
+            AXD_EXPECT(p_match.ok && !p_match.bundle.drafter_path.empty(),
+                       "R2 P1-3: offline fallback succeeds when main + companion drafter both match resolved SHA_A");
+
+            // Case 3: companion drafter has mismatched SHA -> MUST reject!
+            { std::ofstream(r2_repo / "main-dflash-Q8_0.gguf.vx_rev", std::ios::binary | std::ios::trunc) << sha_b << "|cafebabe\nref=main\n"; }
+            const auto p_bad_comp = axd::cli::pull_hf_model("hf:org/shatest@main", popts_r2);
+            AXD_EXPECT(!p_bad_comp.ok,
+                       "R2 P1-3: offline fallback rejects bundle when auto-selected companion drafter has mismatched SHA");
+
+            stop_mock.store(true, std::memory_order_release);
+            mock_th.join();
+          }
+          close_sock(srv);
+        }
+      }
+
+      // VXD P1-6 + AXD P1-9 + AXD P1-10 + R2 P1-6 + R2 P0-2/P1-1 WebUI
       {
         const auto anth_no_par = axd::server::JsonValue::parse(
             R"({"model":"m","max_tokens":64,"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"hi"}]})");
@@ -2856,54 +2993,112 @@ void test_v040_usability_suite() {
         AXD_EXPECT(axd::server::parse_openai_responses_request(resp_no_par, nullptr, creq_r, rerr) && !creq_r.parallel_tool_calls,
                    "VXD P1-6: OpenAI Responses parallel_tool_calls=false propagates cleanly");
 
-        // AXD P1-9: Truncated Responses SSE emits event: response.incomplete + incomplete_details
+        // AXD P1-9 + R2 P1-6: Truncated Responses SSE emits event: response.incomplete (even with non-empty tool_calls!)
         {
           axd::server::ResponsesSseFormatter fmt_inc("resp_inc1", "m", 100);
           (void)fmt_inc.emit_text_delta("partial");
           axd::server::CanonicalChatResult cr_inc;
           cr_inc.content = "partial";
           cr_inc.finish_reason = "length";
+          cr_inc.hit_max_tokens = true;
           const std::string ev_inc = fmt_inc.emit_completed(cr_inc);
           AXD_EXPECT(ev_inc.find("event: response.incomplete\n") != std::string::npos &&
                          ev_inc.find("\"type\":\"response.incomplete\"") != std::string::npos &&
                          ev_inc.find("\"status\":\"incomplete\"") != std::string::npos &&
                          ev_inc.find("\"reason\":\"max_output_tokens\"") != std::string::npos,
                      "AXD P1-9: ResponsesSseFormatter emits response.incomplete + incomplete_details on truncation");
+
+          // Hitting max_output_tokens AFTER emitting a tool call (`finish_reason == "tool_calls"` + `hit_max_tokens == true`)
+          axd::server::ResponsesSseFormatter fmt_tc_inc("resp_tc_inc", "m", 101);
+          (void)fmt_tc_inc.emit_tool_call(axd::server::ToolCall{"call_t1", "lookup", R"({"q":"x"})"});
+          (void)fmt_tc_inc.emit_text_delta("cut");
+          axd::server::CanonicalChatResult cr_tc_inc;
+          cr_tc_inc.content = "cut";
+          cr_tc_inc.tool_calls = {axd::server::ToolCall{"call_t1", "lookup", R"({"q":"x"})"}};
+          cr_tc_inc.finish_reason = "tool_calls";
+          cr_tc_inc.hit_max_tokens = true;
+          const std::string ev_tc_inc = fmt_tc_inc.emit_completed(cr_tc_inc);
+          AXD_EXPECT(ev_tc_inc.find("event: response.incomplete\n") != std::string::npos &&
+                         ev_tc_inc.find("\"status\":\"incomplete\"") != std::string::npos &&
+                         ev_tc_inc.find("\"reason\":\"max_output_tokens\"") != std::string::npos,
+                     "R2 P1-6: hit_max_tokens=true after tool call still emits response.incomplete");
         }
 
-        // AXD P1-10: Interleaved Text A -> Tool call -> Text B produces distinct item IDs, "A" then "B", matching output order
+        // R2 P1-6: End-to-end streaming MuseOutputStreamParser -> dispatch_muse_chunk_inline -> ResponsesSseFormatter
+        // Verifies live token streaming emits Text A (index 0) -> Tool (index 1) -> Text B (index 2) inline!
         {
-          axd::server::ResponsesSseFormatter fmt_il("resp_il", "m", 200);
-          const std::string ev_a = fmt_il.emit_text_delta("A");
-          const std::string ev_tc = fmt_il.emit_tool_call(axd::server::ToolCall{"call_1", "lookup", R"({"x":1})"});
-          const std::string ev_b = fmt_il.emit_text_delta("B");
-          axd::server::CanonicalChatResult cr_il;
-          cr_il.content = "AB";
-          cr_il.tool_calls = {axd::server::ToolCall{"call_1", "lookup", R"({"x":1})"}};
-          const std::string ev_done = fmt_il.emit_completed(cr_il);
-          const std::string fin_json = fmt_il.build_final_response_json(cr_il);
+          axd::tok::VocabConfig vc;
+          vc.model = "gpt2";
+          vc.tokens = {
+              "<|start|>", "<|eom|>", "<|message|>",
+              "Hello ",
+              "<atem:function_calls><atem:invoke name=\"get_weather\">",
+              "<atem:parameter name=\"city\">Seoul</atem:parameter>",
+              "</atem:invoke></atem:function_calls>",
+              "AfterTool"
+          };
+          vc.types = {3, 3, 3, 1, 1, 1, 1, 1};
+          axd::tok::Tokenizer mtok(vc);
+          axd::server::ToolDef wtool;
+          wtool.name = "get_weather";
+          axd::server::MuseOutputStreamParser mp(
+              mtok, 0, 1, 2, axd::server::MuseInitialChannel::User, "", {wtool}, true,
+              axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/true);
+          axd::server::StopSequenceFilter sf({});
+          axd::server::CanonicalChatResult cres;
+          axd::server::ResponsesSseFormatter fmt_live("resp_live_il", "m", 205);
+          std::string sse_wire;
+          auto emit_p = [&](std::string_view c_d, std::string_view r_d) -> bool {
+            if (!r_d.empty()) { cres.reasoning.append(r_d); sse_wire += fmt_live.emit_reasoning_delta(r_d); }
+            if (!c_d.empty()) { cres.content.append(c_d); sse_wire += fmt_live.emit_text_delta(c_d); }
+            return true;
+          };
+          auto emit_t = [&](const axd::server::ToolCall& tc) -> bool {
+            sse_wire += fmt_live.emit_tool_call(tc);
+            return true;
+          };
+          for (int32_t tid : {3, 4, 5, 6, 7}) {
+            axd::server::MuseParsedChunk ch;
+            mp.push_token(tid, ch);
+            (void)axd::server::dispatch_muse_chunk_inline(ch, sf, true, cres, emit_p, emit_t, false);
+          }
+          axd::server::MuseParsedChunk tail;
+          mp.finish(tail);
+          (void)axd::server::dispatch_muse_chunk_inline(tail, sf, true, cres, emit_p, emit_t, true);
+          const std::string held = sf.flush();
+          if (!held.empty()) (void)emit_p(held, "");
+          sse_wire += fmt_live.close_open_items_for_completion(cres);
+          const std::string fin_json = fmt_live.build_final_response_json(cres);
+          sse_wire += fmt_live.emit_completed(cres, fin_json);
+
           const auto fj = axd::server::JsonValue::parse(fin_json);
           const auto* out_arr = fj.find("output");
-          AXD_EXPECT(ev_a.find("\"item_id\":\"msg_resp_il\"") != std::string::npos &&
-                         ev_tc.find("\"text\":\"A\"") != std::string::npos &&
-                         ev_b.find("\"item_id\":\"msg_resp_il_1\"") != std::string::npos &&
-                         ev_done.find("\"text\":\"B\"") != std::string::npos &&
-                         ev_done.find("\"text\":\"AB\"") == std::string::npos &&
+          const size_t pos_a = sse_wire.find("\"delta\":\"Hello \"");
+          const size_t pos_tc = sse_wire.find("\"type\":\"function_call\"");
+          const size_t pos_b = sse_wire.find("\"delta\":\"AfterTool\"");
+          AXD_EXPECT(pos_a != std::string::npos && pos_tc != std::string::npos && pos_b != std::string::npos &&
+                         pos_a < pos_tc && pos_tc < pos_b &&
                          out_arr && out_arr->is_array() && out_arr->arr.size() == 3 &&
-                         out_arr->arr[0].find("id")->as_string() == "msg_resp_il" &&
-                         out_arr->arr[1].find("id")->as_string() == "fc_resp_il_0" &&
-                         out_arr->arr[2].find("id")->as_string() == "msg_resp_il_1",
-                     "AXD P1-10: interleaved Text A -> Tool -> Text B uses distinct IDs & per-segment buffers");
+                         out_arr->arr[0].find("type")->as_string() == "message" &&
+                         out_arr->arr[0].find("id")->as_string() == "msg_resp_live_il" &&
+                         out_arr->arr[1].find("type")->as_string() == "function_call" &&
+                         out_arr->arr[2].find("type")->as_string() == "message" &&
+                         out_arr->arr[2].find("id")->as_string() == "msg_resp_live_il_1" &&
+                         sse_wire.find("\"text\":\"Hello AfterTool\"") == std::string::npos,
+                     "R2 P1-6: live MuseOutputStreamParser->dispatch_muse_chunk_inline->ResponsesSseFormatter emits Text A -> Tool -> Text B inline");
         }
 
-        // P1-10 + AXD P1-8: Dense WebUI includes auto-load before chat & multi-tab localStorage sync
+        // P1-10 + R2 P0-2/P1-1: Dense WebUI includes conflict-safe merge, full legacy migration, and literal "default" auto-load
         const std::string& html = axd::server::webui_playground_html();
         AXD_EXPECT(html.find("loadedModels") != std::string::npos &&
                        html.find("needsLoad") != std::string::npos &&
-                       html.find("cx_chat_") != std::string::npos &&
-                       html.find("cx_chat_deleted") != std::string::npos &&
-                       html.find("addEventListener(\"storage\"") != std::string::npos,
-                   "P1-10: Dense WebUI includes auto-load for idle Router models and multi-tab localStorage sync");
+                       html.find("cx_chat_migrated_v2") != std::string::npos &&
+                       html.find("migrateLegacyIfNeeded") != std::string::npos &&
+                       html.find("mergeTwoChats") != std::string::npos &&
+                       html.find("mergeMessagesById") != std::string::npos &&
+                       html.find("turnBaseRev") != std::string::npos &&
+                       html.find("chosenModel !== \"default\"") == std::string::npos,
+                   "R2 P0-2/P1-1: Dense WebUI includes conflict-safe per-message merge, atomic legacy migration, and non-skipping auto-load");
       }
 
       fs::remove_all(p0dir, ec);

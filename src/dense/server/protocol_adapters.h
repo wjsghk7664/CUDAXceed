@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -55,6 +56,7 @@ struct CanonicalChatResult {
   std::string reasoning;
   std::vector<ToolCall> tool_calls;
   std::string finish_reason = "stop";  // "stop", "length", "tool_calls"
+  bool hit_max_tokens = false;         // Preserved even when tool_calls is non-empty!
   int prompt_tokens = 0;
   int completion_tokens = 0;
   int64_t total_duration_ns = 0;
@@ -200,6 +202,18 @@ std::string format_ollama_generate_stream_chunk(const std::string& model,
                                                 std::string_view thinking_delta,
                                                 bool done,
                                                 const CanonicalChatResult* final_res = nullptr);
+
+// Shared inline MuseOutputStreamParser -> canonical delta + tool-call dispatcher used by
+// `OpenAIServer::run_canonical_chat()` (and directly host-tested) so tool calls stream inline at
+// the exact point they occur (`Text A -> Tool -> Text B`, NEVER coalesced `Text AB -> Tool`)!
+bool dispatch_muse_chunk_inline(
+    MuseParsedChunk& ch,
+    StopSequenceFilter& stop_filter,
+    bool parallel_tool_calls,
+    CanonicalChatResult& out_res,
+    const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& emit_pair,
+    const std::function<bool(const ToolCall&)>& emit_tool_call,
+    bool is_final_flush = false);
 
 std::string iso8601_utc_now();
 

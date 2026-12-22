@@ -1793,7 +1793,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   hc.port = a_serve.geti("port", 8080);
   if (hc.port < 0 || hc.port > 65535) fail("--port {}: expected integer in [0, 65535]", hc.port);
   hc.api_key = a_serve.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
-  std::string cors_val = a_serve.get("cors-allow-origin", "*");
+  // Per SECURITY.md, cross-origin browser requests are disabled by default on unauthenticated localhost;
+  // pass --cors-allow-origin <origin> (or "*") explicitly when serving external browser origins.
+  std::string cors_val = a_serve.get("cors-allow-origin", "");
   if (const std::string lo = to_lower_copy(cors_val); lo == "none" || lo == "off") cors_val.clear();
   hc.cors_allow_origin = std::move(cors_val);
   hc.threads = a_serve.geti("threads", 32);

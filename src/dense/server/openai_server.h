@@ -498,7 +498,8 @@ class OpenAIServer {
                           const CanonicalChatRequest& creq,
                           const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& on_delta,
                           CanonicalChatResult& out_res,
-                          std::string& err_out);
+                          std::string& err_out,
+                          const std::function<bool(const ToolCall&)>& on_tool_call = {});
 
   ServerConfig cfg_;
   mutable std::shared_mutex runtime_mu_;

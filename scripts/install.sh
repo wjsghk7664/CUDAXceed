@@ -108,20 +108,60 @@ EXTRACT_DIR="$TMP_DIR/extract"
 mkdir -p "$EXTRACT_DIR"
 tar -xzf "$TMP_ARCHIVE" -C "$EXTRACT_DIR"
 
+# Locate extracted package root (CMake install prefix layout: <pkg>/bin/* + <pkg>/share/cudaxceed/*)
+VX_BIN="$(find "$EXTRACT_DIR" -maxdepth 4 -type f -name "vx" | head -n 1 || true)"
+if [ -z "$VX_BIN" ]; then
+  echo "[CUDAXceed] Archive $ASSET did not contain a 'vx' binary!" >&2
+  exit 1
+fi
+BIN_SRC_DIR="$(dirname "$VX_BIN")"
+if [ "$(basename "$BIN_SRC_DIR")" = "bin" ]; then
+  PKG_ROOT="$(dirname "$BIN_SRC_DIR")"
+else
+  PKG_ROOT="$BIN_SRC_DIR"
+fi
+
 INSTALLED=0
-for bin_name in vx vx-serve vx-spec vx-prefill; do
-  FOUND="$(find "$EXTRACT_DIR" -maxdepth 3 -type f -name "$bin_name" | head -n 1 || true)"
-  if [ -n "$FOUND" ]; then
-    chmod +x "$FOUND"
-    mv -f "$FOUND" "$INSTALL_DIR/$bin_name"
+for bin_name in vx vx-serve vx-spec vx-tier vx-prefill; do
+  if [ -f "$BIN_SRC_DIR/$bin_name" ]; then
+    chmod +x "$BIN_SRC_DIR/$bin_name"
+    cp -f "$BIN_SRC_DIR/$bin_name" "$INSTALL_DIR/$bin_name"
     echo "[CUDAXceed] Installed $INSTALL_DIR/$bin_name"
     INSTALLED=$((INSTALLED + 1))
   fi
 done
-
 if [ "$INSTALLED" -eq 0 ]; then
-  echo "[CUDAXceed] Archive $ASSET did not contain a 'vx' binary!" >&2
+  echo "[CUDAXceed] Failed installing any CUDAXceed binaries from $ASSET!" >&2
   exit 1
+fi
+
+# Preserve relative `share/cudaxceed/` (`scripts/vx_pull.py`, `scripts/vx_mtp_fetch.py`, `assets/`)
+# and `share/licenses/cudaxceed/` layout so out-of-tree `vx pull` and `vx fetch-mtp` work immediately.
+if [ "$(basename "$INSTALL_DIR")" = "bin" ]; then
+  SHARE_DIR="$(dirname "$INSTALL_DIR")/share"
+else
+  SHARE_DIR="$INSTALL_DIR/share"
+fi
+
+if [ -d "$PKG_ROOT/share/cudaxceed" ]; then
+  mkdir -p "$SHARE_DIR/cudaxceed"
+  cp -Rf "$PKG_ROOT/share/cudaxceed/." "$SHARE_DIR/cudaxceed/"
+  if [ -d "$SHARE_DIR/cudaxceed/scripts" ]; then
+    chmod +x "$SHARE_DIR/cudaxceed/scripts/"*.py 2>/dev/null || true
+    # When installing directly into a non-`bin` directory, also mirror scripts/ alongside `vx`
+    # so `find_bundled_script` finds `<exe_dir>/scripts/*.py`.
+    if [ "$(basename "$INSTALL_DIR")" != "bin" ]; then
+      mkdir -p "$INSTALL_DIR/scripts"
+      cp -Rf "$PKG_ROOT/share/cudaxceed/scripts/." "$INSTALL_DIR/scripts/"
+      chmod +x "$INSTALL_DIR/scripts/"*.py 2>/dev/null || true
+    fi
+  fi
+  echo "[CUDAXceed] Installed companion assets/scripts into $SHARE_DIR/cudaxceed"
+fi
+
+if [ -d "$PKG_ROOT/share/licenses/cudaxceed" ]; then
+  mkdir -p "$SHARE_DIR/licenses/cudaxceed"
+  cp -Rf "$PKG_ROOT/share/licenses/cudaxceed/." "$SHARE_DIR/licenses/cudaxceed/"
 fi
 
 case ":$PATH:" in

@@ -114,13 +114,13 @@ struct HttpServer::Impl {
   Api* active_api = nullptr;  // nullptr while loading, swapping, unloaded, or shutting down
   Api* cancel_api = nullptr;  // stays valid until inflight == 0 so /v1/cancel and shutdown can cancel active work safely
   int inflight = 0;
-  std::shared_ptr<std::atomic<int>> active_streams = std::make_shared<std::atomic<int>>(0);
   int max_concurrent_req = 32;
   bool shutting_down = false;
   bool loading = false;
   bool swapping = false;
   std::string pending_model;
   std::vector<HttpModelEntry> catalog;
+  std::shared_ptr<ResponseStore> resp_store = make_response_store();
   HttpServer::SwapFn swap_fn;
   HttpServer::UnloadFn unload_fn;
   HttpConfig c;
@@ -131,6 +131,7 @@ struct HttpServer::Impl {
   std::ofstream log;
 
   Impl(Api* a, const HttpConfig& cfg) : active_api(a), cancel_api(a), c(cfg) {
+    if (a) a->set_response_store(resp_store);
     svr.set_tcp_nodelay(true);
   }
 
@@ -164,21 +165,15 @@ struct HttpServer::Impl {
     explicit operator bool() const { return api != nullptr; }
   };
 
-  struct StreamCounterGuard {
-    std::shared_ptr<std::atomic<int>> counter;
-    bool active = false;
-    explicit StreamCounterGuard(std::shared_ptr<std::atomic<int>> cnt) : counter(std::move(cnt)), active(true) {
-      if (counter) counter->fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~StreamCounterGuard() { release(); }
-    void release() {
-      if (active) {
-        active = false;
-        if (counter) counter->fetch_sub(1, std::memory_order_acq_rel);
-      }
-    }
-    StreamCounterGuard(const StreamCounterGuard&) = delete;
-    StreamCounterGuard& operator=(const StreamCounterGuard&) = delete;
+  // Holds an `ApiLease` for the FULL lifetime of an active SSE/NDJSON stream so concurrent hot-swaps
+  // wait cleanly on `inflight == 0` instead of tearing down or cancelling the scheduler mid-stream!
+  struct StreamLeaseGuard {
+    ApiLease lease;
+    explicit StreamLeaseGuard(ApiLease&& l) : lease(std::move(l)) {}
+    ~StreamLeaseGuard() { release(); }
+    void release() { lease = ApiLease{}; }
+    StreamLeaseGuard(const StreamLeaseGuard&) = delete;
+    StreamLeaseGuard& operator=(const StreamLeaseGuard&) = delete;
   };
 
   ApiLease acquire_api(bool allow_during_drain = false, bool* out_busy = nullptr, bool exempt_overload = false) {
@@ -186,8 +181,7 @@ struct HttpServer::Impl {
     std::lock_guard lk(state_mu);
     Api* a = allow_during_drain ? cancel_api : active_api;
     if (!a) return {};
-    const int cur_active = inflight + (active_streams ? active_streams->load(std::memory_order_acquire) : 0);
-    if (!exempt_overload && max_concurrent_req > 0 && cur_active >= max_concurrent_req) {
+    if (!exempt_overload && max_concurrent_req > 0 && inflight >= max_concurrent_req) {
       if (out_busy) *out_busy = true;
       return {};
     }
@@ -236,7 +230,7 @@ struct HttpServer::Impl {
   // A streaming reply: SSE events pulled from the request's queue on this connection's thread. A failed write = the
   // client is gone: the queue is marked and the scheduler cancels the request at the next window boundary.
   static void stream(httplib::Response& res, const Api::Result& r, std::function<bool()> is_closed = {},
-                     std::shared_ptr<StreamCounterGuard> sg = nullptr) {
+                     std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = r.stream;
     auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
@@ -300,7 +294,7 @@ struct HttpServer::Impl {
 
   // Ollama's streaming form: one JSON object per line (application/x-ndjson), converted from the OpenAI events
   static void stream_lines(httplib::Response& res, const OllamaResult& o, std::function<bool()> is_closed = {},
-                           std::shared_ptr<StreamCounterGuard> sg = nullptr) {
+                           std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = o.stream;
     auto conv = o.line;
     res.status = 200;
@@ -342,7 +336,7 @@ struct HttpServer::Impl {
 
   // Anthropic Messages API streaming SSE: typed `event: <type>\ndata: <json>\n\n` frames converted from OpenAI events.
   static void stream_anthropic(httplib::Response& res, const AnthropicResult& ar, std::function<bool()> is_closed = {},
-                               std::shared_ptr<StreamCounterGuard> sg = nullptr) {
+                               std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = ar.stream;
     auto conv = ar.sse_chunk;
     auto idle_ticks = std::make_shared<int>(0);
@@ -404,7 +398,7 @@ struct HttpServer::Impl {
 
   // OpenAI Responses API streaming SSE: typed `event: response.*\ndata: <json>\n\n` frames converted from OpenAI events.
   static void stream_responses(httplib::Response& res, const Api::ResponsesResult& rr, std::function<bool()> is_closed = {},
-                               std::shared_ptr<StreamCounterGuard> sg = nullptr) {
+                               std::shared_ptr<StreamLeaseGuard> sg = nullptr) {
     auto q = rr.stream;
     auto conv = rr.sse_chunk;
     auto idle_ticks = std::make_shared<int>(0);
@@ -429,7 +423,10 @@ struct HttpServer::Impl {
               if (batch.size() >= 65536u) break;
               bool nb_to = false;
               if (!q->pop(ev, 0, nb_to)) {
-                if (!nb_to) done = true;
+                if (!nb_to) {
+                  batch.append(conv("[STREAM_ABORTED]"));
+                  done = true;
+                }
                 break;
               }
             }
@@ -441,6 +438,11 @@ struct HttpServer::Impl {
             return true;
           }
           if (!timed_out) {
+            const std::string tail = conv("[STREAM_ABORTED]");
+            if (!tail.empty() && !sink.write(tail.data(), tail.size())) {
+              q->client_gone();
+              return false;
+            }
             sink.done();
             return true;
           }
@@ -587,7 +589,7 @@ struct HttpServer::Impl {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
         auto is_closed = req.is_connection_closed;
         Api::Result r;
-        std::shared_ptr<StreamCounterGuard> sg;
+        std::shared_ptr<StreamLeaseGuard> sg;
         {
           bool busy = false;
           auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -597,7 +599,7 @@ struct HttpServer::Impl {
             return;
           }
           r = chat ? lease.api->chat(req.body, is_closed) : lease.api->completions(req.body, is_closed);
-          if (r.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
+          if (r.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
         }
         if (r.stream) stream(res, r, is_closed, std::move(sg));
         else reply(res, r.reply);
@@ -651,6 +653,7 @@ struct HttpServer::Impl {
           inflight_cv.wait(lk, [this] { return inflight == 0; });
           cancel_api = nullptr;
         } else if (!shutting_down) {
+          next_api->set_response_store(resp_store);
           active_api = next_api;
           cancel_api = next_api;
           loading = false;
@@ -720,7 +723,7 @@ struct HttpServer::Impl {
         }
       }
       Api::ResponsesResult rr;
-      std::shared_ptr<StreamCounterGuard> sg;
+      std::shared_ptr<StreamLeaseGuard> sg;
       {
         bool busy = false;
         auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -730,18 +733,16 @@ struct HttpServer::Impl {
           return;
         }
         rr = lease.api->responses(req.body, is_closed);
-        if (rr.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
+        if (rr.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
       }
       if (rr.stream) stream_responses(res, rr, is_closed, std::move(sg));
       else reply(res, rr.reply);
     });
     svr.Get(R"(/v1/responses/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
-      auto lease = acquire_api();
-      reply(res, lease ? lease.api->response_get(req.matches[1]) : unavailable_reply(false));
+      reply(res, response_get_from_store(*resp_store, req.matches[1]));
     });
     svr.Delete(R"(/v1/responses/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
-      auto lease = acquire_api();
-      reply(res, lease ? lease.api->response_delete(req.matches[1]) : unavailable_reply(false));
+      reply(res, response_delete_from_store(*resp_store, req.matches[1]));
     });
     auto post_embed = [this](const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
@@ -759,7 +760,7 @@ struct HttpServer::Impl {
     svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
       auto is_closed = req.is_connection_closed;
       AnthropicResult ar;
-      std::shared_ptr<StreamCounterGuard> sg;
+      std::shared_ptr<StreamLeaseGuard> sg;
       {
         bool busy = false;
         auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -769,7 +770,7 @@ struct HttpServer::Impl {
           return;
         }
         ar = anthropic_messages(*lease.api, req.body, lease.api->model_id(), is_closed);
-        if (ar.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
+        if (ar.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
       }
       if (ar.stream) stream_anthropic(res, ar, is_closed, std::move(sg));
       else reply(res, ar.reply);
@@ -805,11 +806,12 @@ struct HttpServer::Impl {
                        {"loaded", is_loaded}});
       }
       if (!active_id.empty() && !saw_active) {
-        arr.insert(arr.begin(), {{"id", active_id},
-                                 {"object", "model"},
-                                 {"created", now_ts},
-                                 {"owned_by", "cudaxceed"},
-                                 {"loaded", true}});
+        nlohmann::ordered_json active_obj = {{"id", active_id},
+                                             {"object", "model"},
+                                             {"created", now_ts},
+                                             {"owned_by", "cudaxceed"},
+                                             {"loaded", true}};
+        arr.insert(arr.begin(), std::move(active_obj));
       }
       nlohmann::ordered_json out = {{"object", "list"}, {"data", std::move(arr)}};
       reply(res, HttpReply{200, "application/json", out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
@@ -878,6 +880,7 @@ struct HttpServer::Impl {
           loading = false;
           pending_model.clear();
         } else if (!shutting_down) {
+          next_api->set_response_store(resp_store);
           active_api = next_api;
           cancel_api = next_api;
         }
@@ -984,7 +987,7 @@ struct HttpServer::Impl {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
         auto is_closed = req.is_connection_closed;
         OllamaResult o;
-        std::shared_ptr<StreamCounterGuard> sg;
+        std::shared_ptr<StreamLeaseGuard> sg;
         {
           bool busy = false;
           auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -995,7 +998,7 @@ struct HttpServer::Impl {
           }
           o = chat ? ollama_chat(*lease.api, req.body, lease.api->model_id(), is_closed)
                    : ollama_generate(*lease.api, req.body, lease.api->model_id(), is_closed);
-          if (o.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
+          if (o.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
         }
         if (o.stream) stream_lines(res, o, is_closed, std::move(sg));
         else reply(res, o.reply);
@@ -1236,6 +1239,7 @@ bool HttpServer::load_initial_api(std::string pending_model,
     }
     std::lock_guard lk(impl_->state_mu);
     if (!impl_->shutting_down) {
+      api->set_response_store(impl_->resp_store);
       impl_->active_api = api;
       impl_->cancel_api = api;
     }
@@ -1254,6 +1258,7 @@ void HttpServer::publish_api(Api* api) {
       impl_->inflight_cv.wait(lk, [this] { return impl_->inflight == 0; });
       impl_->cancel_api = nullptr;
     } else if (!impl_->shutting_down) {
+      api->set_response_store(impl_->resp_store);
       impl_->active_api = api;
       impl_->cancel_api = api;
       impl_->loading = false;
@@ -1261,6 +1266,10 @@ void HttpServer::publish_api(Api* api) {
     }
   }
   if (api) impl_->load_cv.notify_all();
+}
+
+std::shared_ptr<ResponseStore> HttpServer::response_store() const {
+  return impl_->resp_store;
 }
 
 void HttpServer::set_model_catalog(std::vector<HttpModelEntry> catalog) {

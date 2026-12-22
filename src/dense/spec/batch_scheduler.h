@@ -282,6 +282,9 @@ class ContinuousBatchScheduler {
   bool stop_ = false;
   std::atomic<bool> fatal_failed_{false};
   std::string fatal_error_msg_;
+  std::shared_ptr<BatchJobHandle> active_fast_handle_;
+  std::shared_ptr<EmbeddingJobHandle> active_emb_handle_;
+  std::mutex join_mu_;
 
   // Snapshot telemetry protected by snap_mu_
   mutable std::mutex snap_mu_;

@@ -3686,7 +3686,8 @@ bool OpenAIServer::run_canonical_chat(
     const CanonicalChatRequest& creq,
     const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& on_delta,
     CanonicalChatResult& out_res,
-    std::string& err_out) {
+    std::string& err_out,
+    const std::function<bool(const ToolCall&)>& on_tool_call) {
   out_res = CanonicalChatResult{};
   err_out.clear();
   const NativeSock csock = static_cast<NativeSock>(sock_handle);
@@ -3799,23 +3800,20 @@ bool OpenAIServer::run_canonical_chat(
     return true;
   };
 
+  auto emit_tool = [&](const ToolCall& tc) -> bool {
+    if (on_tool_call && !on_tool_call(tc)) {
+      disconnected.store(true);
+      return false;
+    }
+    return true;
+  };
+
   breq.on_token = [&](int32_t tok_id, const spec::TokenLogprobInfo*) -> bool {
     if (muse_parser) {
       MuseParsedChunk ch;
       muse_parser->push_token(tok_id, ch);
-      if (!ch.reasoning_delta.empty() && !emit_pair("", ch.reasoning_delta)) return false;
-      if (!ch.content_delta.empty()) {
-        std::string safe;
-        const bool stopped = stop_filter.push(ch.content_delta, safe);
-        if (!safe.empty() && !emit_pair(safe, "")) return false;
-        if (stopped) return false;
-      }
-      for (auto& tc : ch.tool_calls) {
-        if (!fmt_opts.parallel_tool_calls && !out_res.tool_calls.empty()) break;
-        out_res.tool_calls.push_back(std::move(tc));
-      }
-      if (!fmt_opts.parallel_tool_calls && !out_res.tool_calls.empty()) return false;
-      return true;
+      return dispatch_muse_chunk_inline(
+          ch, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/false);
     }
     if (in_thinking) {
       if (tok_id == rt.thought_end_tok_id) {
@@ -3862,16 +3860,8 @@ bool OpenAIServer::run_canonical_chat(
   if (muse_parser) {
     MuseParsedChunk tail;
     muse_parser->finish(tail);
-    if (!tail.reasoning_delta.empty()) (void)emit_pair("", tail.reasoning_delta);
-    if (!tail.content_delta.empty()) {
-      std::string safe;
-      (void)stop_filter.push(tail.content_delta, safe);
-      if (!safe.empty()) (void)emit_pair(safe, "");
-    }
-    for (auto& tc : tail.tool_calls) {
-      if (!fmt_opts.parallel_tool_calls && !out_res.tool_calls.empty()) break;
-      out_res.tool_calls.push_back(std::move(tc));
-    }
+    (void)dispatch_muse_chunk_inline(
+        tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
   } else if (in_thinking) {
     (void)emit_pair("", reasoning_dec.flush());
   } else if (use_think_parser) {
@@ -3908,6 +3898,9 @@ bool OpenAIServer::run_canonical_chat(
       if (!fmt_opts.parallel_tool_calls && parsed.size() > 1) parsed.resize(1);
       if (buffer_forced_tool || fmt_opts.tool_choice != ToolChoiceMode::Auto) out_res.content.clear();
       out_res.tool_calls = std::move(parsed);
+      for (const auto& tc : out_res.tool_calls) {
+        if (!emit_tool(tc)) break;
+      }
     }
   }
   if (!fmt_opts.parallel_tool_calls && out_res.tool_calls.size() > 1) {
@@ -3917,6 +3910,7 @@ bool OpenAIServer::run_canonical_chat(
   out_res.prompt_tokens = prompt_len;
   out_res.completion_tokens = std::max(0, static_cast<int>(job_res.spec.tokens.size()) - (job_res.spec.hit_stop_token ? 1 : 0));
   const bool nat_stop = job_res.spec.hit_stop_token || stop_filter.hit_stop();
+  out_res.hit_max_tokens = !nat_stop;
   out_res.finish_reason = !out_res.tool_calls.empty() ? "tool_calls" : (nat_stop ? "stop" : "length");
   out_res.prompt_eval_duration_ns = static_cast<int64_t>(std::max(0.0, job_res.spec.prefill_ms) * 1e6);
   out_res.eval_duration_ns = static_cast<int64_t>(std::max(0.0, job_res.spec.gen_ms) * 1e6);
@@ -4191,17 +4185,19 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
         }
         return true;
       },
-      cres, err);
+      cres, err,
+      [&](const ToolCall& tc) -> bool {
+        if (!ensure_hdr()) return false;
+        const std::string ev = fmt.emit_tool_call(tc);
+        return ev.empty() || send_sse_chunk(csock, ev, sse_chunked);
+      });
 
   if (!ok) {
     if (!headers_sent) return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
     return false;
   }
   if (!ensure_hdr()) return false;
-  for (const auto& tc : cres.tool_calls) {
-    const std::string ev = fmt.emit_tool_call(tc);
-    if (!ev.empty() && !send_sse_chunk(csock, ev, sse_chunked)) return false;
-  }
+  // Tool calls have already been emitted inline at the exact point they occurred (`Text A -> Tool -> Text B`)!
   // Close open reasoning/text items (with `"incomplete"` when truncated), persist Responses API state BEFORE
   // emitting terminal `response.completed` / `response.incomplete` SSE event so immediate follow-up
   // `GET /v1/responses/{id}` or `previous_response_id` requests never race with persistence!

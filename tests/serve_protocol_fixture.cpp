@@ -104,6 +104,8 @@ struct ScriptedBackend : vx::serve::Backend {
   std::shared_ptr<const vx::spec::Grammar> last_grammar;
   vx::serve::BackendStats st;
   bool throw_fault = false;
+  int decode_delay_ms = 0;
+  std::atomic<int> decode_calls{0};
 
   explicit ScriptedBackend(int32_t n_vocab, int32_t eos_id) {
     bi.name = "scripted-mock";
@@ -171,8 +173,15 @@ struct ScriptedBackend : vx::serve::Backend {
   }
 
   void decode(std::vector<vx::serve::DecodeItem>& items) override {
+    int delay_ms = 0;
+    {
+      std::lock_guard lk(mu);
+      delay_ms = decode_delay_ms;
+    }
+    if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     std::lock_guard lk(mu);
     ++st.windows;
+    decode_calls.fetch_add(1, std::memory_order_release);
     for (auto& it : items) {
       ++st.decode_rows;
       if (it.cfg && it.cfg->grammar) last_grammar = it.cfg->grammar;
@@ -7159,18 +7168,237 @@ void test_v040_usability_suite() {
             "P1-16(serve): interleaved Text A -> Tool -> Text B produces distinct message IDs & per-segment text");
     }
 
-    // P1-10: Unified WebUI auto-load & multi-tab localStorage sync checks
+    // P1-10 + R2 P0-2/P1-1: Unified WebUI auto-load, conflict-safe per-message merge & atomic legacy migration checks
     auto r_ui = cli.Get("/ui");
     check(r_ui && r_ui->status == 200 &&
               r_ui->body.find("loadedModels") != std::string::npos &&
               r_ui->body.find("needsLoad") != std::string::npos &&
-              r_ui->body.find("cx_chat_") != std::string::npos &&
-              r_ui->body.find("cx_chat_deleted") != std::string::npos &&
-              r_ui->body.find("addEventListener(\"storage\"") != std::string::npos,
-          "P1-10(serve): Unified WebUI includes idle Router auto-load and multi-tab localStorage sync");
+              r_ui->body.find("cx_chat_migrated_v2") != std::string::npos &&
+              r_ui->body.find("migrateLegacyIfNeeded") != std::string::npos &&
+              r_ui->body.find("mergeTwoChats") != std::string::npos &&
+              r_ui->body.find("mergeMessagesById") != std::string::npos &&
+              r_ui->body.find("turnBaseRev") != std::string::npos &&
+              r_ui->body.find("chosenModel !== \"default\"") == std::string::npos,
+          "R2 P0-2/P1-1(serve): Unified WebUI includes conflict-safe merge, atomic legacy migration, and non-skipping auto-load");
+
+    // R2 Hygiene #9: Default HttpConfig CORS is disabled per SECURITY.md, and GET /v1/models active-not-in-catalog is a valid object!
+    {
+      const vx::serve::HttpConfig default_hc;
+      check(default_hc.cors_allow_origin.empty(),
+            "R2 Hygiene #9: default HttpConfig::cors_allow_origin is empty per SECURITY.md");
+      svr.set_model_catalog({vx::serve::HttpModelEntry{"other-model", vx::serve::ModelMeta{}, false}});
+      auto rm = cli.Get("/v1/models");
+      check(rm && rm->status == 200, "R2 Hygiene #9: GET /v1/models active-not-in-catalog -> 200");
+      const json mj = json::parse(rm->body);
+      check(mj["data"].is_array() && mj["data"].size() == 2 && mj["data"][0].is_object() &&
+                mj["data"][0]["id"] == "actual-runtime-model" && mj["data"][0]["loaded"] == true,
+            "R2 Hygiene #9: active model not in catalog inserts a single valid JSON object at data[0]");
+    }
 
     sched.stop();
     svr.stop();
+
+    // 5d. Codex R2 P1-4 + P1-5:
+    //     - Concurrent streaming /v1/responses on Api A + auto-swap to DISTINCT Api B waits for stream A to complete!
+    //     - Server-lifetime ResponseStore survives A -> B -> A swaps (with destroyed & recreated Api A2) and partitions by model_id!
+    //     - Cancelled /v1/responses SSE stream emits response.incomplete (reason=cancelled), NEVER response.completed, and is NOT stored!
+    {
+      vx::serve::SchedConfig sc2;
+      sc2.max_active = 4;
+      sc2.park_slots = 0;
+
+      auto be_a = std::make_unique<ScriptedBackend>(tok.n_vocab(), tok.data().eos);
+      be_a->decode_delay_ms = 12;
+      auto s_toks = tok.encode("StreamA_01 StreamA_02 StreamA_03 StreamA_04 END_A", true);
+      s_toks.push_back(tok.data().eos);
+      be_a->set_script(s_toks);
+      auto sched_a = std::make_unique<vx::serve::Scheduler>(*be_a, sc2);
+      vx::serve::ApiConfig ac_a;
+      ac_a.model_id = "model-a";
+      ac_a.thinking_default = false;
+      ac_a.reuse = false;
+      auto api_a = std::make_unique<vx::serve::Api>(*sched_a, tok, &tmpl, trie, ac_a);
+
+      auto be_b = std::make_unique<ScriptedBackend>(tok.n_vocab(), tok.data().eos);
+      auto b_toks = tok.encode("ReplyFromModelB", true);
+      b_toks.push_back(tok.data().eos);
+      be_b->set_script(b_toks);
+      auto sched_b = std::make_unique<vx::serve::Scheduler>(*be_b, sc2);
+      vx::serve::ApiConfig ac_b;
+      ac_b.model_id = "model-b";
+      ac_b.thinking_default = false;
+      ac_b.reuse = false;
+      auto api_b = std::make_unique<vx::serve::Api>(*sched_b, tok, &tmpl, trie, ac_b);
+
+      std::unique_ptr<ScriptedBackend> be_a2;
+      std::unique_ptr<vx::serve::Scheduler> sched_a2;
+      std::unique_ptr<vx::serve::Api> api_a2;
+
+      vx::serve::HttpConfig hc2;
+      hc2.host = "127.0.0.1";
+      hc2.port = 0;
+      hc2.threads = 8;
+      vx::serve::HttpServer svr_r2(*api_a, hc2);
+      svr_r2.set_model_catalog({
+          vx::serve::HttpModelEntry{"model-a", vx::serve::ModelMeta{}, true},
+          vx::serve::HttpModelEntry{"model-b", vx::serve::ModelMeta{}, false},
+      });
+      std::atomic<bool> swap_tore_down_a{false};
+      svr_r2.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        const auto j = json::parse(body);
+        const std::string target = j.value("model", "");
+        if (target == "model-b") {
+          // publish(nullptr) MUST block until active stream on model-a completes!
+          publish(nullptr);
+          if (sched_a) sched_a->stop();
+          api_a.reset();
+          sched_a.reset();
+          be_a.reset();
+          swap_tore_down_a.store(true, std::memory_order_release);
+          publish(api_b.get());
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","model":"model-b","loaded":true})"};
+        }
+        if (target == "model-a") {
+          publish(nullptr);
+          be_a2 = std::make_unique<ScriptedBackend>(tok.n_vocab(), tok.data().eos);
+          auto a2_toks = tok.encode("ContinuedOnModelA2", true);
+          a2_toks.push_back(tok.data().eos);
+          be_a2->set_script(a2_toks);
+          sched_a2 = std::make_unique<vx::serve::Scheduler>(*be_a2, sc2);
+          api_a2 = std::make_unique<vx::serve::Api>(*sched_a2, tok, &tmpl, trie, ac_a);
+          publish(api_a2.get());
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","model":"model-a","loaded":true})"};
+        }
+        return vx::serve::HttpReply{404, "application/json", R"({"error":{"message":"unknown model"}})"};
+      });
+      svr_r2.start();
+
+      // Thread 1: long streaming /v1/responses on model-a (store=true)
+      std::string stream_a_body;
+      int stream_a_status = 0;
+      std::thread t_stream_a([&]() {
+        httplib::Client ca("127.0.0.1", svr_r2.port());
+        ca.set_read_timeout(10);
+        auto r = ca.Post("/v1/responses",
+                         R"({"model":"model-a","input":"say long text","stream":true,"store":true,"temperature":0})",
+                         "application/json");
+        if (r) {
+          stream_a_status = r->status;
+          stream_a_body = r->body;
+        }
+      });
+
+      // Wait until model-a is actively mid-stream before issuing concurrent auto-swap to model-b!
+      for (int i = 0; i < 200 && be_a && be_a->decode_calls.load(std::memory_order_acquire) < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      httplib::Client cb("127.0.0.1", svr_r2.port());
+      cb.set_read_timeout(10);
+      auto r_b = cb.Post("/v1/responses",
+                         R"({"model":"model-b","input":"hello B","temperature":0})",
+                         "application/json");
+      t_stream_a.join();
+
+      check(stream_a_status == 200 &&
+                stream_a_body.find("END_A") != std::string::npos &&
+                stream_a_body.find("event: response.completed\n") != std::string::npos &&
+                stream_a_body.find("event: response.incomplete\n") == std::string::npos,
+            "R2 P1-4: concurrent auto-swap waits for active stream on model-a to finish cleanly with response.completed");
+      check(r_b && r_b->status == 200 && json::parse(r_b->body)["model"] == "model-b" &&
+                json::parse(r_b->body)["output_text"] == "ReplyFromModelB" && swap_tore_down_a.load(),
+            "R2 P1-4: after stream A finishes, swap cleanly activates distinct Api model-b");
+
+      // Extract response ID saved by model-a before model-a was destroyed!
+      const size_t cpos = stream_a_body.find("event: response.completed\ndata: ");
+      check(cpos != std::string::npos, "R2 P1-5: found response.completed payload from model-a");
+      const size_t cls = cpos + std::strlen("event: response.completed\ndata: ");
+      const size_t cle = stream_a_body.find('\n', cls);
+      const std::string id_a = json::parse(stream_a_body.substr(cls, cle - cls))["response"]["id"].get<std::string>();
+
+      // While model-b is active, cross-model previous_response_id must be rejected with 400!
+      auto r_cross = cb.Post("/v1/responses",
+                             json{{"model", "model-b"}, {"previous_response_id", id_a}, {"input", "wrong model"}}.dump(),
+                             "application/json");
+      check(r_cross && r_cross->status == 400,
+            "R2 P1-5: previous_response_id from model-a is rejected on model-b (model_id partition)");
+
+      // Swap back to a BRAND-NEW Api instance for model-a (api_a2) -> GET and previous_response_id MUST SUCCEED!
+      auto r_get_a = cb.Get(("/v1/responses/" + id_a).c_str());
+      check(r_get_a && r_get_a->status == 200 && json::parse(r_get_a->body)["id"] == id_a,
+            "R2 P1-5: GET /v1/responses/{id} survives model-a destruction across swap to model-b");
+      auto r_cont_a2 = cb.Post("/v1/responses",
+                               json{{"model", "model-a"},
+                                    {"previous_response_id", id_a},
+                                    {"input", "follow up after swap back"},
+                                    {"temperature", 0}}.dump(),
+                               "application/json");
+      check(r_cont_a2 && r_cont_a2->status == 200 &&
+                json::parse(r_cont_a2->body)["model"] == "model-a" &&
+                json::parse(r_cont_a2->body)["previous_response_id"] == id_a &&
+                json::parse(r_cont_a2->body)["output_text"] == "ContinuedOnModelA2",
+            "R2 P1-5: A -> B -> A swap into brand-new Api instance preserves previous_response_id history");
+
+      // P1-4 Cancelled streaming /v1/responses: cancel mid-stream via POST /v1/cancel!
+      be_a2->decode_delay_ms = 25;
+      auto slow_cancel_toks = tok.encode("One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve", true);
+      slow_cancel_toks.push_back(tok.data().eos);
+      be_a2->set_script(slow_cancel_toks);
+      be_a2->decode_calls.store(0, std::memory_order_release);
+
+      std::string cancel_body;
+      int cancel_status = 0;
+      std::atomic<uint64_t> cancel_req_id{0};
+      std::thread t_cancel_stream([&]() {
+        httplib::Client cc("127.0.0.1", svr_r2.port());
+        cc.set_read_timeout(10);
+        httplib::Request creq;
+        creq.method = "POST";
+        creq.path = "/v1/responses";
+        creq.body = R"({"model":"model-a","input":"long cancel test","stream":true,"store":true,"temperature":0})";
+        creq.headers.emplace("Content-Type", "application/json");
+        creq.response_handler = [&](const httplib::Response& resp) {
+          cancel_status = resp.status;
+          const std::string hdr_rid = resp.get_header_value("X-VX-Request");
+          if (!hdr_rid.empty()) cancel_req_id.store(std::stoull(hdr_rid), std::memory_order_release);
+          return true;
+        };
+        creq.content_receiver = [&](const char* data, size_t len, uint64_t, uint64_t) {
+          cancel_body.append(data, len);
+          return true;
+        };
+        auto r = cc.send(creq);
+        (void)r;
+      });
+      for (int i = 0; i < 200 && (cancel_req_id.load(std::memory_order_acquire) == 0 ||
+                                  be_a2->decode_calls.load(std::memory_order_acquire) < 2);
+           ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      const uint64_t cancel_rid = cancel_req_id.load(std::memory_order_acquire);
+      check(cancel_rid > 0, "R2 P1-4(cancel): captured active X-VX-Request id for mid-stream cancel");
+      auto r_can = cb.Post("/v1/cancel", json{{"request", cancel_rid}}.dump(), "application/json");
+      check(r_can && r_can->status == 200, "R2 P1-4(cancel): POST /v1/cancel -> 200");
+      t_cancel_stream.join();
+
+      check(cancel_status == 200 &&
+                cancel_body.find("event: response.incomplete\n") != std::string::npos &&
+                cancel_body.find("\"reason\":\"cancelled\"") != std::string::npos &&
+                cancel_body.find("event: response.completed\n") == std::string::npos,
+            "R2 P1-4(cancel): cancelled Responses SSE emits response.incomplete (reason=cancelled) and NEVER response.completed");
+      const size_t icpos = cancel_body.find("event: response.incomplete\ndata: ");
+      check(icpos != std::string::npos, "R2 P1-4(cancel): found response.incomplete payload");
+      const size_t icls = icpos + std::strlen("event: response.incomplete\ndata: ");
+      const size_t icle = cancel_body.find('\n', icls);
+      const std::string cancelled_id = json::parse(cancel_body.substr(icls, icle - icls))["response"]["id"].get<std::string>();
+      auto r_get_can = cb.Get(("/v1/responses/" + cancelled_id).c_str());
+      check(r_get_can && r_get_can->status == 404,
+            "R2 P1-4(cancel): cancelled response is NOT persisted as completed in ResponseStore");
+
+      if (sched_a) sched_a->stop();
+      if (sched_b) sched_b->stop();
+      if (sched_a2) sched_a2->stop();
+      svr_r2.stop();
+    }
 
     // 5c. P1-9: Shutdown deadlock test (state_mu -> swap_mu inversion fixed!)
     {

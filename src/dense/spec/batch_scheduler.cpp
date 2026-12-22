@@ -308,6 +308,7 @@ bool BatchJobHandle::is_done() const {
 void BatchJobHandle::finish(BatchJobResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -328,6 +329,7 @@ bool EmbeddingJobHandle::is_done() const {
 void EmbeddingJobHandle::finish(EmbeddingResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -392,11 +394,13 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
 void ContinuousBatchScheduler::stop() {
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) return;
     stop_ = true;
   }
   q_cv_.notify_all();
-  if (worker_.joinable()) {
+  // Always reclaim a joinable worker thread even if worker_loop() already set `stop_ = true`
+  // on a fatal exception (prevents std::terminate() on reload/unload/destructor!).
+  std::lock_guard<std::mutex> jlk(join_mu_);
+  if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
     worker_.join();
   }
 }
@@ -768,11 +772,13 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       emb = std::move(pending_embeddings_.front());
       pending_embeddings_.pop_front();
     }
+    active_emb_handle_ = emb.handle;
 
     EmbeddingResult res;
     if (emb.req.is_cancelled && emb.req.is_cancelled()) {
       res.cancelled = true;
       emb.handle->finish(std::move(res));
+      active_emb_handle_.reset();
       continue;
     }
 
@@ -794,8 +800,12 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
     } catch (const std::exception& e) {
       res.embedding.clear();
       res.error = e.what();
+    } catch (...) {
+      res.embedding.clear();
+      res.error = "extract_embedding: unknown exception";
     }
     emb.handle->finish(std::move(res));
+    active_emb_handle_.reset();
   }
 }
 
@@ -1970,7 +1980,9 @@ void ContinuousBatchScheduler::worker_loop() {
         }
       }
       if (take_fast) {
+        active_fast_handle_ = single_job.handle;
         run_single_slot_fast(single_job);
+        active_fast_handle_.reset();
         continue;
       }
     }
@@ -2061,6 +2073,18 @@ void ContinuousBatchScheduler::worker_loop() {
       stop_ = true;
     }
     fatal_failed_.store(true, std::memory_order_release);
+    if (active_fast_handle_) {
+      BatchJobResult r;
+      r.error = fatal_msg;
+      active_fast_handle_->finish(std::move(r));
+      active_fast_handle_.reset();
+    }
+    if (active_emb_handle_) {
+      EmbeddingResult r;
+      r.error = fatal_msg;
+      active_emb_handle_->finish(std::move(r));
+      active_emb_handle_.reset();
+    }
     for (auto& s : slots_) {
       if (s.phase != SlotPhase::Idle) {
         finish_slot(s, /*cancelled=*/false, fatal_msg);

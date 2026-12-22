@@ -2168,7 +2168,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       return run_curl_process(args, auth_cfg, &out_body, /*inherit_stderr=*/false);
     };
 
-    auto sidecar_matches_requested_rev = [&](const fs::path& file_p, std::string_view req_rev) -> bool {
+    auto sidecar_matches_requested_rev = [&](const fs::path& file_p, std::string_view req_rev, bool require_exact_sha) -> bool {
       const std::string want_low = to_lower_ascii(req_rev);
       const std::string want_exact(req_rev);
       for (const char* ext : {".vx_rev", ".axd_rev", ".bxd_rev"}) {
@@ -2185,18 +2185,22 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
             return true;
           }
         }
-        while (std::getline(mf, line2)) {
-          line2 = trim_ws(line2);
-          if (line2.starts_with("ref=")) {
-            const std::string saved_ref = line2.substr(4);
-            if (saved_ref == want_exact) return true;
+        // When an immutable 40-hex commit SHA is known (`require_exact_sha == true`), NEVER accept a
+        // stale file solely because its mutable `ref=<branch>` string matched!
+        if (!require_exact_sha) {
+          while (std::getline(mf, line2)) {
+            line2 = trim_ws(line2);
+            if (line2.starts_with("ref=")) {
+              const std::string saved_ref = line2.substr(4);
+              if (saved_ref == want_exact) return true;
+            }
           }
         }
       }
       return false;
     };
 
-    auto try_offline_fallback = [&]() -> bool {
+    auto try_offline_fallback = [&](std::string_view verify_rev, bool require_exact_sha) -> bool {
       if (opts.force_redownload || !fs::is_directory(repo_dir, ec)) return false;
       const auto existing = scan_entries_in_dir(repo_dir);
       if (existing.empty()) return false;
@@ -2205,16 +2209,35 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       if (b.is_fitq && !fs::is_regular_file(repo_dir / "tokenizer.json", ec)) {
         return false;
       }
-      if (spec.explicit_revision) {
+      if (spec.explicit_revision || require_exact_sha) {
         std::vector<fs::path> check_files;
+        auto push_file_or_shards = [&](const fs::path& fp) {
+          if (fp.empty()) return;
+          const std::string fn = vx::platform::path_to_utf8(fp.filename());
+          const SplitNameInfo si = parse_split_gguf_name(fn);
+          if (si.is_split && si.shard_total > 1) {
+            std::error_code sec;
+            for (const auto& ent : fs::directory_iterator(fp.parent_path(), sec)) {
+              if (!ent.is_regular_file(sec)) continue;
+              const SplitNameInfo osi = parse_split_gguf_name(vx::platform::path_to_utf8(ent.path().filename()));
+              if (osi.is_split && osi.base_stem == si.base_stem && osi.shard_total == si.shard_total) {
+                check_files.push_back(ent.path());
+              }
+            }
+          } else {
+            check_files.push_back(fp);
+          }
+        };
         if (b.shard_count > 1 && !b.shard_paths.empty()) {
           check_files = b.shard_paths;
         } else {
-          check_files.push_back(b.model_path);
+          push_file_or_shards(b.model_path);
         }
         if (b.is_fitq) check_files.push_back(repo_dir / "tokenizer.json");
+        if (!b.drafter_path.empty()) push_file_or_shards(b.drafter_path);
+        if (!b.vision_path.empty()) push_file_or_shards(b.vision_path);
         for (const auto& cf : check_files) {
-          if (!sidecar_matches_requested_rev(cf, spec.revision)) {
+          if (!sidecar_matches_requested_rev(cf, verify_rev, require_exact_sha)) {
             return false;
           }
         }
@@ -2254,7 +2277,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
         }
       }
       if (spec.explicit_revision && !has_immutable_rev) {
-        if (try_offline_fallback()) return res;
+        if (try_offline_fallback(requested_rev, /*require_exact_sha=*/false)) return res;
         res.error = "failed resolving HuggingFace revision '@" + requested_rev + "' via '" + rev_url +
                     "' (curl rc=" + std::to_string(mrc) + ")";
         return res;
@@ -2265,8 +2288,12 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
     std::string api_json;
     const int rc = run_hf_get(api_url, api_json);
     if (rc != 0 || api_json.empty()) {
-      // Read-only safe offline fallback: if already cached locally with complete shards (and matching `@revision`), return cleanly!
-      if (try_offline_fallback()) return res;
+      // Read-only safe offline fallback: when `/revision/<rev>` already resolved an immutable SHA `pinned_rev`,
+      // require EVERY selected file (main + FITQ tokenizer + companions) to match `pinned_rev` exactly!
+      if (try_offline_fallback(has_immutable_rev ? std::string_view(pinned_rev) : std::string_view(requested_rev),
+                               /*require_exact_sha=*/has_immutable_rev)) {
+        return res;
+      }
       res.error = "failed querying HuggingFace API '" + api_url + "' (curl rc=" + std::to_string(rc) +
                   "). Set HF_TOKEN for gated repos or check network.";
       return res;
@@ -2507,6 +2534,33 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       verified_selected_paths.push_back(repo_dir / vx::platform::utf8_path(rf.local_name));
     }
 
+    // Ensure `.vx_rev` records `ref=<requested_rev>` on SHA cache hits so subsequent true-offline pulls by `@tag` succeed!
+    auto record_ref_mapping_if_needed = [&](const RemoteFile& rf) {
+      if (!spec.explicit_revision || requested_rev == pinned_rev) return;
+      const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
+      if (sidecar_matches_requested_rev(dst, requested_rev, /*require_exact_sha=*/false)) return;
+      const std::string exp_sha = expected_sha_for(rf);
+      const std::string want_id = provenance_token_for(rf, exp_sha);
+      if (want_id.empty()) return;
+      const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev");
+      std::vector<std::string> extra_refs;
+      if (fs::is_regular_file(prov_dst, ec)) {
+        std::ifstream mf(prov_dst);
+        std::string l;
+        bool first = true;
+        while (std::getline(mf, l)) {
+          l = trim_ws(l);
+          if (first) { first = false; continue; }
+          if (l.starts_with("ref=") && l.substr(4) != requested_rev) extra_refs.push_back(l);
+        }
+      }
+      std::string body = want_id + "\n";
+      for (const auto& er : extra_refs) body += er + "\n";
+      body += "ref=" + requested_rev + "\n";
+      std::ofstream out(prov_dst, std::ios::binary | std::ios::trunc);
+      if (out) { out.write(body.data(), static_cast<std::streamsize>(body.size())); out.flush(); }
+    };
+
     // Read-only fast path: zero lockfile or disk mutation if everything is already verified on disk!
     if (!opts.force_redownload && fs::is_directory(repo_dir, ec)) {
       bool all_cached = true;
@@ -2525,6 +2579,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
           return res;
         }
         for (const auto& rf : selected) {
+          record_ref_mapping_if_needed(rf);
           res.skipped_files.push_back(rf.local_name);
           if (!opts.quiet) {
             std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
@@ -2632,6 +2687,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       const bool has_expected_sha = !exp_sha.empty();
 
       if (file_valid[rf.local_name]) {
+        record_ref_mapping_if_needed(rf);
         res.skipped_files.push_back(rf.local_name);
         if (!opts.quiet) {
           std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);

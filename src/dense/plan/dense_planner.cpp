@@ -1186,6 +1186,13 @@ AutoContextRecommendation recommend_auto_context_length(
     }
   };
 
+  auto mandatory_vram_ok = [&](const SplitPlan& sp) -> bool {
+    if (sp.attn_layers_in_vram != model.n_layer) return false;
+    const uint64_t required_head_and_norms = model.bytes_head + model.bytes_norms;
+    if (sp.pinned_head_vram_bytes < required_head_and_norms) return false;
+    return per_gpu_vram_ok(sp);
+  };
+
   // Probe baseline at 4096 first. When 4096 does not fit (e.g., high --max-slots + FP16 KV),
   // prefer the largest compact tier in {2048, 1024, 512} that still achieves 100% Full-VRAM
   // before falling back to a heavily spilled hybrid compact tier (e.g. 2% VRAM FFN at 19x slower speed).
@@ -1193,7 +1200,7 @@ AutoContextRecommendation recommend_auto_context_length(
   bool has_baseline = false;
   if (4096 <= model_cap) {
     SplitPlan bsp;
-    if (try_build(4096, bsp) && bsp.attn_layers_in_vram == model.n_layer && per_gpu_vram_ok(bsp)) {
+    if (try_build(4096, bsp) && mandatory_vram_ok(bsp)) {
       baseline = std::move(bsp);
       has_baseline = true;
     }
@@ -1203,8 +1210,7 @@ AutoContextRecommendation recommend_auto_context_length(
     for (int bctx : kCompactFullVramTiers) {
       if (bctx > model_cap) continue;
       SplitPlan bsp;
-      if (try_build(bctx, bsp) && bsp.attn_layers_in_vram == model.n_layer && per_gpu_vram_ok(bsp) &&
-          bsp.ffn_vram_ratio >= 0.999) {
+      if (try_build(bctx, bsp) && mandatory_vram_ok(bsp) && bsp.ffn_vram_ratio >= 0.999) {
         baseline = std::move(bsp);
         has_baseline = true;
         break;
@@ -1216,7 +1222,7 @@ AutoContextRecommendation recommend_auto_context_length(
     for (int bctx : kCompactFallbackTiers) {
       if (bctx > model_cap) continue;
       SplitPlan bsp;
-      if (try_build(bctx, bsp) && bsp.attn_layers_in_vram == model.n_layer && per_gpu_vram_ok(bsp)) {
+      if (try_build(bctx, bsp) && mandatory_vram_ok(bsp)) {
         baseline = std::move(bsp);
         has_baseline = true;
         break;
@@ -1227,8 +1233,7 @@ AutoContextRecommendation recommend_auto_context_length(
   auto eval_cand = [&](int cand, bool check_ffn_preserved, SplitPlan& sp_out) -> bool {
     if (extra_fit_check && !extra_fit_check(cand)) return false;
     if (!try_build(cand, sp_out)) return false;
-    if (sp_out.attn_layers_in_vram != model.n_layer) return false;
-    if (!per_gpu_vram_ok(sp_out)) return false;
+    if (!mandatory_vram_ok(sp_out)) return false;
     if (check_ffn_preserved && has_baseline) {
       if (base_opts.drafter_vram_bytes > 0 && baseline.drafter_vram_bytes > 0 && sp_out.drafter_vram_bytes == 0) {
         return false;
@@ -1282,6 +1287,17 @@ AutoContextRecommendation recommend_auto_context_length(
            model.name);
 }
 
+int compute_auto_paged_kv_pool_tokens(int user_slots,
+                                      int ctx,
+                                      bool has_explicit_pool,
+                                      int explicit_pool_tokens) {
+  if (has_explicit_pool) return std::max(0, explicit_pool_tokens);
+  const int64_t lo = static_cast<int64_t>(std::max(128, ctx));
+  const int64_t hi = std::max<int64_t>(lo, 65536LL);  // Always lo <= hi (zero std::clamp UB for ctx > 65536!)
+  const int64_t scaled = static_cast<int64_t>(std::max(1, user_slots)) * lo;
+  return static_cast<int>(std::clamp<int64_t>(scaled, lo, hi));
+}
+
 AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
     const model::DenseModelSpec& model,
     const HardwareEnvelope& hw,
@@ -1293,12 +1309,7 @@ AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
     int explicit_pool_tokens,
     const std::function<bool(int)>& extra_fit_check) {
   auto compute_pool = [&](int ctx) -> int {
-    if (has_explicit_pool) return std::max(0, explicit_pool_tokens);
-    const int64_t auto_pool = std::clamp<int64_t>(
-        static_cast<int64_t>(std::max(1, user_slots)) * static_cast<int64_t>(ctx),
-        static_cast<int64_t>(ctx),
-        65536LL);
-    return static_cast<int>(auto_pool);
+    return compute_auto_paged_kv_pool_tokens(user_slots, ctx, has_explicit_pool, explicit_pool_tokens);
   };
 
   AutoContextAndPoolResult out{};

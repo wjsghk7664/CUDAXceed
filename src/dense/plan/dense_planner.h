@@ -172,6 +172,10 @@ AutoContextRecommendation recommend_auto_context_length(
     const PlanOptions& base_opts,
     const std::function<bool(int)>& extra_fit_check = {},
     const std::function<void(int, PlanOptions&)>& customize_opts = {});
+int compute_auto_paged_kv_pool_tokens(int user_slots,
+                                      int ctx,
+                                      bool has_explicit_pool = false,
+                                      int explicit_pool_tokens = 0);
 AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
     const model::DenseModelSpec& model,
     const HardwareEnvelope& hw,

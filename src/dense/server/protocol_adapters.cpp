@@ -647,9 +647,10 @@ std::string format_openai_responses_object(const std::string& resp_id,
                                            int64_t created_at,
                                            const CanonicalChatResult& res,
                                            std::string_view status_override) {
+  const bool is_truncated = (res.finish_reason == "length" || res.hit_max_tokens);
   const std::string status = !status_override.empty()
                                  ? std::string(status_override)
-                                 : (res.finish_reason == "length" ? "incomplete" : "completed");
+                                 : (is_truncated ? "incomplete" : "completed");
   vx::JsonWriter jw;
   jw.begin_object();
   jw.key("id").value(resp_id);
@@ -970,7 +971,8 @@ std::string ResponsesSseFormatter::emit_tool_call(const ToolCall& tc) {
 
 std::string ResponsesSseFormatter::close_open_items_for_completion(const CanonicalChatResult& res) {
   std::string out = emit_created();
-  const char* term_item_status = (res.finish_reason == "length") ? "incomplete" : "completed";
+  const bool is_inc = (res.finish_reason == "length" || res.hit_max_tokens);
+  const char* term_item_status = is_inc ? "incomplete" : "completed";
   out += close_reasoning_if_open(term_item_status);
   out += close_text_if_open(term_item_status);
   return out;
@@ -980,7 +982,7 @@ std::string ResponsesSseFormatter::build_final_response_json(const CanonicalChat
   if (completed_items_.empty()) {
     return format_openai_responses_object(resp_id_, model_, created_at_, res);
   }
-  const bool is_inc = (res.finish_reason == "length");
+  const bool is_inc = (res.finish_reason == "length" || res.hit_max_tokens);
   const char* status = is_inc ? "incomplete" : "completed";
   vx::JsonWriter jw;
   jw.begin_object();
@@ -1042,11 +1044,42 @@ std::string ResponsesSseFormatter::emit_completed(const CanonicalChatResult& res
   const std::string final_json = prebuilt_response_json.empty()
                                      ? build_final_response_json(res)
                                      : std::string(prebuilt_response_json);
-  const char* term_ev = (res.finish_reason == "length") ? "response.incomplete" : "response.completed";
+  const bool is_inc = (res.finish_reason == "length" || res.hit_max_tokens);
+  const char* term_ev = is_inc ? "response.incomplete" : "response.completed";
   vx::JsonWriter fin;
   fin.begin_object().key("type").value(term_ev).key("response").raw(final_json).end_object();
   out += format_openai_responses_sse_event(term_ev, fin.str());
   return out;
+}
+
+bool dispatch_muse_chunk_inline(
+    MuseParsedChunk& ch,
+    StopSequenceFilter& stop_filter,
+    bool parallel_tool_calls,
+    CanonicalChatResult& out_res,
+    const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& emit_pair,
+    const std::function<bool(const ToolCall&)>& emit_tool_call,
+    bool is_final_flush) {
+  if (!ch.reasoning_delta.empty() && !emit_pair("", ch.reasoning_delta)) return false;
+  if (!ch.content_delta.empty()) {
+    std::string safe;
+    const bool stopped = stop_filter.push(ch.content_delta, safe);
+    if (!safe.empty() && !emit_pair(safe, "")) return false;
+    if (stopped && !is_final_flush) return false;
+  }
+  if (!ch.tool_calls.empty()) {
+    // Flush any pending stop-filter prefix before switching into a tool call item so `Text A`
+    // is completely emitted prior to the inline tool-call event!
+    const std::string held = stop_filter.flush();
+    if (!held.empty() && !emit_pair(held, "")) return false;
+    for (auto& tc : ch.tool_calls) {
+      if (!parallel_tool_calls && !out_res.tool_calls.empty()) break;
+      out_res.tool_calls.push_back(std::move(tc));
+      if (emit_tool_call && !emit_tool_call(out_res.tool_calls.back())) return false;
+    }
+    if (!parallel_tool_calls && !out_res.tool_calls.empty() && !is_final_flush) return false;
+  }
+  return true;
 }
 
 // ============================================================================
