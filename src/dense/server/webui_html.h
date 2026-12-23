@@ -514,7 +514,9 @@ let activeTurnToken = 0;
 let draftEpoch = 0;
 let composerSessionSeq = 1;
 let composerSessionId = 1;
+let attachFileSeq = 0;
 const attachSessionRoutes = new Map();
+const pendingReadsBySession = new Map();
 let storageWarningActive = false;
 let activeTurnState = null;  // { chatId, msgId, baseRev }
 let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
@@ -538,6 +540,7 @@ function loadComposerDraft(chatId){
   if (chatId) chatDrafts.delete(chatId);
   const newSid = nextComposerSession();
   if (chatId) retargetChatDraftSessions(chatId, { kind: "session", sessionId: newSid });
+  pruneSessionIfDone(newSid);
   promptEl.value = d.text || "";
   promptEl.style.height = "auto";
   pendingImages = (d.images || []).slice();
@@ -549,7 +552,11 @@ function switchActiveChat(nextChatId, skipSavePrev = false){
   if (!skipSavePrev && activeChatId && activeChatId !== nextChatId){
     const prevSid = composerSessionId;
     saveComposerDraft(activeChatId);
-    attachSessionRoutes.set(prevSid, { kind: "chatDraft", chatId: activeChatId });
+    if (hasPendingReads(prevSid)){
+      attachSessionRoutes.set(prevSid, { kind: "chatDraft", chatId: activeChatId });
+    } else {
+      markSessionClosed(prevSid, "discarded");
+    }
   }
   activeChatId = nextChatId;
   loadComposerDraft(nextChatId);
@@ -610,7 +617,10 @@ function preserveRecoveredDraft(text, images, fromChatId, reason){
 function discardRecoveredDraft(id){
   const removed = recoveredDrafts.find(x => x && x.id === id);
   recoveredDrafts = recoveredDrafts.filter(x => x && x.id !== id);
-  if (removed) retargetRecoveredItemSessions(removed, { kind: "discarded" });
+  if (removed){
+    retargetRecoveredItemSessions(removed, { kind: "discarded" });
+    pruneSessionIfDone(0);
+  }
   renderRecoveredDraftBanner();
 }
 function restoreRecoveredDraftToActive(id = null){
@@ -621,8 +631,9 @@ function restoreRecoveredDraftToActive(id = null){
   if (idx < 0) return;
   const rd = recoveredDrafts.splice(idx, 1)[0];
   const oldSid = composerSessionId;
-  // R9 P1-2 + R10 P1-1/P1-2: Capture edit owner BEFORE exiting edit mode; preserve both
-  // displaced composer content (+ its in-flight FileReaders) AND any stored chatDrafts[activeChatId]!
+  const hadPending = hasPendingReads(oldSid);
+  // R9 P1-2 + R10 P1-1/P1-2 + R11 P1-2: Capture edit owner BEFORE exiting edit mode; preserve both
+  // displaced composer content (including image-only in-flight FileReaders!) AND stored chatDrafts[activeChatId]!
   const editOwnerId = editingState ? editingState.chatId : null;
   if (editingState) clearEditMode(false);
   if (promptEl.value || pendingImages.length){
@@ -635,16 +646,17 @@ function restoreRecoveredDraftToActive(id = null){
     };
     recoveredDrafts.push(dispItem);
     attachSessionRoutes.set(oldSid, { kind: "recovered", item: dispItem });
-  } else if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
-    attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editOwnerId, reason: "displaced" });
+  } else if (hadPending){
+    attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editOwnerId || activeChatId || "", reason: "displaced" });
   } else {
-    attachSessionRoutes.set(oldSid, { kind: "discarded" });
+    markSessionClosed(oldSid, "discarded");
   }
   if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
     displaceStoredDraft(activeChatId, "displaced");
   }
   const newSid = nextComposerSession();
   retargetRecoveredItemSessions(rd, { kind: "session", sessionId: newSid });
+  pruneSessionIfDone(newSid);
   promptEl.value = rd.text || "";
   promptEl.style.height = "auto";
   pendingImages = (rd.images || []).slice();
@@ -773,6 +785,68 @@ function deleteChatById(chatId){
   composerSessionId = ++composerSessionSeq;
   return composerSessionId;
 }
+function getLivePendingReadEntries(targetSid = composerSessionId){
+  const out = [];
+  for (const [sid, list] of pendingReadsBySession.entries()){
+    if (!list || !list.length) continue;
+    const route = resolveAttachRoute(sid);
+    if (route && route.kind === "live" && route.key === targetSid){
+      for (const e of list){
+        if (e && e.status === "pending") out.push({ sid, entry: e });
+      }
+    }
+  }
+  out.sort((a, b) => a.entry.seq - b.entry.seq);
+  return out;
+}
+function hasPendingReads(targetSid = composerSessionId){
+  return getLivePendingReadEntries(targetSid).length > 0;
+}
+function composerHasDraftOrReads(){
+  return Boolean(promptEl.value || pendingImages.length || hasPendingReads(composerSessionId));
+}
+function registerPendingRead(sid, entry){
+  let list = pendingReadsBySession.get(sid);
+  if (!list){ list = []; pendingReadsBySession.set(sid, list); }
+  list.push(entry);
+}
+function pruneSessionIfDone(sid){
+  if (sid){
+    const list = pendingReadsBySession.get(sid);
+    if (list && !list.some(e => e && e.status === "pending")){
+      pendingReadsBySession.delete(sid);
+    }
+  }
+  const activeReferenced = new Set();
+  for (const [pSid, pList] of pendingReadsBySession.entries()){
+    if (!pList || !pList.some(e => e && e.status === "pending")){
+      pendingReadsBySession.delete(pSid);
+      continue;
+    }
+    let cur = pSid;
+    for (let hop = 0; hop < 32; hop++){
+      activeReferenced.add(cur);
+      const r = attachSessionRoutes.get(cur);
+      if (!r || r.kind !== "session") break;
+      cur = r.sessionId;
+    }
+  }
+  for (const rSid of Array.from(attachSessionRoutes.keys())){
+    if (rSid !== composerSessionId && !activeReferenced.has(rSid)){
+      attachSessionRoutes.delete(rSid);
+    }
+  }
+}
+function markSessionClosed(sid, kind){
+  attachSessionRoutes.set(sid, { kind });
+  pruneSessionIfDone(sid);
+}
+function finishPendingRead(sid, entry, dataUrl){
+  if (dataUrl !== null && dataUrl !== undefined){
+    deliverAsyncImage(sid, dataUrl);
+  }
+  pruneSessionIfDone(sid);
+}
 function resolveAttachRoute(sid){
   let cur = sid;
   for (let hop = 0; hop < 32; hop++){
@@ -819,7 +893,7 @@ function displaceStoredDraft(chatId, reason = "displaced"){
 }
 function deliverAsyncImage(snapSid, dataUrl){
   const route = resolveAttachRoute(snapSid);
-  if (!route || route.kind === "discarded" || route.kind === "submitted") return;
+  if (!route || route.kind === "discarded" || route.kind === "submitted" || route.kind === "pendingSubmit") return;
   if (route.kind === "live"){
     pendingImages.push(dataUrl);
     bumpDraftEpoch();
@@ -887,7 +961,7 @@ function showEditConflictBanner(isDeleted = false){
     discBtn.textContent = lang === "ko" ? "초안 삭제" : "Discard Draft";
     discBtn.onclick = () => {
       const wasOrphaned = Boolean(editingState && editingState.orphaned);
-      attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+      markSessionClosed(composerSessionId, "discarded");
       nextComposerSession();
       clearEditMode(true);
       if (wasOrphaned) loadComposerDraft(activeChatId);
@@ -942,12 +1016,13 @@ function syncFromStorageSync(){
       // (unless active/orphaned edit mode is guarding the composer via editingState).
       if (!preserveComposer){
         const oldSid = composerSessionId;
+        const hadPending = hasPendingReads(oldSid);
         const recItem = (promptEl.value || pendingImages.length)
           ? preserveRecoveredDraft(promptEl.value, pendingImages, prevActiveId, "deleted")
           : null;
-        attachSessionRoutes.set(oldSid, recItem
-          ? { kind: "recovered", item: recItem }
-          : { kind: "deferredRecovered", fromChatId: prevActiveId, reason: "deleted" });
+        if (recItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: recItem });
+        else if (hadPending) attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: prevActiveId, reason: "deleted" });
+        else markSessionClosed(oldSid, "discarded");
       }
       chatDrafts.delete(prevActiveId);
       activeChatId = chats[0].id;
@@ -1012,7 +1087,7 @@ function showEditMode(chatId, msgId, baseRev, displayIdx, origText = "", baseDis
   cb.className = "msg-act";
   cb.textContent = lang === "ko" ? "취소" : "Cancel";
   cb.onclick = () => {
-    attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+    markSessionClosed(composerSessionId, "discarded");
     nextComposerSession();
     clearEditMode(true);
   };
@@ -1156,15 +1231,16 @@ function wireCopyButtons(container, blocks){
       const hadForeignOrphan = Boolean(editingState && editingState.chatId !== c.id && c.id === activeChatId);
       if (hadForeignOrphan){
         const oldSid = composerSessionId;
+        const hadPending = hasPendingReads(oldSid);
         const recItem = (promptEl.value || pendingImages.length)
           ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
           : null;
-        attachSessionRoutes.set(oldSid, recItem
-          ? { kind: "recovered", item: recItem }
-          : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        if (recItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: recItem });
+        else if (hadPending) attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        else markSessionClosed(oldSid, "discarded");
         nextComposerSession();
       } else if (deletingEdited || c.id === activeChatId){
-        attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+        markSessionClosed(composerSessionId, "discarded");
         nextComposerSession();
       }
       if (deletingEdited || c.id === activeChatId) {
@@ -1172,6 +1248,7 @@ function wireCopyButtons(container, blocks){
       }
       chatDrafts.delete(c.id);
       retargetChatDraftSessions(c.id, { kind: "discarded" });
+      pruneSessionIfDone(0);
       chats = chats.filter(x => x.id !== c.id);
       deleteChatById(c.id);
       if (!chats.length) chats.push(makeChat());
@@ -1187,15 +1264,16 @@ function wireCopyButtons(container, blocks){
       const hadNormalEdit = Boolean(editingState && !hadForeignOrphan && editingState.chatId !== c.id);
       if (hadForeignOrphan){
         const oldSid = composerSessionId;
+        const hadPending = hasPendingReads(oldSid);
         const recItem = (promptEl.value || pendingImages.length)
           ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
           : null;
-        attachSessionRoutes.set(oldSid, recItem
-          ? { kind: "recovered", item: recItem }
-          : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        if (recItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: recItem });
+        else if (hadPending) attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        else markSessionClosed(oldSid, "discarded");
         nextComposerSession();
       } else if (hadNormalEdit){
-        attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+        markSessionClosed(composerSessionId, "discarded");
         nextComposerSession();
       }
       if (editingState && editingState.chatId !== c.id) clearEditMode(true);
@@ -1239,23 +1317,26 @@ function buildMsgNode(msg, idx){
       const targetMsg = c.messages[idx];
       if (!targetMsg || !targetMsg.id) return;
       const oldSid = composerSessionId;
+      const hadPending = hasPendingReads(oldSid);
       if (editingState && editingState.chatId !== c.id){
         const orphanItem = (promptEl.value || pendingImages.length)
           ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
           : null;
-        attachSessionRoutes.set(oldSid, orphanItem
-          ? { kind: "recovered", item: orphanItem }
-          : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
-      } else if (!editingState && (promptEl.value || pendingImages.length)){
-        const dispItem = preserveRecoveredDraft(promptEl.value, pendingImages, c.id, "displaced");
-        attachSessionRoutes.set(oldSid, dispItem
-          ? { kind: "recovered", item: dispItem }
-          : { kind: "discarded" });
+        if (orphanItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: orphanItem });
+        else if (hadPending) attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        else markSessionClosed(oldSid, "discarded");
+      } else if (!editingState && (promptEl.value || pendingImages.length || hadPending)){
+        const dispItem = (promptEl.value || pendingImages.length)
+          ? preserveRecoveredDraft(promptEl.value, pendingImages, c.id, "displaced")
+          : null;
+        if (dispItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: dispItem });
+        else attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: c.id, reason: "displaced" });
       } else {
-        attachSessionRoutes.set(oldSid, { kind: "discarded" });
+        markSessionClosed(oldSid, "discarded");
       }
       displaceStoredDraft(c.id, "displaced");
       nextComposerSession();
+      pruneSessionIfDone(0);
       promptEl.value = targetMsg.text || "";
       pendingImages = (targetMsg.images || []).slice();
       bumpDraftEpoch();
@@ -1377,11 +1458,35 @@ function addImageFiles(files){
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     bumpDraftEpoch();
+    const seq = ++attachFileSeq;
+    let done = false;
+    let resolveRead;
+    const promise = new Promise(res => { resolveRead = res; });
+    const entry = { seq, status: "pending", dataUrl: null, promise };
+    registerPendingRead(snapSid, entry);
     const r = new FileReader();
-    r.onload = () => {
-      deliverAsyncImage(snapSid, r.result);
+    const onFail = () => {
+      if (done) return;
+      done = true;
+      entry.status = "error";
+      finishPendingRead(snapSid, entry, null);
+      resolveRead({ ok: false, dataUrl: null });
     };
-    r.readAsDataURL(f);
+    r.onload = () => {
+      if (done) return;
+      done = true;
+      entry.status = "ok";
+      entry.dataUrl = r.result;
+      finishPendingRead(snapSid, entry, r.result);
+      resolveRead({ ok: true, dataUrl: r.result });
+    };
+    r.onerror = onFail;
+    r.onabort = onFail;
+    try {
+      r.readAsDataURL(f);
+    } catch (e) {
+      onFail();
+    }
   }
 }
 
@@ -1794,14 +1899,16 @@ function authHeaders(){
   // R5 P1-2: Synchronous pre-await guard prevents duplicate submits while awaiting storage lock!
   if (sendingPending) return;
   const text = promptEl.value.trim();
-  if (!text && !pendingImages.length) return;
+  const snapSid = composerSessionId;
+  const pendingReads = getLivePendingReadEntries(snapSid);
+  if (!text && !pendingImages.length && !pendingReads.length) return;
   // R5 P1-3: NEVER submit a foreign or orphaned edit draft onto a different active chat!
   if (editingState && (editingState.orphaned || editingState.chatId !== activeChatId)){
     showEditConflictBanner(Boolean(editingState.orphaned));
     return;
   }
-  // R4 P1-4 + R5 P1-2 + R6 P1-1/P1-2: Pin target chat, edit state, and transfer draft/image ownership
-  // synchronously BEFORE any await so switched chats never inherit submitted images or lose new drafts!
+  // R4 P1-4 + R5 P1-2 + R6 P1-1/P1-2 + R11 P1-1: Pin target chat, edit state, and transfer draft/image
+  // ownership synchronously BEFORE any await, while keeping pending FileReaders bound to this submission!
   const initChat = activeChat();
   if (!initChat || !initChat.id) return;
   ensureMessageIds(initChat);
@@ -1816,8 +1923,12 @@ function authHeaders(){
   activeSendToken = mySendToken;
   sendingPending = true;
 
-  // Transfer ownership of submitted text, images & pending edit state synchronously before awaiting storage lock!
-  attachSessionRoutes.set(composerSessionId, { kind: "submitted" });
+  // Transfer ownership of submitted text, images & pending edit state synchronously before awaiting FileReaders/storage lock!
+  if (pendingReads.length){
+    attachSessionRoutes.set(snapSid, { kind: "pendingSubmit" });
+  } else {
+    markSessionClosed(snapSid, "submitted");
+  }
   nextComposerSession();
   if (pendingEdit) clearEditMode(false);
   promptEl.value = "";
@@ -1828,22 +1939,41 @@ function authHeaders(){
   renderImageStrip();
 
   const restoreSubmittedDraft = (reason) => {
-    // R7 P1-1 & P1-2: Restore directly into #promptBox ONLY when the same chat is STILL active,
-    // was NOT deleted, and the user has NOT typed a newer draft! Otherwise preserve into the
-    // dedicated recoveredDraft banner so Z's composer & chatDrafts[X] are NEVER polluted or overwritten!
+    // R7 P1-1 & P1-2 + R11 P1-2: Restore directly into #promptBox ONLY when the same chat is STILL active,
+    // was NOT deleted, and the user has NOT typed a newer draft or started attaching a new image!
     const isDeleted = (reason === "deleted" || reason === "deleted_edited");
-    if (!isDeleted && activeChatId === targetChatId && !promptEl.value && !pendingImages.length){
+    if (!isDeleted && activeChatId === targetChatId && !composerHasDraftOrReads()){
       promptEl.value = capturedPromptRaw;
       promptEl.style.height = "auto";
       pendingImages = imgsCopy.slice();
       bumpDraftEpoch();
       renderImageStrip();
+      if (reason === "read_error" && pendingEdit && chats.some(c => c && c.id === targetChatId)){
+        showEditMode(pendingEdit.chatId, pendingEdit.msgId, pendingEdit.baseRev, pendingEdit.displayIdx, pendingEdit.origText, pendingEdit.baseDiskRev, pendingEdit.knownMsgIds);
+      }
       return;
     }
     preserveRecoveredDraft(capturedPromptRaw, imgsCopy, targetChatId, reason);
   };
 
   try {
+    if (pendingReads.length){
+      const readResults = await Promise.all(pendingReads.map(x => x.entry.promise));
+      let anyReadFailed = false;
+      for (const rr of readResults){
+        if (rr && rr.ok && rr.dataUrl) imgsCopy.push(rr.dataUrl);
+        else anyReadFailed = true;
+      }
+      markSessionClosed(snapSid, "submitted");
+      if (anyReadFailed || (!text && !imgsCopy.length)){
+        if (capturedPromptRaw || imgsCopy.length) restoreSubmittedDraft("read_error");
+        $("loadBanner").textContent = lang === "ko"
+          ? "이미지 읽기에 실패하여 전송이 취소되었습니다. 초안과 완료된 이미지는 유지되었습니다."
+          : "Image read failed — send canceled. Your draft and completed images were preserved.";
+        $("loadBanner").classList.add("show");
+        return;
+      }
+    }
     const commitRes = await withStorageLock(() => {
       migrateLegacyIfNeededSync();
       const deleted = readJsonKey(CHAT_DEL_KEY, {});
@@ -1959,12 +2089,13 @@ function authHeaders(){
       } else if (commitRes && commitRes.reason === "deleted_edited"){
         if (editingState && editingState.chatId === targetChatId){
           const oldSid = composerSessionId;
+          const hadPending = hasPendingReads(oldSid);
           const recItem = (promptEl.value || pendingImages.length)
             ? preserveRecoveredDraft(promptEl.value, pendingImages, targetChatId, "deleted")
             : null;
-          attachSessionRoutes.set(oldSid, recItem
-            ? { kind: "recovered", item: recItem }
-            : { kind: "deferredRecovered", fromChatId: targetChatId, reason: "deleted" });
+          if (recItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: recItem });
+          else if (hadPending) attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: targetChatId, reason: "deleted" });
+          else markSessionClosed(oldSid, "discarded");
           clearEditMode(false);
           loadComposerDraft(activeChatId);
         }
@@ -2027,15 +2158,16 @@ $("newChatBtn").onclick = () => {
   const hadAnyEdit = Boolean(editingState);
   if (hadForeignOrphan){
     const oldSid = composerSessionId;
+    const hadPending = hasPendingReads(oldSid);
     const recItem = (promptEl.value || pendingImages.length)
       ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
       : null;
-    attachSessionRoutes.set(oldSid, recItem
-      ? { kind: "recovered", item: recItem }
-      : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+    if (recItem) attachSessionRoutes.set(oldSid, { kind: "recovered", item: recItem });
+    else if (hadPending) attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+    else markSessionClosed(oldSid, "discarded");
     nextComposerSession();
   } else if (hadAnyEdit){
-    attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+    markSessionClosed(composerSessionId, "discarded");
     nextComposerSession();
   }
   clearEditMode(hadAnyEdit);
