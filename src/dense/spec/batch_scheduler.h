@@ -180,6 +180,10 @@ class ContinuousBatchScheduler {
   std::vector<SlotSnapshot> snapshot_slots() const;
   SchedulerMetrics snapshot_metrics() const;
 
+  // Fatal worker error propagation so `/health` immediately reports 503 after an unrecoverable worker crash.
+  bool has_fatal_error() const;
+  std::string fatal_error() const;
+
   // Stops the worker thread cleanly (called automatically by destructor).
   void stop();
 
@@ -276,6 +280,11 @@ class ContinuousBatchScheduler {
   std::deque<PendingEmbedding> pending_embeddings_;
   uint64_t next_req_id_ = 1;
   bool stop_ = false;
+  std::atomic<bool> fatal_failed_{false};
+  std::string fatal_error_msg_;
+  std::shared_ptr<BatchJobHandle> active_fast_handle_;
+  std::shared_ptr<EmbeddingJobHandle> active_emb_handle_;
+  std::mutex join_mu_;
 
   // Snapshot telemetry protected by snap_mu_
   mutable std::mutex snap_mu_;

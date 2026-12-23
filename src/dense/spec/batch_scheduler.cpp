@@ -1,4 +1,5 @@
 #include "spec/batch_scheduler.h"
+#include "spec/worker_lifecycle.h"
 
 #include <algorithm>
 #include <array>
@@ -308,6 +309,7 @@ bool BatchJobHandle::is_done() const {
 void BatchJobHandle::finish(BatchJobResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -328,6 +330,7 @@ bool EmbeddingJobHandle::is_done() const {
 void EmbeddingJobHandle::finish(EmbeddingResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -392,13 +395,21 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
 void ContinuousBatchScheduler::stop() {
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) return;
     stop_ = true;
   }
   q_cv_.notify_all();
-  if (worker_.joinable()) {
-    worker_.join();
-  }
+  // Always reclaim a joinable worker thread even if worker_loop() already set `stop_ = true`
+  // on a fatal exception (prevents std::terminate() on reload/unload/destructor!).
+  reclaim_worker_thread_once(join_mu_, worker_);
+}
+
+bool ContinuousBatchScheduler::has_fatal_error() const {
+  return fatal_failed_.load(std::memory_order_acquire);
+}
+
+std::string ContinuousBatchScheduler::fatal_error() const {
+  std::lock_guard<std::mutex> lk(q_mu_);
+  return fatal_error_msg_;
 }
 
 std::shared_ptr<BatchJobHandle> ContinuousBatchScheduler::submit(BatchRequest req) {
@@ -407,9 +418,9 @@ std::shared_ptr<BatchJobHandle> ContinuousBatchScheduler::submit(BatchRequest re
     std::lock_guard<std::mutex> lk(q_mu_);
     const uint64_t id = next_req_id_++;
     h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
-    if (stop_) {
+    if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
       BatchJobResult err;
-      err.error = "ContinuousBatchScheduler is stopped";
+      err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
       h->finish(std::move(err));
       return h;
     }
@@ -433,9 +444,9 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
     for (auto& req : reqs) {
       const uint64_t id = next_req_id_++;
       auto h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
-      if (stop_) {
+      if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
         BatchJobResult err;
-        err.error = "ContinuousBatchScheduler is stopped";
+        err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
         h->finish(std::move(err));
       } else {
         pending_jobs_.push_back(PendingJob{id, std::move(req), h});
@@ -456,8 +467,8 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
 
 void ContinuousBatchScheduler::ensure_dflash_ingest_synced() {
   if (use_dflash_batched_ && dflash_ingest_pending_) {
-    dflash_drafter_->sync_stream();
     dflash_ingest_pending_ = false;
+    dflash_drafter_->sync_stream();
   }
 }
 
@@ -507,9 +518,9 @@ std::shared_ptr<EmbeddingJobHandle> ContinuousBatchScheduler::submit_embedding(E
   auto h = std::shared_ptr<EmbeddingJobHandle>(new EmbeddingJobHandle());
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) {
+    if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
       EmbeddingResult err;
-      err.error = "ContinuousBatchScheduler is stopped";
+      err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
       h->finish(std::move(err));
       return h;
     }
@@ -759,11 +770,13 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       emb = std::move(pending_embeddings_.front());
       pending_embeddings_.pop_front();
     }
+    active_emb_handle_ = emb.handle;
 
     EmbeddingResult res;
     if (emb.req.is_cancelled && emb.req.is_cancelled()) {
       res.cancelled = true;
       emb.handle->finish(std::move(res));
+      active_emb_handle_.reset();
       continue;
     }
 
@@ -785,8 +798,12 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
     } catch (const std::exception& e) {
       res.embedding.clear();
       res.error = e.what();
+    } catch (...) {
+      res.embedding.clear();
+      res.error = "extract_embedding: unknown exception";
     }
     emb.handle->finish(std::move(res));
+    active_emb_handle_.reset();
   }
 }
 
@@ -1825,8 +1842,14 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     }
     return true;
   } catch (const std::exception& e) {
+    const std::string emsg = e.what();
     for (int sid : dec_sids) {
-      finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, e.what());
+      isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, emsg); });
+    }
+    return true;
+  } catch (...) {
+    for (int sid : dec_sids) {
+      isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, "step_batched_decode: unknown exception"); });
     }
     return true;
   }
@@ -1851,14 +1874,17 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
     slot_last_had_mm_[static_cast<size_t>(sid)] = false;
   }
 
-  // Release paged KV active references (blocks stay sealed in LRU Radix Prefix Cache!)
-  if (target_.uses_paged_kv()) {
-    target_.release_slot_kv(sid);
-  } else if (!error_msg.empty()) {
-    ensure_dflash_ingest_synced();
-    target_.reset_slot_kv(sid);
-    if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
-  }
+  // Isolate GPU KV / DFlash cleanup failures so secondary CUDA exceptions can NEVER bypass
+  // handle completion or escape worker_loop() into std::terminate()!
+  isolate_cleanup_step([&]() {
+    if (target_.uses_paged_kv()) {
+      target_.release_slot_kv(sid);
+    } else if (!error_msg.empty()) {
+      ensure_dflash_ingest_synced();
+      target_.reset_slot_kv(sid);
+      if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
+    }
+  });
 
   {
     std::lock_guard<std::mutex> lk(snap_mu_);
@@ -1917,6 +1943,8 @@ void ContinuousBatchScheduler::publish_snapshots() {
 }
 
 void ContinuousBatchScheduler::worker_loop() {
+  std::string fatal_msg;
+  try {
   while (true) {
     bool any_active = false;
     for (const auto& s : slots_) {
@@ -1959,7 +1987,9 @@ void ContinuousBatchScheduler::worker_loop() {
         }
       }
       if (take_fast) {
+        active_fast_handle_ = single_job.handle;
         run_single_slot_fast(single_job);
+        active_fast_handle_.reset();
         continue;
       }
     }
@@ -2037,8 +2067,54 @@ void ContinuousBatchScheduler::worker_loop() {
       }
     }
   }
+  } catch (const std::exception& e) {
+    fatal_msg = std::string("Scheduler fatal error: ") + e.what();
+  } catch (...) {
+    fatal_msg = "Scheduler fatal error: unknown exception";
+  }
 
-  // Drain any unstarted jobs on stop
+  if (!fatal_msg.empty()) {
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      fatal_error_msg_ = fatal_msg;
+      stop_ = true;
+    }
+    fatal_failed_.store(true, std::memory_order_release);
+    if (active_fast_handle_) {
+      auto h = std::move(active_fast_handle_);
+      isolate_cleanup_step([&]() {
+        BatchJobResult r;
+        r.error = fatal_msg;
+        h->finish(std::move(r));
+      });
+    }
+    if (active_emb_handle_) {
+      auto eh = std::move(active_emb_handle_);
+      isolate_cleanup_step([&]() {
+        EmbeddingResult r;
+        r.error = fatal_msg;
+        eh->finish(std::move(r));
+      });
+    }
+    for (auto& s : slots_) {
+      if (s.phase != SlotPhase::Idle || s.handle) {
+        isolate_cleanup_step([&]() { finish_slot(s, /*cancelled=*/false, fatal_msg); });
+        // Guarantee handle completion even if anything inside finish_slot threw before handle->finish()!
+        if (s.handle) {
+          auto h = std::move(s.handle);
+          s.phase = SlotPhase::Idle;
+          isolate_cleanup_step([&]() {
+            BatchJobResult r;
+            r.error = fatal_msg;
+            h->finish(std::move(r));
+          });
+        }
+      }
+    }
+    isolate_cleanup_step([&]() { publish_snapshots(); });
+  }
+
+  // Drain any unstarted jobs on stop or fatal failure (strictly exception-isolated!)
   std::deque<PendingJob> rem_jobs;
   std::deque<PendingEmbedding> rem_embs;
   {
@@ -2046,17 +2122,23 @@ void ContinuousBatchScheduler::worker_loop() {
     rem_jobs.swap(pending_jobs_);
     rem_embs.swap(pending_embeddings_);
   }
+  const std::string drain_err = fatal_msg.empty() ? std::string("Scheduler stopped") : fatal_msg;
+  const bool is_cancel = fatal_msg.empty();
   for (auto& j : rem_jobs) {
-    BatchJobResult r;
-    r.cancelled = true;
-    r.error = "Scheduler stopped";
-    j.handle->finish(std::move(r));
+    isolate_cleanup_step([&]() {
+      BatchJobResult r;
+      r.cancelled = is_cancel;
+      r.error = drain_err;
+      if (j.handle) j.handle->finish(std::move(r));
+    });
   }
   for (auto& e : rem_embs) {
-    EmbeddingResult r;
-    r.cancelled = true;
-    r.error = "Scheduler stopped";
-    e.handle->finish(std::move(r));
+    isolate_cleanup_step([&]() {
+      EmbeddingResult r;
+      r.cancelled = is_cancel;
+      r.error = drain_err;
+      if (e.handle) e.handle->finish(std::move(r));
+    });
   }
 }
 

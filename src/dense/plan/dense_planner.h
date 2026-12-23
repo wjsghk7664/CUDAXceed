@@ -11,6 +11,7 @@
 //   4. Optional VRAM-Gated GeGLU Dynamic Sparsity ("Runtime MoEification"): keeps `W_gate_cpu` (`1/3` of CPU FFN) in VRAM
 //      so GPU filters active GeGLU channels and CPU only reads `up + down^T` slabs for active neurons (`~30-45%`)!
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -147,10 +148,44 @@ struct SplitPlan {
   int paged_kv_swa_blocks = 0;           // Dynamic paged block pool count for SWA layers (16 tok/block)
 };
 
+struct AutoContextRecommendation {
+  int recommended_context = 4096;
+  int max_model_context = 0;
+  uint64_t kv_vram_bytes = 0;
+  double ffn_vram_ratio = 0.0;
+  std::string reason;
+};
+
+struct AutoContextAndPoolResult {
+  int context = 4096;
+  int paged_kv_pool_tokens = 0;
+  AutoContextRecommendation rec;
+};
+
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
+AutoContextRecommendation recommend_auto_context_length(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    const std::function<bool(int)>& extra_fit_check = {},
+    const std::function<void(int, PlanOptions&)>& customize_opts = {});
+int compute_auto_paged_kv_pool_tokens(int user_slots,
+                                      int ctx,
+                                      bool has_explicit_pool = false,
+                                      int explicit_pool_tokens = 0);
+AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    int user_slots,
+    bool ctx_is_auto,
+    int explicit_ctx,
+    bool has_explicit_pool,
+    int explicit_pool_tokens,
+    const std::function<bool(int)>& extra_fit_check = {});
 std::string format_split_plan(const model::DenseModelSpec& model, const SplitPlan& plan);
 
 }  // namespace axd::plan

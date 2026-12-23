@@ -140,20 +140,15 @@ class DenseBackend final : public Backend {
         has_opt(opt, "slots") ? parse_int_opt(opt, "slots", 4) : parse_int_opt(opt, "requests", 4),
         1, axd::engine::kMaxBatchSlots - 1);
     const int eng_slots = user_slots + 1;
-    const int req_ctx = std::max(
-        64, has_opt(opt, "ctx") ? parse_int_opt(opt, "ctx", 8192) : parse_int_opt(opt, "max-context", 8192));
-    const int64_t auto_pool_i64 = std::clamp<int64_t>(
-        static_cast<int64_t>(user_slots) * static_cast<int64_t>(req_ctx),
-        static_cast<int64_t>(req_ctx),
-        65536LL);
-    const int paged_kv_toks = has_opt(opt, "paged-kv-tokens")
-                                  ? std::max(0, parse_int_opt(opt, "paged-kv-tokens", static_cast<int>(auto_pool_i64)))
-                                  : static_cast<int>(auto_pool_i64);
+    const std::string raw_ctx = has_opt(opt, "ctx") ? get_opt(opt, "ctx") : get_opt(opt, "max-context", "");
+    const bool ctx_is_auto = (raw_ctx == "auto" || raw_ctx == "AUTO" || get_opt(opt, "ctx-auto", "0") == "1");
+    int req_ctx = ctx_is_auto
+                      ? 8192
+                      : std::max(64, has_opt(opt, "ctx") ? parse_int_opt(opt, "ctx", 8192) : parse_int_opt(opt, "max-context", 8192));
 
     axd::plan::PlanOptions plan_opts;
     plan_opts.max_context = req_ctx;
     plan_opts.max_slots = eng_slots;
-    plan_opts.paged_kv_pool_tokens = paged_kv_toks;
     plan_opts.kv_fp8_or_q8 = kv_int8;
     plan_opts.kv_fp4 = kv_fp4;
     plan_opts.drafter_vram_bytes = 0;
@@ -180,7 +175,9 @@ class DenseBackend final : public Backend {
         plan_opts.device_hints.push_back(std::move(dh));
       }
       if (has_opt(opt, "gpu-share")) {
-        std::stringstream gss(get_opt(opt, "gpu-share"));
+        std::string share_s = get_opt(opt, "gpu-share");
+        std::replace(share_s.begin(), share_s.end(), ':', ',');
+        std::stringstream gss(share_s);
         std::string item;
         while (std::getline(gss, item, ',')) {
           if (item.empty() || item == "auto") continue;
@@ -192,22 +189,33 @@ class DenseBackend final : public Backend {
         }
       }
     }
-
     axd::engine::EngineConfig ecfg;
     ecfg.device = primary_dev;
     if (req_devs.size() >= 2) ecfg.devices = req_devs;
     ecfg.max_context = req_ctx;
     ecfg.max_slots = eng_slots;
-    ecfg.paged_kv_pool_tokens = paged_kv_toks;
     ecfg.cpu_threads = parse_int_opt(opt, "threads", 0);
     ecfg.exact_fp32_fitq = exact_mode;
     ecfg.kv_fp4 = kv_fp4;
     ecfg.kv_int8_override = kv_fp4 ? 0 : (kv_int8 ? 1 : 0);
 
+    auto finalize_ctx_and_pool = [&](const auto& model_spec) {
+      const bool has_explicit_pool = has_opt(opt, "paged-kv-tokens");
+      const int explicit_pool = has_explicit_pool ? std::max(0, parse_int_opt(opt, "paged-kv-tokens", 0)) : 0;
+      const auto resolved = axd::plan::resolve_auto_context_and_paged_pool(
+          model_spec, hw, plan_opts, user_slots, ctx_is_auto, req_ctx, has_explicit_pool, explicit_pool);
+      req_ctx = resolved.context;
+      plan_opts.max_context = req_ctx;
+      plan_opts.paged_kv_pool_tokens = resolved.paged_kv_pool_tokens;
+      ecfg.max_context = req_ctx;
+      ecfg.paged_kv_pool_tokens = resolved.paged_kv_pool_tokens;
+    };
+
     const bool is_fitq1 = fitq::FitqFile::is_fitq_path(mp);
 
     if (is_fitq1) {
       fitq_weights_ = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(mp));
+      finalize_ctx_and_pool(fitq_weights_->spec);
       if (has_opt(opt, "lora")) {
         std::stringstream lss(get_opt(opt, "lora"));
         std::string item;
@@ -226,6 +234,7 @@ class DenseBackend final : public Backend {
       const axd::model::BoundDenseModel bm = axd::model::bind_dense_gguf(*gguf_files_);
       raw_weights_ = std::make_unique<axd::ref::RawDenseWeights>(
           axd::ref::load_raw_weights_from_gguf(*gguf_files_, bm));
+      finalize_ctx_and_pool(raw_weights_->spec);
       if (has_opt(opt, "lora")) {
         std::stringstream lss(get_opt(opt, "lora"));
         std::string item;

@@ -572,6 +572,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   std::vector<uint64_t> stage_kv(ng, 0);
   std::vector<uint64_t> stage_ws(ng, 0);
   std::vector<uint64_t> stage_wt_total(ng, 0);
+  std::vector<uint64_t> stage_weight_vram(ng, 0);
   std::vector<uint64_t> dev_rem(ng, 0);
   uint64_t total_ws_sum = 0;
   uint64_t total_pp_sum = 0;
@@ -606,6 +607,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     if (is_last && p.drafter_vram_bytes > 0) {
       if (dev_rem[g] >= p.drafter_vram_bytes) {
         dev_rem[g] -= p.drafter_vram_bytes;
+        stage_weight_vram[g] += p.drafter_vram_bytes;
       } else {
         p.drafter_vram_bytes = 0;
       }
@@ -618,6 +620,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   auto consume_dev_vram = [&](size_t g, uint64_t need) -> bool {
     if (dev_rem[g] >= need) {
       dev_rem[g] -= need;
+      stage_weight_vram[g] += need;
       return true;
     }
     return false;
@@ -628,9 +631,10 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   if (consume_dev_vram(last_stage, head_and_norms)) {
     p.pinned_head_vram_bytes = head_and_norms;
   } else {
-    p.pinned_head_vram_bytes = m.bytes_norms;
-    consume_dev_vram(last_stage, std::min(dev_rem[last_stage], m.bytes_norms));
-    p.host_avx2_ram_bytes += m.bytes_head;
+    const uint64_t norms_fit = std::min(dev_rem[last_stage], m.bytes_norms);
+    p.pinned_head_vram_bytes = norms_fit;
+    consume_dev_vram(last_stage, norms_fit);
+    p.host_avx2_ram_bytes += m.bytes_head + (m.bytes_norms - norms_fit);
   }
 
   std::vector<int> attn_order;
@@ -767,6 +771,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       const int nff = m.layers[l].n_ff;
       if (fbytes <= rem_vram) {
         rem_vram -= fbytes;
+        stage_weight_vram[g] += fbytes;
         lp.vram_ffn_blocks128 = tot;
         lp.vram_neurons_override = nff;
         lp.dma_neurons_override = 0;
@@ -823,10 +828,13 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     const bool gate_fits = (vram_need_l <= rem_vram);
     if (gate_fits) {
       rem_vram -= vram_need_l;
+      stage_weight_vram[g] += vram_need_l;
       lp.cpu_gate_in_vram = (use_vram_gate_router && c_blk > 0);
     } else {
       const uint64_t plain_v = static_cast<uint64_t>(v_blk) * b_per_blk;
-      rem_vram -= std::min(rem_vram, plain_v);
+      const uint64_t take_v = std::min(rem_vram, plain_v);
+      rem_vram -= take_v;
+      stage_weight_vram[g] += take_v;
       lp.cpu_gate_in_vram = false;
     }
 
@@ -901,6 +909,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       const uint64_t net_vram_cost = (take_cpu && lp.cpu_gate_in_vram) ? (step_b - step_gb) : step_b;
       if (rem_vram < net_vram_cost) break;
       rem_vram -= net_vram_cost;
+      stage_weight_vram[g] += net_vram_cost;
       p.static_ffn_vram_bytes += step_b;
       lp.vram_ffn_blocks128 += align;
       vram_blks_sum += align;
@@ -937,9 +946,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     b.usable_vram_bytes = dev_usable[g];
     b.kv_vram_bytes = stage_kv[g];
     b.workspace_vram_bytes = stage_ws[g];
-    const uint64_t used_g = (dev_usable[g] >= dev_rem[g]) ? (dev_usable[g] - dev_rem[g]) : dev_usable[g];
-    const uint64_t fixed_g = b.kv_vram_bytes + b.workspace_vram_bytes;
-    b.weight_vram_bytes = (used_g > fixed_g) ? (used_g - fixed_g) : 0ull;
+    b.weight_vram_bytes = stage_weight_vram[g];
     uint64_t ov_g = 0;
     for (int l = b.layer_begin; l < b.layer_end; ++l) {
       if (!p.layers[l].attn_in_vram) ov_g += m.layer_attn_bytes[l];
@@ -1144,6 +1151,179 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
     }
   }
   out += std::format("================================================================================\n");
+  return out;
+}
+
+AutoContextRecommendation recommend_auto_context_length(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    const std::function<bool(int)>& extra_fit_check,
+    const std::function<void(int, PlanOptions&)>& customize_opts) {
+  AutoContextRecommendation rec;
+  const int model_cap = (model.ctx_train > 0) ? model.ctx_train : 131072;
+  rec.max_model_context = model_cap;
+
+  auto per_gpu_vram_ok = [](const SplitPlan& sp) -> bool {
+    if (sp.total_vram_used_bytes > sp.usable_vram_budget) return false;
+    for (const auto& b : sp.per_device_budgets) {
+      if (b.kv_vram_bytes + b.workspace_vram_bytes + b.weight_vram_bytes > b.usable_vram_bytes) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto try_build = [&](int cand, SplitPlan& sp_out) -> bool {
+    try {
+      PlanOptions po = base_opts;
+      po.max_context = cand;
+      if (customize_opts) customize_opts(cand, po);
+      sp_out = build_split_plan(model, hw, po);
+      return true;
+    } catch (const std::exception&) {
+      return false;
+    }
+  };
+
+  auto mandatory_vram_ok = [&](const SplitPlan& sp) -> bool {
+    if (sp.attn_layers_in_vram != model.n_layer) return false;
+    const uint64_t required_head_and_norms = model.bytes_head + model.bytes_norms;
+    if (sp.pinned_head_vram_bytes < required_head_and_norms) return false;
+    return per_gpu_vram_ok(sp);
+  };
+
+  // Probe baseline at 4096 first. When 4096 does not fit (e.g., high --max-slots + FP16 KV),
+  // prefer the largest compact tier in {2048, 1024, 512} that still achieves 100% Full-VRAM
+  // before falling back to a heavily spilled hybrid compact tier (e.g. 2% VRAM FFN at 19x slower speed).
+  SplitPlan baseline{};
+  bool has_baseline = false;
+  if (4096 <= model_cap) {
+    SplitPlan bsp;
+    if (try_build(4096, bsp) && mandatory_vram_ok(bsp)) {
+      baseline = std::move(bsp);
+      has_baseline = true;
+    }
+  }
+  if (!has_baseline) {
+    static constexpr int kCompactFullVramTiers[] = {2048, 1024, 512};
+    for (int bctx : kCompactFullVramTiers) {
+      if (bctx > model_cap) continue;
+      SplitPlan bsp;
+      if (try_build(bctx, bsp) && mandatory_vram_ok(bsp) && bsp.ffn_vram_ratio >= 0.999) {
+        baseline = std::move(bsp);
+        has_baseline = true;
+        break;
+      }
+    }
+  }
+  if (!has_baseline) {
+    static constexpr int kCompactFallbackTiers[] = {2048, 1024, 512, 256, 128};
+    for (int bctx : kCompactFallbackTiers) {
+      if (bctx > model_cap) continue;
+      SplitPlan bsp;
+      if (try_build(bctx, bsp) && mandatory_vram_ok(bsp)) {
+        baseline = std::move(bsp);
+        has_baseline = true;
+        break;
+      }
+    }
+  }
+
+  auto eval_cand = [&](int cand, bool check_ffn_preserved, SplitPlan& sp_out) -> bool {
+    if (extra_fit_check && !extra_fit_check(cand)) return false;
+    if (!try_build(cand, sp_out)) return false;
+    if (!mandatory_vram_ok(sp_out)) return false;
+    if (check_ffn_preserved && has_baseline) {
+      if (base_opts.drafter_vram_bytes > 0 && baseline.drafter_vram_bytes > 0 && sp_out.drafter_vram_bytes == 0) {
+        return false;
+      }
+      const bool ffn_preserved =
+          (baseline.ffn_vram_ratio >= 0.999)
+              ? (sp_out.ffn_vram_ratio >= 0.999)
+              : (sp_out.ffn_vram_ratio + 0.10 >= baseline.ffn_vram_ratio);
+      if (!ffn_preserved) return false;
+    }
+    return true;
+  };
+
+  // All context tiers from 131072 down to 128 (compact tiers ALWAYS evaluated even when extra_fit_check is null!).
+  static constexpr int kAllTiers[] = {131072, 65536, 32768, 16384, 8192, 4096, 2048, 1024, 512, 256, 128};
+
+  // Pass 1: preserve 100% Full-VRAM or hybrid FFN balance across all context tiers
+  if (has_baseline) {
+    for (int cand : kAllTiers) {
+      if (cand > model_cap) continue;
+      SplitPlan sp;
+      if (eval_cand(cand, /*check_ffn_preserved=*/true, sp)) {
+        rec.recommended_context = cand;
+        rec.kv_vram_bytes = sp.kv_cache_vram_bytes;
+        rec.ffn_vram_ratio = sp.ffn_vram_ratio;
+        rec.reason = (sp.ffn_vram_ratio >= 0.999)
+                         ? "largest context preserving 100% Full-VRAM weights"
+                         : "largest context preserving VRAM attention + hybrid FFN balance";
+        return rec;
+      }
+    }
+  }
+
+  // Pass 2: relax FFN preservation while still enforcing full VRAM attention + strict per-GPU VRAM fit
+  for (int cand : kAllTiers) {
+    if (cand > model_cap) continue;
+    SplitPlan sp;
+    if (eval_cand(cand, /*check_ffn_preserved=*/false, sp)) {
+      rec.recommended_context = cand;
+      rec.kv_vram_bytes = sp.kv_cache_vram_bytes;
+      rec.ffn_vram_ratio = sp.ffn_vram_ratio;
+      rec.reason = (cand < 4096)
+                       ? "largest compact context tier fitting per-GPU VRAM constraints"
+                       : "largest context fitting VRAM + caller fit constraints";
+      return rec;
+    }
+  }
+
+  vx::fail("dense_planner: --ctx auto could not find a context length fitting VRAM and per-GPU budgets "
+           "(tested down to 128 tokens for '{}'; reduce --max-slots, enable --kv-q8/--kv-fp4, or adjust --tensor-split)",
+           model.name);
+}
+
+int compute_auto_paged_kv_pool_tokens(int user_slots,
+                                      int ctx,
+                                      bool has_explicit_pool,
+                                      int explicit_pool_tokens) {
+  if (has_explicit_pool) return std::max(0, explicit_pool_tokens);
+  const int64_t lo = static_cast<int64_t>(std::max(128, ctx));
+  const int64_t hi = std::max<int64_t>(lo, 65536LL);  // Always lo <= hi (zero std::clamp UB for ctx > 65536!)
+  const int64_t scaled = static_cast<int64_t>(std::max(1, user_slots)) * lo;
+  return static_cast<int>(std::clamp<int64_t>(scaled, lo, hi));
+}
+
+AutoContextAndPoolResult resolve_auto_context_and_paged_pool(
+    const model::DenseModelSpec& model,
+    const HardwareEnvelope& hw,
+    const PlanOptions& base_opts,
+    int user_slots,
+    bool ctx_is_auto,
+    int explicit_ctx,
+    bool has_explicit_pool,
+    int explicit_pool_tokens,
+    const std::function<bool(int)>& extra_fit_check) {
+  auto compute_pool = [&](int ctx) -> int {
+    return compute_auto_paged_kv_pool_tokens(user_slots, ctx, has_explicit_pool, explicit_pool_tokens);
+  };
+
+  AutoContextAndPoolResult out{};
+  if (ctx_is_auto) {
+    out.rec = recommend_auto_context_length(
+        model, hw, base_opts, extra_fit_check,
+        [&](int cand_ctx, PlanOptions& po) {
+          po.paged_kv_pool_tokens = compute_pool(cand_ctx);
+        });
+    out.context = out.rec.recommended_context;
+  } else {
+    out.context = std::max(128, explicit_ctx);
+  }
+  out.paged_kv_pool_tokens = compute_pool(out.context);
   return out;
 }
 

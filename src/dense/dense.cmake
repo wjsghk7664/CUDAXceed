@@ -13,8 +13,10 @@ add_library(vxdense_host STATIC
   src/dense/spec/json_grammar.cpp
   src/dense/spec/prose.cpp
   src/dense/server/openai_server.cpp
+  src/dense/server/protocol_adapters.cpp
   src/dense/ref/dense_ref.cpp
   src/dense/vision/vision_image.cpp
+  src/dense/cli/bundle_hub.cpp
   src/dense/cli/axd_main.cpp
 )
 target_include_directories(vxdense_host BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/dense")

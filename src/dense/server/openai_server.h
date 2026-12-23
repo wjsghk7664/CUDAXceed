@@ -22,8 +22,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -297,7 +299,25 @@ class StopSequenceFilter {
   bool hit_ = false;
 };
 
+struct ModelCatalogInfo {
+  std::string id;
+  std::string path;
+  std::string drafter_path;
+  std::string vision_path;
+  uint64_t size_bytes = 0;
+  std::string quantization;
+  std::string family;
+  int n_layer = 0;
+  int n_embd = 0;
+  int context_length = 0;
+  bool loaded = false;
+};
+
 #if defined(AXD_HAVE_CUDA)
+
+class ResponseStateStore;
+struct CanonicalChatRequest;
+struct CanonicalChatResult;
 
 // Expands each single `vision_spec.image_token_id` (`<|patch|>`) placeholder in `raw_prompt_ids` into
 // `[image_start_token_id, N_merged x image_token_id, image_end_token_id]` and emits matching `MultimodalEmbedSpan`s.
@@ -316,64 +336,184 @@ void expand_vision_placeholders(std::span<const int32_t> raw_prompt_ids,
 struct ServerConfig {
   std::string host = "127.0.0.1";
   uint16_t port = 8080;
-  std::string model_id = "amperexceed-dense";
+  std::string model_id = "cudaxceed-dense";
   int default_spec_window = 16;
   int max_context = 4096;
   int prefill_chunk_size = engine::kPrefillChunkSize;
+  int default_max_tokens = 0;          // 0 = auto (min(4096, max_context/2))
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
+  std::string cors_origin = "*";       // Configurable CORS Access-Control-Allow-Origin (empty/none = omit)
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in
+  bool router_mode = false;            // Multi-model --models-dir router mode (/v1/models/load & /unload)
+  int models_max = 1;
+
+  int resolve_default_max_tokens(int active_ctx) const {
+    if (default_max_tokens > 0) return std::min(default_max_tokens, std::max(64, active_ctx));
+    return std::clamp(active_ctx / 2, 256, 4096);
+  }
 };
+
+struct LoadedModelRuntime {
+  std::string model_id;
+  std::string model_path;
+  std::string quant_tag;
+  std::string family;
+  uint64_t size_bytes = 0;
+  uint64_t vram_bytes = 0;
+  int max_context = 4096;
+  int default_spec_window = 0;  // 0 = inherit ServerConfig::default_spec_window
+
+  // Owned engine objects (populated by async/router loaders).
+  // Declaration order ensures reverse destruction frees vision -> dflash -> companion -> target -> tokenizer cleanly!
+  std::unique_ptr<tok::Tokenizer> tokenizer;
+  std::unique_ptr<engine::HybridDenseEngine> target;
+  std::unique_ptr<engine::HybridDenseEngine> companion_drafter;
+  std::unique_ptr<spec::DFlashDrafter> dflash_drafter;
+  std::unique_ptr<vision::VisionEncoder> vision_encoder;
+
+  // Raw accessors (populated from owned unique_ptrs OR non-owning synchronous constructor)
+  engine::HybridDenseEngine* target_ptr = nullptr;
+  engine::HybridDenseEngine* companion_ptr = nullptr;
+  spec::DFlashDrafter* dflash_ptr = nullptr;
+  vision::VisionEncoder* vision_ptr = nullptr;
+  const tok::Tokenizer* tok_ptr = nullptr;
+
+  void sync_raw_ptrs() {
+    if (target) target_ptr = target.get();
+    if (companion_drafter) companion_ptr = companion_drafter.get();
+    if (dflash_drafter) dflash_ptr = dflash_drafter.get();
+    if (vision_encoder) vision_ptr = vision_encoder.get();
+    if (tokenizer) tok_ptr = tokenizer.get();
+  }
+};
+
+using RouterModelLoader =
+    std::function<std::unique_ptr<LoadedModelRuntime>(const std::string& model_id, std::string& err_out)>;
 
 class OpenAIServer {
  public:
+  // Classic synchronous constructor (backwards-compatible)
   OpenAIServer(engine::HybridDenseEngine& target,
                engine::HybridDenseEngine* companion_drafter,
                spec::DFlashDrafter* dflash_drafter,
                const tok::Tokenizer& tokenizer,
                ServerConfig cfg,
                vision::VisionEncoder* vision_encoder = nullptr);
+
+  // Async startup / Router Mode constructor (bind socket immediately, install runtime later)
+  explicit OpenAIServer(ServerConfig cfg);
   ~OpenAIServer();
 
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Binds listening TCP socket and serves HTTP/1.1 Keep-Alive + SSE requests until `request_stop()` or process termination.
+  // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
+  bool bind_listening_socket();
+  void set_loading_state(bool loading, std::string pending_model = {}, std::string load_error = {});
+  // Runs initial startup loading serialized under `swap_mu_` so Router Mode requests never overlap GPU load.
+  bool load_initial_runtime(const std::string& model_id,
+                            std::function<std::unique_ptr<LoadedModelRuntime>()> loader,
+                            std::string& err_out);
+  void install_runtime(std::unique_ptr<LoadedModelRuntime> rt);
+  void unload_runtime();
+  void set_model_catalog(std::vector<ModelCatalogInfo> catalog);
+  void set_model_loader(RouterModelLoader loader);
+  std::string active_model_id() const;
+
+  // Binds listening TCP socket (if not already bound) and serves HTTP/1.1 Keep-Alive + SSE requests until stopped.
   void serve_forever();
   void request_stop();
 
  private:
+  struct ActiveRuntime {
+    // Declared FIRST so `scheduler` is destroyed BEFORE `owned` engines/tokenizer!
+    std::unique_ptr<LoadedModelRuntime> owned;
+    std::unique_ptr<spec::ContinuousBatchScheduler> scheduler;
+    std::vector<int32_t> extra_eos_ids;
+    std::vector<int32_t> all_end_toks;
+    int32_t start_tok_id = -1;
+    int32_t thought_end_tok_id = -1;
+    int32_t content_start_tok_id = -1;
+    ThinkSpecialIds think_ids;
+    std::mutex trie_mu;
+    std::shared_ptr<const spec::VocabByteTrie> vocab_trie;
+    std::mutex vision_mu;
+    std::vector<uint64_t> cached_img_hashes;
+    std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results;
+
+    engine::HybridDenseEngine& target() const { return *owned->target_ptr; }
+    engine::HybridDenseEngine* companion() const { return owned->companion_ptr; }
+    spec::DFlashDrafter* dflash() const { return owned->dflash_ptr; }
+    vision::VisionEncoder* vision() const { return owned->vision_ptr; }
+    const tok::Tokenizer& tok() const { return *owned->tok_ptr; }
+    const std::string& model_id() const { return owned->model_id; }
+    int max_context() const { return owned->max_context; }
+  };
+
+  std::unique_ptr<ActiveRuntime> build_active_runtime(std::unique_ptr<LoadedModelRuntime> rt);
+  bool catalog_contains(const std::string& model_id) const;
+  bool acquire_model_runtime(const std::string& requested_model,
+                             std::shared_lock<std::shared_mutex>& rlk_out,
+                             std::string& err_out,
+                             int& http_status_out);
+  std::string cors_headers_block() const;
+  bool send_http_response_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
+                               std::string_view content_type, std::string_view body,
+                               bool head_only, bool keep_alive) const;
+  bool send_json_error_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
+                            std::string_view message, bool keep_alive,
+                            std::string_view err_type = "invalid_request_error") const;
+
   void handle_client(uintptr_t sock_handle);
   bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_text_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_anthropic_messages(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_anthropic_count_tokens(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_openai_responses_create(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_openai_responses_get(uintptr_t sock_handle, const std::string& resp_id, bool head_only, bool keep_alive);
+  bool handle_openai_responses_delete(uintptr_t sock_handle, const std::string& resp_id, bool keep_alive);
+  bool handle_ollama_chat(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_generate(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_show(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_models_load(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_models_unload(uintptr_t sock_handle, bool keep_alive);
+  bool handle_props(uintptr_t sock_handle, bool head_only, bool keep_alive);
   bool handle_tokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_detokenize(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_slots(uintptr_t sock_handle, bool head_only, bool keep_alive);
   bool handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive);
   bool handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
 
-  engine::HybridDenseEngine& target_;
-  engine::HybridDenseEngine* companion_drafter_ = nullptr;
-  spec::DFlashDrafter* dflash_drafter_ = nullptr;
-  vision::VisionEncoder* vision_encoder_ = nullptr;
-  const tok::Tokenizer& tok_;
+  struct PreparedCanonicalPrompt;
+  bool prepare_canonical_prompt(ActiveRuntime& rt,
+                                const CanonicalChatRequest& creq,
+                                PreparedCanonicalPrompt& out,
+                                std::string& err_out);
+
+  bool run_canonical_chat(ActiveRuntime& rt,
+                          uintptr_t sock_handle,
+                          const CanonicalChatRequest& creq,
+                          const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& on_delta,
+                          CanonicalChatResult& out_res,
+                          std::string& err_out,
+                          const std::function<bool(const ToolCall&)>& on_tool_call = {});
+
   ServerConfig cfg_;
+  mutable std::shared_mutex runtime_mu_;
+  std::unique_ptr<ActiveRuntime> active_rt_;
+  std::mutex swap_mu_;
+  RouterModelLoader model_loader_;
 
-  std::vector<int32_t> extra_eos_ids_;
-  std::vector<int32_t> all_end_toks_;
-  int32_t start_tok_id_ = -1;          // `<|start|>` on Muse Glimmer
-  int32_t thought_end_tok_id_ = -1;    // `<channel|>` (Gemma 4) or `<|eom|>` (Muse Glimmer)
-  int32_t content_start_tok_id_ = -1;  // `<|message|>` on Muse Glimmer
-  ThinkSpecialIds think_ids_;          // Special `<think>`/`</think>`/`<thought>`/`</thought>` IDs (Qwen3/DeepSeek/EXAONE)
-  std::mutex trie_mu_;
-  std::shared_ptr<const spec::VocabByteTrie> vocab_trie_;
+  mutable std::mutex catalog_mu_;
+  std::vector<ModelCatalogInfo> catalog_;
+  std::atomic<bool> loading_{false};
+  std::string pending_model_;
+  std::string load_error_;
 
-  std::unique_ptr<spec::ContinuousBatchScheduler> scheduler_;
-  std::mutex vision_mu_;
-  std::vector<uint64_t> cached_img_hashes_;
-  std::vector<std::shared_ptr<const vision::VisionEncodeResult>> cached_img_results_;
+  std::unique_ptr<ResponseStateStore> response_store_;
   std::atomic<uint64_t> req_seq_{0};
 
   std::atomic<bool> stop_requested_{false};

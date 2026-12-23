@@ -651,11 +651,11 @@ class Ds41Backend final : public Backend {
       rp.popularity_path = discover_default_popularity_asset();
     }
 
-    const int req_ctx = has_opt(eff_opt, "ctx")
-                            ? cli::parse_strict_int(get_opt(eff_opt, "ctx"), "--ctx")
-                            : (has_opt(eff_opt, "max-context")
-                                   ? cli::parse_strict_int(get_opt(eff_opt, "max-context"), "--max-context")
-                                   : 8192);
+    const std::string raw_ctx = has_opt(eff_opt, "ctx")
+                                    ? get_opt(eff_opt, "ctx")
+                                    : (has_opt(eff_opt, "max-context") ? get_opt(eff_opt, "max-context") : std::string());
+    const bool ctx_is_auto = raw_ctx.empty() || raw_ctx == "auto" || raw_ctx == "AUTO" || get_opt(eff_opt, "ctx-auto", "0") == "1";
+    const int req_ctx = ctx_is_auto ? 8192 : cli::parse_strict_int(raw_ctx, "--ctx");
     if (req_ctx < 64 || req_ctx > ds41::Config::kMaxPosEmbed) {
       fail("deepseek_v41: --ctx {} outside [64, {}]", req_ctx, ds41::Config::kMaxPosEmbed);
     }
