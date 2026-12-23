@@ -144,6 +144,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
     </header>
     <div class="banner" id="loadBanner"></div>
     <div class="banner" id="storageWarnBanner"></div>
+    <div class="banner" id="recoveredDraftBanner"></div>
     <div class="body-wrap">
       <main id="chat"></main>
       <aside class="settings" id="settingsPane">
@@ -345,7 +346,7 @@ function mergeTwoChats(disk, local, baseRev, activeTurnMsgId = null){
   };
 }
 function makeChat(){
-  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], deletedMsgIds: {}, rev: 1, updatedAt: Date.now(), _baseRev: 0, _dirty: true };
+  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], deletedMsgIds: {}, rev: 1, updatedAt: Date.now(), _baseRev: 0, _dirty: false, _saveFailed: false };
 }
 function touchChat(c){
   if (!c) return;
@@ -414,6 +415,7 @@ function migrateLegacyIfNeeded(){
       ensureMessageIds(rec);
       rec._baseRev = rec.rev || 1;
       rec._dirty = false;
+      rec._saveFailed = false;
       byId.set(rec.id, rec);
     }
   }
@@ -481,6 +483,7 @@ function mergeChatLists(localList, remoteList, deleted, turnState = null, needsP
       if ((c.updatedAt || 0) >= (ex.updatedAt || 0)){
         c._baseRev = eRev;
         c._dirty = false;
+        c._saveFailed = false;
         merged.set(c.id, c);
       }
       continue;
@@ -489,6 +492,7 @@ function mergeChatLists(localList, remoteList, deleted, turnState = null, needsP
     const rec = mergeTwoChats(ex, c, baseRev, activeTurnMsgId);
     rec._baseRev = isActiveTurn ? baseRev : (ex.rev || baseRev);
     rec._dirty = Boolean(c._dirty || isActiveTurn);
+    rec._saveFailed = Boolean(c._saveFailed);
     merged.set(c.id, rec);
     if (!isActiveTurn && Array.isArray(needsPersistOut)) needsPersistOut.push(rec);
   }
@@ -499,6 +503,7 @@ if (!chats.length) chats = [makeChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 const chatDrafts = new Map();  // chatId -> { text, images }
+let recoveredDraft = null;  // { text, images, fromChatId, reason }
 let editingState = null;  // { chatId, msgId, baseRev, baseDiskRev, knownMsgIds, displayIdx, origText, orphaned? }
 let abortCtrl = null;
 let sendingPending = false;
@@ -537,11 +542,67 @@ function switchActiveChat(nextChatId){
   activeChatId = nextChatId;
   loadComposerDraft(nextChatId);
 }
+function renderRecoveredDraftBanner(){
+  const b = $("recoveredDraftBanner");
+  if (!b) return;
+  if (!recoveredDraft || (!recoveredDraft.text && !(recoveredDraft.images && recoveredDraft.images.length))){
+    b.innerHTML = "";
+    b.classList.remove("show");
+    return;
+  }
+  const reasonMsg = recoveredDraft.reason === "deleted" || recoveredDraft.reason === "deleted_edited"
+    ? (lang === "ko" ? "삭제된 대화의 미전송 초안이 보관되었습니다." : "Unsent draft from deleted chat preserved.")
+    : (lang === "ko" ? "충돌로 취소된 제출 초안이 보관되었습니다." : "Canceled submission draft preserved.");
+  const preview = (recoveredDraft.text || "").trim().slice(0, 60);
+  const imgCnt = (recoveredDraft.images && recoveredDraft.images.length) || 0;
+  const detail = [preview ? `"${preview}"` : "", imgCnt ? (lang === "ko" ? `이미지 ${imgCnt}개` : `${imgCnt} image(s)`) : ""].filter(Boolean).join(" · ");
+  b.innerHTML = "";
+  const row = document.createElement("div");
+  row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+  const lbl = document.createElement("span");
+  lbl.textContent = reasonMsg + (detail ? ` (${detail})` : "");
+  const acts = document.createElement("span");
+  acts.style.cssText = "display:inline-flex;gap:6px;flex-shrink:0;";
+  const rb = document.createElement("button");
+  rb.className = "msg-act";
+  rb.textContent = lang === "ko" ? "현재 대화로 복구" : "Restore to Current Chat";
+  rb.onclick = () => { restoreRecoveredDraftToActive(); };
+  const db = document.createElement("button");
+  db.className = "msg-act";
+  db.textContent = lang === "ko" ? "버리기" : "Discard";
+  db.onclick = () => { recoveredDraft = null; renderRecoveredDraftBanner(); };
+  acts.appendChild(rb);
+  acts.appendChild(db);
+  row.appendChild(lbl);
+  row.appendChild(acts);
+  b.appendChild(row);
+  b.classList.add("show");
+}
+function preserveRecoveredDraft(text, images, fromChatId, reason){
+  const tStr = String(text || "");
+  const imgs = Array.isArray(images) ? images.slice() : [];
+  if (!tStr && !imgs.length) return;
+  recoveredDraft = { text: tStr, images: imgs, fromChatId: fromChatId || "", reason: reason || "conflict" };
+  renderRecoveredDraftBanner();
+}
+function restoreRecoveredDraftToActive(){
+  if (!recoveredDraft) return;
+  const rd = recoveredDraft;
+  recoveredDraft = null;
+  if (editingState && editingState.orphaned) clearEditMode(false);
+  promptEl.value = rd.text || "";
+  promptEl.style.height = "auto";
+  pendingImages = (rd.images || []).slice();
+  bumpDraftEpoch();
+  renderImageStrip();
+  renderRecoveredDraftBanner();
+  promptEl.focus();
+}
 function updateStorageWarningBanner(){
   const b = $("storageWarnBanner");
   if (!b) return;
-  const hasUnsaved = chats.some(c => c && c._dirty);
-  if (storageWarningActive || hasUnsaved){
+  const hasSaveFailure = chats.some(c => c && c._saveFailed);
+  if (storageWarningActive || hasSaveFailure){
     b.textContent = lang === "ko"
       ? "브라우저 저장 공간이 가득 찼습니다 — 현재 세션에서는 메모리로 유지되지만, 오래된 대화를 내보내거나 삭제해 주세요."
       : "Browser storage is full — unsaved turns remain in memory for this session; export or delete old chats to persist.";
@@ -556,7 +617,7 @@ function showStorageFullWarning(){
   updateStorageWarningBanner();
 }
 function clearStorageWarningIfClean(){
-  if (!chats.some(c => c && c._dirty)){
+  if (!chats.some(c => c && c._saveFailed)){
     storageWarningActive = false;
   }
   updateStorageWarningBanner();
@@ -570,9 +631,9 @@ function buildEffectiveChat(disk, memChat){
   if (memChat && memChat._dirty){
     const bRev = (typeof memChat._baseRev === "number") ? memChat._baseRev : Math.max(0, (memChat.rev || 1) - 1);
     const m = mergeTwoChats(disk, memChat, bRev, null);
-    return { ...m, _baseRev: disk.rev || 1, _dirty: true };
+    return { ...m, _baseRev: disk.rev || 1, _dirty: true, _saveFailed: Boolean(memChat._saveFailed) };
   }
-  const d = { ...disk, messages: (disk.messages || []).map(cloneMsg), deletedMsgIds: { ...(disk.deletedMsgIds || {}) }, _baseRev: disk.rev || 1, _dirty: false };
+  const d = { ...disk, messages: (disk.messages || []).map(cloneMsg), deletedMsgIds: { ...(disk.deletedMsgIds || {}) }, _baseRev: disk.rev || 1, _dirty: false, _saveFailed: false };
   ensureMessageIds(d);
   return d;
 }
@@ -581,7 +642,7 @@ function saveChatsSync(dirtyChat = null, baseRevOverride = null, activeTurnMsgId
   try {
     migrateLegacyIfNeededSync();
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
-    const toWrite = dirtyChat ? [dirtyChat] : chats.filter(x => x && x._dirty);
+    const toWrite = dirtyChat ? [dirtyChat] : chats.filter(x => x && (x._dirty || x._saveFailed));
     for (const c of toWrite){
       if (!c || !c.id || deleted[c.id]) continue;
       const disk = readJsonKey(CHAT_KEY_PFX + c.id, null);
@@ -598,9 +659,11 @@ function saveChatsSync(dirtyChat = null, baseRevOverride = null, activeTurnMsgId
         localStorage.setItem(CHAT_KEY_PFX + c.id, JSON.stringify(nextRec));
         c._baseRev = nextRec.rev;
         c._dirty = false;
+        c._saveFailed = false;
       } catch (we) {
         c._baseRev = disk ? (disk.rev || 1) : baseRev;
         c._dirty = true;
+        c._saveFailed = true;
         storageFailed = true;
       }
     }
@@ -612,7 +675,9 @@ function saveChatsSync(dirtyChat = null, baseRevOverride = null, activeTurnMsgId
           localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
           rec._baseRev = rec.rev;
           rec._dirty = false;
+          rec._saveFailed = false;
         } catch (we) {
+          rec._saveFailed = true;
           storageFailed = true;
         }
       }
@@ -647,7 +712,9 @@ function deleteChatByIdSync(chatId){
 function deleteChatById(chatId){
   return withStorageLock(() => deleteChatByIdSync(chatId));
 }
-function showEditConflictBanner(isDeleted = false){
+)HTML";
+
+    static constexpr std::string_view kPart2b2 = R"HTML(function showEditConflictBanner(isDeleted = false){
   const msg = isDeleted
     ? (lang === "ko"
         ? "편집 중이던 대화가 다른 탭에서 삭제되었습니다 — 초안은 유지됩니다. 다른 대화로 보내려면 먼저 편집 취소를 누르세요."
@@ -685,6 +752,9 @@ function syncFromStorageSync(){
   let storageFailed = false;
   try {
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
+    for (const delId of Object.keys(deleted || {})){
+      chatDrafts.delete(delId);
+    }
     const remote = loadChatsFromStorage();
     const needsPersist = [];
     chats = mergeChatLists(chats, remote, deleted, activeTurnState, needsPersist);
@@ -694,7 +764,9 @@ function syncFromStorageSync(){
           localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
           rec._baseRev = rec.rev;
           rec._dirty = false;
+          rec._saveFailed = false;
         } catch (we) {
+          rec._saveFailed = true;
           storageFailed = true;
         }
       }
@@ -703,8 +775,23 @@ function syncFromStorageSync(){
       try { localStorage.setItem(CHAT_ORDER_KEY, JSON.stringify(chats.map(x => x.id))); } catch (we) { storageFailed = true; }
     }
     if (!chats.length) chats = [makeChat()];
-    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
-    // P1-3: If the chat currently being edited was deleted remotely, mark editingState orphaned and
+    const prevActiveId = activeChatId;
+    const activeWasDeleted = !chats.some(c => c.id === prevActiveId);
+    const isEditingDeletedActive = Boolean(activeWasDeleted && editingState && editingState.chatId === prevActiveId);
+    if (activeWasDeleted){
+      // R7 P1-1: Never leave deleted Chat X's unsent text/images inside Chat Z's composer!
+      // Preserve X's unsent draft into recoveredDraft and load Z's own per-chat draft cleanly
+      // (unless active edit mode on X is actively guarding the composer via editingState.orphaned).
+      if (!isEditingDeletedActive && (promptEl.value || pendingImages.length)){
+        preserveRecoveredDraft(promptEl.value, pendingImages, prevActiveId, "deleted");
+      }
+      chatDrafts.delete(prevActiveId);
+      activeChatId = chats[0].id;
+      if (!isEditingDeletedActive){
+        loadComposerDraft(activeChatId);
+      }
+    }
+    // R5 P1-3: If the chat currently being edited was deleted remotely, mark editingState orphaned and
     // keep the user's draft safely blocked from being submitted onto another chat!
     if (editingState && (deleted[editingState.chatId] || !chats.some(c => c && c.id === editingState.chatId))){
       editingState.orphaned = true;
@@ -779,6 +866,7 @@ function applyI18n(){
     else showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.displayIdx, editingState.origText, editingState.baseDiskRev, editingState.knownMsgIds);
   }
   updateStorageWarningBanner();
+  renderRecoveredDraftBanner();
   renderChat();
 }
 )HTML";
@@ -1530,18 +1618,20 @@ function authHeaders(){
   bumpDraftEpoch();
   renderImageStrip();
 
-  const restoreSubmittedDraft = (forceActive = false) => {
-    if (forceActive || activeChatId === targetChatId){
-      if (!promptEl.value && !pendingImages.length){
-        promptEl.value = capturedPromptRaw;
-        promptEl.style.height = "auto";
-        pendingImages = imgsCopy.slice();
-        bumpDraftEpoch();
-        renderImageStrip();
-        return;
-      }
+  const restoreSubmittedDraft = (reason) => {
+    // R7 P1-1 & P1-2: Restore directly into #promptBox ONLY when the same chat is STILL active,
+    // was NOT deleted, and the user has NOT typed a newer draft! Otherwise preserve into the
+    // dedicated recoveredDraft banner so Z's composer & chatDrafts[X] are NEVER polluted or overwritten!
+    const isDeleted = (reason === "deleted" || reason === "deleted_edited");
+    if (!isDeleted && activeChatId === targetChatId && !promptEl.value && !pendingImages.length){
+      promptEl.value = capturedPromptRaw;
+      promptEl.style.height = "auto";
+      pendingImages = imgsCopy.slice();
+      bumpDraftEpoch();
+      renderImageStrip();
+      return;
     }
-    if (!forceActive) chatDrafts.set(targetChatId, { text: capturedPromptRaw, images: imgsCopy.slice() });
+    preserveRecoveredDraft(capturedPromptRaw, imgsCopy, targetChatId, reason);
   };
 
   try {
@@ -1610,8 +1700,8 @@ function authHeaders(){
       }
 
       const updatedChat = storageFull
-        ? { ...nextRec, _baseRev: disk ? (disk.rev || 1) : localBaseRev, _dirty: true }
-        : { ...nextRec, _baseRev: nextRec.rev, _dirty: false };
+        ? { ...nextRec, _baseRev: disk ? (disk.rev || 1) : localBaseRev, _dirty: true, _saveFailed: true }
+        : { ...nextRec, _baseRev: nextRec.rev, _dirty: false, _saveFailed: false };
       const liveIdx = chats.findIndex(x => x && x.id === targetChatId);
       if (liveIdx >= 0) chats[liveIdx] = updatedChat;
       else chats.unshift(updatedChat);
@@ -1624,7 +1714,9 @@ function authHeaders(){
             localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
             rec._baseRev = rec.rev;
             rec._dirty = false;
+            rec._saveFailed = false;
           } catch (we) {
+            rec._saveFailed = true;
             storageFull = true;
           }
         }
@@ -1649,17 +1741,18 @@ function authHeaders(){
     if (!commitRes || !commitRes.ok){
       if (commitRes && commitRes.reason === "edit_conflict"){
         clearEditMode(false);
-        restoreSubmittedDraft(false);
+        restoreSubmittedDraft("edit_conflict");
         renderSidebar(); renderChat();
         $("loadBanner").textContent = lang === "ko"
           ? "편집 취소: 다른 탭에서 대화가 갱신되었습니다. 작성 중인 초안은 유지되었습니다."
           : "Edit canceled: this chat changed in another tab. Your draft was preserved.";
         $("loadBanner").classList.add("show");
       } else if (commitRes && commitRes.reason === "deleted_edited"){
-        restoreSubmittedDraft(true);
+        if (editingState && editingState.chatId === targetChatId) clearEditMode(false);
+        restoreSubmittedDraft("deleted_edited");
         renderSidebar(); renderChat();
-        showEditConflictBanner(true);
       } else if (commitRes && commitRes.reason === "deleted"){
+        restoreSubmittedDraft("deleted");
         renderSidebar(); renderChat();
       }
       return;
@@ -1761,10 +1854,11 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart2b.size() + kPart2c.size() + kPart3.size() + kPart4.size() + kPart4a.size() + kPart4b.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart2b.size() + kPart2b2.size() + kPart2c.size() + kPart3.size() + kPart4.size() + kPart4a.size() + kPart4b.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart2b);
+    combined.append(kPart2b2);
     combined.append(kPart2c);
     combined.append(kPart3);
     combined.append(kPart4);
