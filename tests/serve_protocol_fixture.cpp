@@ -7168,24 +7168,82 @@ void test_v040_usability_suite() {
             "P1-16(serve): interleaved Text A -> Tool -> Text B produces distinct message IDs & per-segment text");
     }
 
-    // P1-10 + R2 P0-2/P1-1: Unified WebUI auto-load, conflict-safe per-message merge & atomic legacy migration checks
+    // P1-10 + R3 P0-1/P0-2/P1-5: Unified WebUI includes Web Lock serialization, message tombstones, zero text-length heuristic
     auto r_ui = cli.Get("/ui");
     check(r_ui && r_ui->status == 200 &&
               r_ui->body.find("loadedModels") != std::string::npos &&
               r_ui->body.find("needsLoad") != std::string::npos &&
               r_ui->body.find("cx_chat_migrated_v2") != std::string::npos &&
-              r_ui->body.find("migrateLegacyIfNeeded") != std::string::npos &&
-              r_ui->body.find("mergeTwoChats") != std::string::npos &&
-              r_ui->body.find("mergeMessagesById") != std::string::npos &&
-              r_ui->body.find("turnBaseRev") != std::string::npos &&
+              r_ui->body.find("withStorageLock") != std::string::npos &&
+              r_ui->body.find("navigator.locks") != std::string::npos &&
+              r_ui->body.find("deletedMsgIds") != std::string::npos &&
+              r_ui->body.find("parentUserMsgId") != std::string::npos &&
+              r_ui->body.find("sameChatContent") != std::string::npos &&
+              r_ui->body.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
+              r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
+              r_ui->body.find("replaceMsgId") != std::string::npos &&
+              r_ui->body.find("cm.text.length > ex.text.length") == std::string::npos &&
               r_ui->body.find("chosenModel !== \"default\"") == std::string::npos,
-          "R2 P0-2/P1-1(serve): Unified WebUI includes conflict-safe merge, atomic legacy migration, and non-skipping auto-load");
+          "R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5(serve): Unified WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen, and zero text-length heuristic");
 
-    // R2 Hygiene #9: Default HttpConfig CORS is disabled per SECURITY.md, and GET /v1/models active-not-in-catalog is a valid object!
+    // R2 Hygiene #9 + R3 P1-4: Default HttpConfig CORS is disabled (""), SAME-ORIGIN browser POSTs SUCCEED (200)
+    // without emitting ACAO, while CROSS-ORIGIN browser POSTs are BLOCKED (403 forbidden_origin)!
     {
-      const vx::serve::HttpConfig default_hc;
+      vx::serve::HttpConfig default_hc;
+      default_hc.host = "127.0.0.1";
+      default_hc.port = 0;
       check(default_hc.cors_allow_origin.empty(),
             "R2 Hygiene #9: default HttpConfig::cors_allow_origin is empty per SECURITY.md");
+
+      vx::serve::HttpServer svr_same(api, default_hc);
+      svr_same.set_model_catalog({vx::serve::HttpModelEntry{"actual-runtime-model", vx::serve::ModelMeta{}, true}});
+      svr_same.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(&api);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","model":"actual-runtime-model","loaded":true})"};
+      });
+      svr_same.start();
+
+      httplib::Client cs("127.0.0.1", svr_same.port());
+      cs.set_read_timeout(10);
+      const std::string same_origin = "http://127.0.0.1:" + std::to_string(svr_same.port());
+      const httplib::Headers h_same = {{"Origin", same_origin}};
+
+      auto ru_def = cs.Get("/ui");
+      check(ru_def && ru_def->status == 200, "R3 P1-4: default server GET /ui -> 200");
+      auto rm_def = cs.Get("/v1/models", h_same);
+      check(rm_def && rm_def->status == 200 && rm_def->get_header_value("Access-Control-Allow-Origin").empty(),
+            "R3 P1-4: same-origin GET /v1/models -> 200 without Access-Control-Allow-Origin");
+      auto rload_same = cs.Post("/v1/models/load", h_same, R"({"model":"actual-runtime-model"})", "application/json");
+      check(rload_same && rload_same->status == 200 && rload_same->get_header_value("Access-Control-Allow-Origin").empty(),
+            "R3 P1-4: same-origin POST /v1/models/load -> 200 under default cors_allow_origin=\"\"");
+
+      auto chat_toks = tok.encode("SameOriginOK", true);
+      chat_toks.push_back(tok.data().eos);
+      backend.set_script(chat_toks);
+      auto rchat_same = cs.Post("/v1/chat/completions", h_same,
+                                R"({"model":"actual-runtime-model","messages":[{"role":"user","content":"hi"}],"temperature":0})",
+                                "application/json");
+      check(rchat_same && rchat_same->status == 200 && rchat_same->get_header_value("Access-Control-Allow-Origin").empty(),
+            "R3 P1-4: same-origin POST /v1/chat/completions -> 200 under default cors_allow_origin=\"\"");
+
+      // Cross-origin, wrong-port, and null origins MUST still be rejected with 403 forbidden_origin!
+      auto r_evil = cs.Post("/v1/chat/completions", httplib::Headers{{"Origin", "http://evil.example"}},
+                            R"({"model":"actual-runtime-model","messages":[{"role":"user","content":"hi"}]})",
+                            "application/json");
+      check(r_evil && r_evil->status == 403 && r_evil->body.find("forbidden_origin") != std::string::npos,
+            "R3 P1-4: cross-origin http://evil.example rejected with 403 forbidden_origin");
+      auto r_port = cs.Post("/v1/chat/completions", httplib::Headers{{"Origin", "http://127.0.0.1:9"}},
+                            R"({"model":"actual-runtime-model","messages":[{"role":"user","content":"hi"}]})",
+                            "application/json");
+      check(r_port && r_port->status == 403 && r_port->body.find("forbidden_origin") != std::string::npos,
+            "R3 P1-4: mismatched-port localhost Origin rejected with 403 forbidden_origin");
+      auto r_null = cs.Post("/v1/models/load", httplib::Headers{{"Origin", "null"}},
+                            R"({"model":"actual-runtime-model"})", "application/json");
+      check(r_null && r_null->status == 403 && r_null->body.find("forbidden_origin") != std::string::npos,
+            "R3 P1-4: Origin: null rejected with 403 forbidden_origin");
+
+      svr_same.stop();
+
       svr.set_model_catalog({vx::serve::HttpModelEntry{"other-model", vx::serve::ModelMeta{}, false}});
       auto rm = cli.Get("/v1/models");
       check(rm && rm->status == 200, "R2 Hygiene #9: GET /v1/models active-not-in-catalog -> 200");

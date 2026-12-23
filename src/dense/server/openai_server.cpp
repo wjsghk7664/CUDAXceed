@@ -3807,13 +3807,16 @@ bool OpenAIServer::run_canonical_chat(
     }
     return true;
   };
+  bool stopped_on_single_tool = false;
+  const int requested_max_new_tokens = breq.max_new_tokens;
 
   breq.on_token = [&](int32_t tok_id, const spec::TokenLogprobInfo*) -> bool {
     if (muse_parser) {
       MuseParsedChunk ch;
       muse_parser->push_token(tok_id, ch);
       return dispatch_muse_chunk_inline(
-          ch, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/false);
+          ch, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool,
+          /*is_final_flush=*/false, &stopped_on_single_tool);
     }
     if (in_thinking) {
       if (tok_id == rt.thought_end_tok_id) {
@@ -3908,10 +3911,11 @@ bool OpenAIServer::run_canonical_chat(
   }
 
   out_res.prompt_tokens = prompt_len;
-  out_res.completion_tokens = std::max(0, static_cast<int>(job_res.spec.tokens.size()) - (job_res.spec.hit_stop_token ? 1 : 0));
-  const bool nat_stop = job_res.spec.hit_stop_token || stop_filter.hit_stop();
-  out_res.hit_max_tokens = !nat_stop;
-  out_res.finish_reason = !out_res.tool_calls.empty() ? "tool_calls" : (nat_stop ? "stop" : "length");
+  const int generated_total = static_cast<int>(job_res.spec.tokens.size());
+  out_res.completion_tokens = std::max(0, generated_total - (job_res.spec.hit_stop_token ? 1 : 0));
+  finalize_canonical_stop_reason(out_res, generated_total, requested_max_new_tokens,
+                                 job_res.spec.hit_stop_token, stop_filter.hit_stop(),
+                                 stopped_on_single_tool, job_res.spec.stopped_by_callback);
   out_res.prompt_eval_duration_ns = static_cast<int64_t>(std::max(0.0, job_res.spec.prefill_ms) * 1e6);
   out_res.eval_duration_ns = static_cast<int64_t>(std::max(0.0, job_res.spec.gen_ms) * 1e6);
   out_res.total_duration_ns = out_res.prompt_eval_duration_ns + out_res.eval_duration_ns;

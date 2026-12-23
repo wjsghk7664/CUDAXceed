@@ -2168,6 +2168,25 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       return run_curl_process(args, auth_cfg, &out_body, /*inherit_stderr=*/false);
     };
 
+    auto read_sidecar_commit_sha = [&](const fs::path& file_p) -> std::string {
+      for (const char* ext : {".vx_rev", ".axd_rev", ".bxd_rev"}) {
+        fs::path sp = file_p;
+        sp += ext;
+        if (!fs::is_regular_file(sp, ec)) continue;
+        std::ifstream mf(sp);
+        std::string line1;
+        if (std::getline(mf, line1)) {
+          line1 = trim_ws(line1);
+          const size_t bar = line1.find('|');
+          const std::string saved_rev = (bar == std::string::npos) ? line1 : line1.substr(0, bar);
+          if (is_hex_str_of_len(saved_rev, 40)) {
+            return to_lower_ascii(saved_rev);
+          }
+        }
+      }
+      return {};
+    };
+
     auto sidecar_matches_requested_rev = [&](const fs::path& file_p, std::string_view req_rev, bool require_exact_sha) -> bool {
       const std::string want_low = to_lower_ascii(req_rev);
       const std::string want_exact(req_rev);
@@ -2209,35 +2228,55 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       if (b.is_fitq && !fs::is_regular_file(repo_dir / "tokenizer.json", ec)) {
         return false;
       }
-      if (spec.explicit_revision || require_exact_sha) {
-        std::vector<fs::path> check_files;
-        auto push_file_or_shards = [&](const fs::path& fp) {
-          if (fp.empty()) return;
-          const std::string fn = vx::platform::path_to_utf8(fp.filename());
-          const SplitNameInfo si = parse_split_gguf_name(fn);
-          if (si.is_split && si.shard_total > 1) {
-            std::error_code sec;
-            for (const auto& ent : fs::directory_iterator(fp.parent_path(), sec)) {
-              if (!ent.is_regular_file(sec)) continue;
-              const SplitNameInfo osi = parse_split_gguf_name(vx::platform::path_to_utf8(ent.path().filename()));
-              if (osi.is_split && osi.base_stem == si.base_stem && osi.shard_total == si.shard_total) {
-                check_files.push_back(ent.path());
-              }
+      std::vector<fs::path> check_files;
+      auto push_file_or_shards = [&](const fs::path& fp) {
+        if (fp.empty()) return;
+        const std::string fn = vx::platform::path_to_utf8(fp.filename());
+        const SplitNameInfo si = parse_split_gguf_name(fn);
+        if (si.is_split && si.shard_total > 1) {
+          std::error_code sec;
+          for (const auto& ent : fs::directory_iterator(fp.parent_path(), sec)) {
+            if (!ent.is_regular_file(sec)) continue;
+            const SplitNameInfo osi = parse_split_gguf_name(vx::platform::path_to_utf8(ent.path().filename()));
+            if (osi.is_split && osi.base_stem == si.base_stem && osi.shard_total == si.shard_total) {
+              check_files.push_back(ent.path());
             }
-          } else {
-            check_files.push_back(fp);
           }
-        };
-        if (b.shard_count > 1 && !b.shard_paths.empty()) {
-          check_files = b.shard_paths;
         } else {
-          push_file_or_shards(b.model_path);
+          check_files.push_back(fp);
         }
-        if (b.is_fitq) check_files.push_back(repo_dir / "tokenizer.json");
-        if (!b.drafter_path.empty()) push_file_or_shards(b.drafter_path);
-        if (!b.vision_path.empty()) push_file_or_shards(b.vision_path);
+      };
+      if (b.shard_count > 1 && !b.shard_paths.empty()) {
+        check_files = b.shard_paths;
+      } else {
+        push_file_or_shards(b.model_path);
+      }
+      if (b.is_fitq) check_files.push_back(repo_dir / "tokenizer.json");
+      if (!b.drafter_path.empty()) push_file_or_shards(b.drafter_path);
+      if (!b.vision_path.empty()) push_file_or_shards(b.vision_path);
+
+      if (spec.explicit_revision || require_exact_sha) {
         for (const auto& cf : check_files) {
           if (!sidecar_matches_requested_rev(cf, verify_rev, require_exact_sha)) {
+            return false;
+          }
+        }
+      }
+      // Enforce single-commit consistency across ALL selected files (main shards + FITQ tokenizer +
+      // auto-selected drafter/vision companions) even when `/revision/<rev>` failed offline!
+      std::string bundle_sha = require_exact_sha ? to_lower_ascii(verify_rev) : std::string{};
+      if (bundle_sha.empty()) {
+        for (const auto& cf : check_files) {
+          const std::string fsha = read_sidecar_commit_sha(cf);
+          if (!fsha.empty()) {
+            bundle_sha = fsha;
+            break;
+          }
+        }
+      }
+      if (!bundle_sha.empty()) {
+        for (const auto& cf : check_files) {
+          if (read_sidecar_commit_sha(cf) != bundle_sha) {
             return false;
           }
         }
@@ -2534,31 +2573,68 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       verified_selected_paths.push_back(repo_dir / vx::platform::utf8_path(rf.local_name));
     }
 
-    // Ensure `.vx_rev` records `ref=<requested_rev>` on SHA cache hits so subsequent true-offline pulls by `@tag` succeed!
-    auto record_ref_mapping_if_needed = [&](const RemoteFile& rf) {
-      if (!spec.explicit_revision || requested_rev == pinned_rev) return;
-      const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
-      if (sidecar_matches_requested_rev(dst, requested_rev, /*require_exact_sha=*/false)) return;
+    // Refresh `.vx_rev` provenance on verified SHA cache hits whenever the stored commit/token
+    // (line 1) differs from `want_id` OR `ref=<requested_rev>` is missing, using atomic staging +
+    // lock (degrading gracefully if the cache directory is mounted read-only).
+    auto refresh_cached_provenance_if_needed = [&](const RemoteFile& rf, bool already_locked) {
       const std::string exp_sha = expected_sha_for(rf);
       const std::string want_id = provenance_token_for(rf, exp_sha);
       if (want_id.empty()) return;
+      const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
       const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev");
-      std::vector<std::string> extra_refs;
-      if (fs::is_regular_file(prov_dst, ec)) {
-        std::ifstream mf(prov_dst);
-        std::string l;
-        bool first = true;
-        while (std::getline(mf, l)) {
-          l = trim_ws(l);
-          if (first) { first = false; continue; }
-          if (l.starts_with("ref=") && l.substr(4) != requested_rev) extra_refs.push_back(l);
+      const bool need_ref = (spec.explicit_revision && requested_rev != pinned_rev);
+      const bool token_ok = (read_sidecar_token(prov_dst) == want_id);
+      const bool ref_ok = !need_ref || sidecar_matches_requested_rev(dst, requested_rev, /*require_exact_sha=*/false);
+      if (token_ok && ref_ok) return;
+
+      auto write_atomic = [&]() {
+        std::vector<std::string> extra_refs;
+        if (token_ok && fs::is_regular_file(prov_dst, ec)) {
+          // Only preserve prior `ref=` aliases when commit SHA (line 1) stayed identical;
+          // if commit moved (SHA_A -> SHA_B with same blob), discard stale aliases from SHA_A!
+          std::ifstream mf(prov_dst);
+          std::string l;
+          bool first = true;
+          while (std::getline(mf, l)) {
+            l = trim_ws(l);
+            if (first) { first = false; continue; }
+            if (l.starts_with("ref=") && (!need_ref || l.substr(4) != requested_rev)) extra_refs.push_back(l);
+          }
+        }
+        std::string body = want_id + "\n";
+        for (const auto& er : extra_refs) body += er + "\n";
+        if (need_ref) body += "ref=" + requested_rev + "\n";
+        const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev.vx_dl");
+        std::ofstream out(prov_tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+        out.flush();
+        out.close();
+        if (!out) {
+          std::error_code rec;
+          fs::remove(prov_tmp, rec);
+          return;
+        }
+        std::string rerr;
+        if (!replace_file_no_predelete(prov_tmp, prov_dst, rerr)) {
+          std::error_code rec;
+          fs::remove(prov_tmp, rec);
+        }
+      };
+
+      try {
+        if (already_locked) {
+          write_atomic();
+        } else {
+          RepoPullLock lk(repo_dir);
+          write_atomic();
+        }
+      } catch (const std::exception&) {
+        if (!opts.quiet) {
+          std::fprintf(stderr, "[HUB] Warning: cache appears read-only; skipped provenance refresh for %s\n",
+                       rf.local_name.c_str());
         }
       }
-      std::string body = want_id + "\n";
-      for (const auto& er : extra_refs) body += er + "\n";
-      body += "ref=" + requested_rev + "\n";
-      std::ofstream out(prov_dst, std::ios::binary | std::ios::trunc);
-      if (out) { out.write(body.data(), static_cast<std::streamsize>(body.size())); out.flush(); }
     };
 
     // Read-only fast path: zero lockfile or disk mutation if everything is already verified on disk!
@@ -2579,7 +2655,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
           return res;
         }
         for (const auto& rf : selected) {
-          record_ref_mapping_if_needed(rf);
+          refresh_cached_provenance_if_needed(rf, /*already_locked=*/false);
           res.skipped_files.push_back(rf.local_name);
           if (!opts.quiet) {
             std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
@@ -2687,7 +2763,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       const bool has_expected_sha = !exp_sha.empty();
 
       if (file_valid[rf.local_name]) {
-        record_ref_mapping_if_needed(rf);
+        refresh_cached_provenance_if_needed(rf, /*already_locked=*/true);
         res.skipped_files.push_back(rf.local_name);
         if (!opts.quiet) {
           std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);

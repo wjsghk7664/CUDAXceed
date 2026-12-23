@@ -102,6 +102,39 @@ bool accepts_html(const httplib::Request& req) {
   for (unsigned char ch : acc) lo.push_back(static_cast<char>(std::tolower(ch)));
   return lo.find("text/html") != std::string::npos;
 }
+// Exact same-origin check (RFC 6454): compares `Origin` (`http://host[:port]` or `https://host[:port]`)
+// against the request `Host` header (normalized lowercase + default port elision) so same-origin browser
+// WebUI requests succeed even when `cors_allow_origin == ""`, while all cross-origin browser requests stay blocked.
+bool is_same_origin(std::string_view origin_hdr, std::string_view raw_host) {
+  if (origin_hdr.empty() || raw_host.empty()) return false;
+  const size_t sep = origin_hdr.find("://");
+  if (sep == std::string_view::npos) return false;
+  std::string scheme;
+  scheme.reserve(sep);
+  for (size_t i = 0; i < sep; ++i) scheme.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(origin_hdr[i]))));
+  if (scheme != "http" && scheme != "https") return false;
+  const std::string_view auth = origin_hdr.substr(sep + 3);
+  if (auth.empty()) return false;
+  for (unsigned char ch : auth) {
+    if (ch <= 0x20u || ch == 0x7fu || ch == '/' || ch == '?' || ch == '#' || ch == '@' || ch == '\\') return false;
+  }
+  auto normalize_authority = [&](std::string_view a) -> std::string {
+    std::string lo;
+    lo.reserve(a.size());
+    for (unsigned char ch : a) lo.push_back(static_cast<char>(std::tolower(ch)));
+    const std::string def_port = (scheme == "https") ? ":443" : ":80";
+    if (lo.size() > def_port.size() && lo.ends_with(def_port)) {
+      const size_t cut = lo.size() - def_port.size();
+      if (lo.front() == '[') {
+        if (cut > 0 && lo[cut - 1] == ']') lo.resize(cut);
+      } else if (lo.find(':') == cut) {
+        lo.resize(cut);
+      }
+    }
+    return lo;
+  };
+  return normalize_authority(auth) == normalize_authority(raw_host);
+}
 }  // namespace
 
 struct HttpServer::Impl {
@@ -545,11 +578,16 @@ struct HttpServer::Impl {
           return httplib::Server::HandlerResponse::Handled;
         }
         const std::string origin_hdr = req.get_header_value("Origin");
-        if (!origin_hdr.empty() && (c.cors_allow_origin.empty() || (c.cors_allow_origin != "*" && c.cors_allow_origin != origin_hdr))) {
-          res.status = 403;
-          res.set_content(R"json({"error":{"message":"cross-origin browser request blocked on unauthenticated localhost; pass --cors-allow-origin <origin> or --api-key <key> (with --host 0.0.0.0 if listening beyond loopback)","type":"invalid_request_error","param":null,"code":"forbidden_origin"}})json",
-                          "application/json");
-          return httplib::Server::HandlerResponse::Handled;
+        if (!origin_hdr.empty()) {
+          const bool same_orig = !raw_host.empty() && is_same_origin(origin_hdr, raw_host);
+          const bool cors_ok = !c.cors_allow_origin.empty() &&
+                               (c.cors_allow_origin == "*" || c.cors_allow_origin == origin_hdr);
+          if (!same_orig && !cors_ok) {
+            res.status = 403;
+            res.set_content(R"json({"error":{"message":"cross-origin browser request blocked on unauthenticated localhost; pass --cors-allow-origin <origin> or --api-key <key> (with --host 0.0.0.0 if listening beyond loopback)","type":"invalid_request_error","param":null,"code":"forbidden_origin"}})json",
+                            "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+          }
         }
         // RFC 9112 §6.3: requests without Content-Length or Transfer-Encoding carry a 0-length body.
         const bool has_post_body = !req.body.empty() ||

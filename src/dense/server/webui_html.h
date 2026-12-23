@@ -216,11 +216,26 @@ const CHAT_KEY_PFX = "cx_chat_";
 const CHAT_ORDER_KEY = "cx_chat_order";
 const CHAT_DEL_KEY = "cx_chat_deleted";
 const CHAT_MIGRATED_KEY = "cx_chat_migrated_v2";
+const CHAT_LOCK_NAME = "cx_chat_store";
+let _storageQueue = Promise.resolve();
+function withStorageLock(fn){
+  const run = async () => {
+    if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function"){
+      return navigator.locks.request(CHAT_LOCK_NAME, () => fn());
+    }
+    return fn();
+  };
+  const p = _storageQueue.then(run, run);
+  _storageQueue = p.catch(() => {});
+  return p;
+}
 function makeMsgId(){
   return "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
 }
 function ensureMessageIds(c){
-  if (!c || !Array.isArray(c.messages)) return;
+  if (!c) return;
+  if (!c.deletedMsgIds || typeof c.deletedMsgIds !== "object") c.deletedMsgIds = {};
+  if (!Array.isArray(c.messages)) c.messages = [];
   for (let i = 0; i < c.messages.length; i++){
     const m = c.messages[i];
     if (m && !m.id) m.id = "legacy_" + (c.id || "chat") + "_" + i;
@@ -232,21 +247,43 @@ function cloneMsg(m){
   if (Array.isArray(m.tool_calls)) o.tool_calls = m.tool_calls.slice();
   return o;
 }
+function isMsgDeleted(m, delMap){
+  if (!m || !delMap) return false;
+  if (m.id && delMap[m.id]) return true;
+  if (m.parentUserMsgId && delMap[m.parentUserMsgId]) return true;
+  return false;
+}
 function sanitizeChatForDisk(c){
   ensureMessageIds(c);
+  const del = { ...(c.deletedMsgIds || {}) };
   return {
     id: c.id,
     title: c.title || "",
-    messages: (c.messages || []).map(cloneMsg),
+    messages: (c.messages || []).filter(m => m && !isMsgDeleted(m, del)).map(cloneMsg),
+    deletedMsgIds: del,
     rev: c.rev || 1,
     updatedAt: c.updatedAt || Date.now()
   };
 }
-function mergeMessagesById(diskMsgs, localMsgs, activeTurnMsgId = null){
+function sameChatContent(a, b){
+  if (!a || !b) return false;
+  const am = a.messages || [], bm = b.messages || [];
+  if (am.length !== bm.length) return false;
+  for (let i = 0; i < am.length; i++){
+    if (!am[i] || !bm[i]) return false;
+    if (am[i].id !== bm[i].id || (am[i].text || "") !== (bm[i].text || "") || (am[i].reasoning || "") !== (bm[i].reasoning || "")) return false;
+  }
+  const ad = Object.keys(a.deletedMsgIds || {}).sort();
+  const bd = Object.keys(b.deletedMsgIds || {}).sort();
+  if (ad.length !== bd.length) return false;
+  for (let i = 0; i < ad.length; i++){ if (ad[i] !== bd[i]) return false; }
+  return true;
+}
+function mergeMessagesById(diskMsgs, localMsgs, mergedDel, activeTurnMsgId = null){
   const out = [];
   const idxById = new Map();
   for (const m of (diskMsgs || [])){
-    if (!m) continue;
+    if (!m || isMsgDeleted(m, mergedDel)) continue;
     const cm = cloneMsg(m);
     if (!idxById.has(cm.id)){
       idxById.set(cm.id, out.length);
@@ -254,18 +291,13 @@ function mergeMessagesById(diskMsgs, localMsgs, activeTurnMsgId = null){
     }
   }
   for (const m of (localMsgs || [])){
-    if (!m) continue;
+    if (!m || isMsgDeleted(m, mergedDel)) continue;
     const cm = cloneMsg(m);
     if (!idxById.has(cm.id)){
       idxById.set(cm.id, out.length);
       out.push(cm);
     } else if (activeTurnMsgId && cm.id === activeTurnMsgId){
       out[idxById.get(cm.id)] = cm;
-    } else {
-      const ex = out[idxById.get(cm.id)];
-      if ((!ex.text && cm.text) || (cm.text && ex.text && cm.text.length > ex.text.length && cm.role === "assistant")){
-        out[idxById.get(cm.id)] = cm;
-      }
     }
   }
   return out;
@@ -280,31 +312,37 @@ function mergeTwoChats(disk, local, baseRev, activeTurnMsgId = null){
   ensureMessageIds(local);
   const dRev = disk.rev || 0;
   const lRev = local.rev || 0;
+  const mergedDel = { ...(disk.deletedMsgIds || {}), ...(local.deletedMsgIds || {}) };
   if (dRev <= baseRev && lRev > dRev){
-    return sanitizeChatForDisk(local);
+    const s = sanitizeChatForDisk(local);
+    s.deletedMsgIds = mergedDel;
+    s.messages = s.messages.filter(m => !isMsgDeleted(m, mergedDel));
+    return s;
   }
-  const mergedMsgs = mergeMessagesById(disk.messages, local.messages, activeTurnMsgId);
+  const mergedMsgs = mergeMessagesById(disk.messages, local.messages, mergedDel, activeTurnMsgId);
   return {
     id: local.id,
     title: disk.title || local.title || "",
     messages: mergedMsgs,
+    deletedMsgIds: mergedDel,
     rev: Math.max(dRev, lRev) + 1,
     updatedAt: Math.max(Date.now(), (disk.updatedAt || 0) + 1, (local.updatedAt || 0))
   };
 }
 function makeChat(){
-  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], rev: 1, updatedAt: Date.now(), _baseRev: 0 };
+  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], deletedMsgIds: {}, rev: 1, updatedAt: Date.now(), _baseRev: 0, _dirty: true };
 }
 function touchChat(c){
   if (!c) return;
   if (typeof c._baseRev !== "number") c._baseRev = c.rev || 0;
   c.rev = (c.rev || 0) + 1;
   c.updatedAt = Date.now();
+  c._dirty = true;
 }
 function readJsonKey(k, fallback){
   try { const v = JSON.parse(localStorage.getItem(k) || ""); return v ?? fallback; } catch { return fallback; }
 }
-function migrateLegacyIfNeeded(){
+function migrateLegacyIfNeededSync(){
   if (localStorage.getItem(CHAT_MIGRATED_KEY) === "1") return true;
   const legacy = readJsonKey("cx_chats", null);
   if (!Array.isArray(legacy) || !legacy.length){
@@ -325,9 +363,6 @@ function migrateLegacyIfNeeded(){
       if (!disk){
         localStorage.setItem(k, JSON.stringify(sanitizeChatForDisk(raw)));
         createdKeys.push(k);
-      } else {
-        const merged = mergeTwoChats(disk, raw, 0, null);
-        localStorage.setItem(k, JSON.stringify(merged));
       }
       orderIds.push(raw.id);
     }
@@ -345,6 +380,9 @@ function migrateLegacyIfNeeded(){
     return false;
   }
 }
+function migrateLegacyIfNeeded(){
+  return withStorageLock(() => migrateLegacyIfNeededSync());
+}
 )HTML";
 
     static constexpr std::string_view kPart2b = R"HTML(function loadChatsFromStorage(){
@@ -360,6 +398,7 @@ function migrateLegacyIfNeeded(){
     if (rec && rec.id){
       ensureMessageIds(rec);
       rec._baseRev = rec.rev || 1;
+      rec._dirty = false;
       byId.set(rec.id, rec);
     }
   }
@@ -373,6 +412,7 @@ function migrateLegacyIfNeeded(){
           ensureMessageIds(c);
           if (!byId.has(c.id)){
             c._baseRev = c.rev;
+            c._dirty = false;
             byId.set(c.id, c);
           }
         }
@@ -390,33 +430,48 @@ function migrateLegacyIfNeeded(){
   }
   return out;
 }
-function mergeChatLists(localList, remoteList, deleted, activeTurnMsgId = null){
+function mergeChatLists(localList, remoteList, deleted, turnState = null, needsPersistOut = null){
   const merged = new Map();
   for (const c of remoteList){
     if (!c || !c.id || deleted[c.id]) continue;
     ensureMessageIds(c);
+    c._baseRev = c.rev || 1;
+    c._dirty = false;
     merged.set(c.id, c);
   }
   for (const c of localList){
     if (!c || !c.id || deleted[c.id]) continue;
     ensureMessageIds(c);
     const ex = merged.get(c.id);
+    const isActiveTurn = Boolean(turnState && turnState.chatId === c.id);
+    const activeTurnMsgId = isActiveTurn ? turnState.msgId : null;
     if (!ex){
-      merged.set(c.id, c);
-    } else if ((c.rev || 0) === (ex.rev || 0) && (c.messages || []).length === (ex.messages || []).length){
-      if ((c.updatedAt || 0) >= (ex.updatedAt || 0)) merged.set(c.id, c);
-    } else {
-      const mMsgs = mergeMessagesById(ex.messages, c.messages, activeTurnMsgId);
-      const keepRev = Math.max(ex.rev || 0, c.rev || 0);
-      merged.set(c.id, {
-        id: c.id,
-        title: ex.title || c.title || "",
-        messages: mMsgs,
-        rev: keepRev,
-        updatedAt: Math.max(ex.updatedAt || 0, c.updatedAt || 0),
-        _baseRev: keepRev
-      });
+      if (c._dirty || isActiveTurn) merged.set(c.id, c);
+      continue;
     }
+    const cRev = c.rev || 0, eRev = ex.rev || 0;
+    if (!c._dirty && !isActiveTurn){
+      if (cRev === eRev && !sameChatContent(c, ex)){
+        const rec = mergeTwoChats(ex, c, Math.min(cRev, eRev) - 1, null);
+        rec._baseRev = rec.rev;
+        rec._dirty = false;
+        merged.set(c.id, rec);
+        if (Array.isArray(needsPersistOut)) needsPersistOut.push(rec);
+      } else {
+        merged.set(c.id, ex);
+      }
+      continue;
+    }
+    if (cRev === eRev && sameChatContent(c, ex)){
+      if ((c.updatedAt || 0) >= (ex.updatedAt || 0)) merged.set(c.id, c);
+      continue;
+    }
+    const baseRev = isActiveTurn ? turnState.baseRev : ((typeof c._baseRev === "number") ? c._baseRev : Math.max(0, cRev - 1));
+    const rec = mergeTwoChats(ex, c, baseRev, activeTurnMsgId);
+    rec._baseRev = rec.rev;
+    rec._dirty = isActiveTurn;
+    merged.set(c.id, rec);
+    if (!isActiveTurn && Array.isArray(needsPersistOut)) needsPersistOut.push(rec);
   }
   return Array.from(merged.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
@@ -444,11 +499,11 @@ function showStorageFullWarning(){
     b.classList.add("show");
   }
 }
-function saveChats(dirtyChat = null, baseRevOverride = null, activeTurnMsgId = null){
+function saveChatsSync(dirtyChat = null, baseRevOverride = null, activeTurnMsgId = null){
   try {
-    migrateLegacyIfNeeded();
+    migrateLegacyIfNeededSync();
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
-    const toWrite = dirtyChat ? [dirtyChat] : chats;
+    const toWrite = dirtyChat ? [dirtyChat] : chats.filter(x => x && x._dirty);
     for (const c of toWrite){
       if (!c || !c.id || deleted[c.id]) continue;
       const disk = readJsonKey(CHAT_KEY_PFX + c.id, null);
@@ -459,20 +514,31 @@ function saveChats(dirtyChat = null, baseRevOverride = null, activeTurnMsgId = n
       localStorage.setItem(CHAT_KEY_PFX + c.id, JSON.stringify(nextRec));
       c.title = nextRec.title;
       c.messages = nextRec.messages;
+      c.deletedMsgIds = nextRec.deletedMsgIds;
       c.rev = nextRec.rev;
       c.updatedAt = nextRec.updatedAt;
       c._baseRev = nextRec.rev;
+      c._dirty = false;
     }
-    const merged = mergeChatLists(chats, loadChatsFromStorage(), deleted, activeTurnMsgId);
+    const needsPersist = [];
+    const merged = mergeChatLists(chats, loadChatsFromStorage(), deleted, activeTurnState, needsPersist);
+    for (const rec of needsPersist){
+      if (rec && rec.id && !deleted[rec.id]){
+        localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
+      }
+    }
     chats = merged.length ? merged : [makeChat()];
     localStorage.setItem(CHAT_ORDER_KEY, JSON.stringify(chats.map(x => x.id)));
   } catch (e) {
     showStorageFullWarning();
   }
 }
-function deleteChatById(chatId){
+function saveChats(dirtyChat = null, baseRevOverride = null, activeTurnMsgId = null){
+  return withStorageLock(() => saveChatsSync(dirtyChat, baseRevOverride, activeTurnMsgId));
+}
+function deleteChatByIdSync(chatId){
   try {
-    migrateLegacyIfNeeded();
+    migrateLegacyIfNeededSync();
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
     deleted[chatId] = Date.now();
     localStorage.setItem(CHAT_DEL_KEY, JSON.stringify(deleted));
@@ -481,16 +547,37 @@ function deleteChatById(chatId){
     showStorageFullWarning();
   }
 }
+function deleteChatById(chatId){
+  return withStorageLock(() => deleteChatByIdSync(chatId));
+}
+function syncFromStorageSync(){
+  try {
+    const deleted = readJsonKey(CHAT_DEL_KEY, {});
+    const remote = loadChatsFromStorage();
+    const needsPersist = [];
+    chats = mergeChatLists(abortCtrl ? [activeChat()] : chats, remote, deleted, activeTurnState, needsPersist);
+    for (const rec of needsPersist){
+      if (rec && rec.id && !deleted[rec.id]){
+        localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
+      }
+    }
+    if (needsPersist.length){
+      localStorage.setItem(CHAT_ORDER_KEY, JSON.stringify(chats.map(x => x.id)));
+    }
+    if (!chats.length) chats = [makeChat()];
+    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
+  } catch (e) {
+    showStorageFullWarning();
+  }
+}
 window.addEventListener("storage", e => {
   if (!e || !e.key) return;
   if (e.key === CHAT_ORDER_KEY || e.key === CHAT_DEL_KEY || e.key === CHAT_MIGRATED_KEY || e.key.startsWith(CHAT_KEY_PFX)){
-    const deleted = readJsonKey(CHAT_DEL_KEY, {});
-    const remote = loadChatsFromStorage();
-    chats = mergeChatLists(abortCtrl ? [activeChat()] : chats, remote, deleted, activeTurnState ? activeTurnState.msgId : null);
-    if (!chats.length) chats = [makeChat()];
-    if (!chats.some(c => c.id === activeChatId)) activeChatId = chats[0].id;
-    renderSidebar();
-    if (!abortCtrl) renderChat();
+    withStorageLock(() => {
+      syncFromStorageSync();
+      renderSidebar();
+      if (!abortCtrl) renderChat();
+    });
   }
 });
 function clearEditMode(resetDraft = false){
@@ -709,13 +796,14 @@ function buildMsgNode(msg, idx){
     const rgBtn = document.createElement("button");
     rgBtn.className = "msg-act";
     rgBtn.textContent = t("regen");
-    rgBtn.onclick = () => {
+    rgBtn.onclick = async () => {
       if (abortCtrl) return;
       clearEditMode(Boolean(editingState));
-      activeChat().messages.pop();
-      touchChat(activeChat());
-      saveChats(activeChat()); renderChat();
-      runAssistantTurn();
+      const c = activeChat();
+      ensureMessageIds(c);
+      const lastMsg = c.messages[c.messages.length - 1];
+      if (!lastMsg || lastMsg.role !== "assistant") return;
+      runAssistantTurn({ replaceMsgId: lastMsg.id });
     };
     acts.appendChild(rgBtn);
   }
@@ -863,9 +951,9 @@ function authHeaders(){
     if (d.loaded !== false && d.model) loadedModels.add(d.model);
     pill.className = "pill ok";
     txt.textContent = d.loaded === false ? "idle" : ((d.dflash ? "DFlash " : "") + (d.kv_mode || t("ready")));
-    if (d.max_context) $("maxTok").max = String(d.max_context);
-    if (d.default_max_tokens && !$("maxTok").dataset.touched){
-      const cap = d.max_context ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
+    if (Number.isFinite(d.max_context) && d.max_context > 0) $("maxTok").max = String(d.max_context);
+    if (Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0 && !$("maxTok").dataset.touched){
+      const cap = (Number.isFinite(d.max_context) && d.max_context > 0) ? Math.min(d.default_max_tokens, Math.max(16, d.max_context - 64)) : d.default_max_tokens;
       $("maxTok").value = String(cap);
     }
     $("attachBtn").style.display = d.vision ? "inline-flex" : "none";
@@ -905,12 +993,15 @@ function authHeaders(){
   }
 }
 
-async function runAssistantTurn(){
+async function runAssistantTurn(opts){
+  const replaceMsgId = (opts && opts.replaceMsgId) || "";
   const c = activeChat();
+  ensureMessageIds(c);
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
   for (const m of c.messages){
+    if (replaceMsgId && m.id === replaceMsgId) continue;
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -928,14 +1019,33 @@ async function runAssistantTurn(){
   const turnChatId = c.id;
   const turnBaseRev = c.rev || 1;
   const turnMsgId = makeMsgId();
-  const aMsg = { id: turnMsgId, role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
-  c.messages.push(aMsg);
-  renderChat();
-  const nodes = chatEl.querySelectorAll(".msg.assistant");
-  const wrap = nodes[nodes.length - 1];
-  const bodyEl = wrap.querySelector(".md");
+  let parentUserMsgId = "";
+  for (let i = c.messages.length - 1; i >= 0; i--){
+    if (replaceMsgId && c.messages[i] && c.messages[i].id === replaceMsgId) continue;
+    if (c.messages[i] && c.messages[i].role === "user" && c.messages[i].id){ parentUserMsgId = c.messages[i].id; break; }
+  }
+  const aMsg = { id: turnMsgId, parentUserMsgId, role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
+  let wrap = null, bodyEl = null;
+  if (replaceMsgId){
+    renderChat();
+    const oldNodes = chatEl.querySelectorAll(".msg.assistant");
+    if (oldNodes.length) oldNodes[oldNodes.length - 1].style.opacity = "0.45";
+    const nodeObj = buildMsgNode(aMsg, c.messages.length);
+    wrap = nodeObj.wrap;
+    bodyEl = nodeObj.body;
+    chatEl.appendChild(wrap);
+    chatEl.scrollTop = chatEl.scrollHeight;
+  } else {
+    c.messages.push(aMsg);
+    renderChat();
+    const nodes = chatEl.querySelectorAll(".msg.assistant");
+    wrap = nodes[nodes.length - 1];
+    bodyEl = wrap.querySelector(".md");
+  }
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
+  let turnOk = false;
+  let turnErrMsg = "";
 
   abortCtrl = new AbortController();
   activeTurnState = { chatId: turnChatId, msgId: turnMsgId, baseRev: turnBaseRev };
@@ -953,8 +1063,8 @@ async function runAssistantTurn(){
         body: JSON.stringify({ model: chosenModel }), signal: abortCtrl.signal
       });
       if (!lr.ok && lr.status !== 501){
-        aMsg.text = `HTTP ${lr.status}: ` + await lr.text();
-        bodyEl.textContent = aMsg.text;
+        turnErrMsg = `HTTP ${lr.status}: ` + await lr.text();
+        if (!replaceMsgId){ aMsg.text = turnErrMsg; bodyEl.textContent = aMsg.text; }
         return;
       }
       await pollStatus();
@@ -969,9 +1079,10 @@ async function runAssistantTurn(){
       top_k: parseInt($("topK").value || "0", 10),
       min_p: parseFloat($("minP").value || "0"),
       repeat_penalty: parseFloat($("repPen").value || "1"),
-      max_tokens: parseInt($("maxTok").value || "4096", 10),
       reasoning_effort: $("reasonSel").value || "auto"
     };
+    const parsedMaxTok = parseInt($("maxTok").value || "", 10);
+    if (Number.isFinite(parsedMaxTok) && parsedMaxTok >= 1) reqBody.max_tokens = parsedMaxTok;
     const seedStr = ($("seedBox").value || "").trim();
     if (seedStr !== "") reqBody.seed = parseInt(seedStr, 10);
     const rawSchema = ($("schemaBox").value || "").trim();
@@ -983,13 +1094,13 @@ async function runAssistantTurn(){
       method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: abortCtrl.signal
     });
     if (!resp.ok){
-      aMsg.text = `HTTP ${resp.status}: ` + await resp.text();
-      bodyEl.textContent = aMsg.text;
+      turnErrMsg = `HTTP ${resp.status}: ` + await resp.text();
+      if (!replaceMsgId){ aMsg.text = turnErrMsg; bodyEl.textContent = aMsg.text; }
       return;
     }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
-    let buf = "", finalMeta = null, finalUsage = null, renderTick = 0;
+    let buf = "", finalMeta = null, finalUsage = null, renderTick = 0, gotAnyEvent = false;
     const paintMd = () => {
       const r = renderMarkdown(aMsg.text);
       bodyEl.innerHTML = r.html;
@@ -1007,8 +1118,12 @@ async function runAssistantTurn(){
         for (const line of frame.split("\n")){
           if (!line.startsWith("data:")) continue;
           const payload = line.slice(5).trim();
-          if (payload === "[DONE]") continue;
+          if (payload === "[DONE]"){ gotAnyEvent = true; continue; }
           const ev = JSON.parse(payload);
+          gotAnyEvent = true;
+          if (ev.error){
+            throw new Error((ev.error && ev.error.message) ? ev.error.message : JSON.stringify(ev.error));
+          }
           if (ev.choices && ev.choices.length){
             const delta = ev.choices[0].delta || {};
             if (delta.reasoning_content){
@@ -1049,32 +1164,69 @@ async function runAssistantTurn(){
       const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
       aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
     }
+    if (gotAnyEvent || aMsg.text || aMsg.reasoning || aMsg.tool_calls.length){
+      turnOk = true;
+    } else {
+      turnErrMsg = "[Error: Empty SSE stream]";
+    }
   } catch (e){
-    if (e.name !== "AbortError") aMsg.text += `\n[Error: ${e.message}]`;
+    if (e.name !== "AbortError"){
+      turnErrMsg = `[Error: ${e.message}]`;
+      if (!replaceMsgId) aMsg.text += `\n${turnErrMsg}`;
+    }
   } finally {
     abortCtrl = null;
     activeTurnState = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
-    const targetChat = chats.find(x => x.id === turnChatId) || c;
-    const exIdx = targetChat.messages.findIndex(m => m && m.id === turnMsgId);
-    if (exIdx >= 0) targetChat.messages[exIdx] = aMsg;
-    else targetChat.messages.push(aMsg);
-    targetChat._baseRev = turnBaseRev;
-    touchChat(targetChat);
-    saveChats(targetChat, turnBaseRev, turnMsgId); renderSidebar(); renderChat(); pollStatus();
+    if (replaceMsgId){
+      if (turnOk){
+        const targetChat = chats.find(x => x.id === turnChatId) || c;
+        ensureMessageIds(targetChat);
+        const repIdx = targetChat.messages.findIndex(m => m && m.id === replaceMsgId);
+        if (repIdx >= 0) targetChat.messages[repIdx] = aMsg;
+        else targetChat.messages.push(aMsg);
+        targetChat.deletedMsgIds[replaceMsgId] = Date.now();
+        targetChat._baseRev = turnBaseRev;
+        touchChat(targetChat);
+        await saveChats(targetChat, turnBaseRev, turnMsgId);
+      }
+      renderSidebar(); renderChat();
+      if (!turnOk && turnErrMsg){
+        $("loadBanner").textContent = turnErrMsg;
+        $("loadBanner").classList.add("show");
+      } else {
+        pollStatus();
+      }
+    } else {
+      const targetChat = chats.find(x => x.id === turnChatId) || c;
+      ensureMessageIds(targetChat);
+      const exIdx = targetChat.messages.findIndex(m => m && m.id === turnMsgId);
+      if (exIdx >= 0) targetChat.messages[exIdx] = aMsg;
+      else targetChat.messages.push(aMsg);
+      targetChat._baseRev = turnBaseRev;
+      touchChat(targetChat);
+      await saveChats(targetChat, turnBaseRev, turnMsgId);
+      renderSidebar(); renderChat(); pollStatus();
+    }
     promptEl.focus();
   }
 }
+)HTML";
 
-function sendOrStop(){
+    static constexpr std::string_view kPart4b = R"HTML(async function sendOrStop(){
   if (abortCtrl){ abortCtrl.abort(); return; }
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
   const c = activeChat();
+  ensureMessageIds(c);
   const prevRev = c.rev || 0;
   c._baseRev = prevRev;
   if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
+    const delTs = Date.now();
+    for (const removed of c.messages.slice(editingState.index)){
+      if (removed && removed.id) c.deletedMsgIds[removed.id] = delTs;
+    }
     c.messages = c.messages.slice(0, editingState.index);
     clearEditMode(false);
   } else if (editingState && editingState.chatId !== c.id) {
@@ -1088,7 +1240,8 @@ function sendOrStop(){
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  saveChats(c, prevRev, uMsgId); renderSidebar(); renderChat();
+  await saveChats(c, prevRev, uMsgId);
+  renderSidebar(); renderChat();
   runAssistantTurn();
 }
 
@@ -1168,12 +1321,13 @@ setInterval(pollStatus, 4000);
 )HTML";
 
     std::string combined;
-    combined.reserve(kPart1.size() + kPart2.size() + kPart2b.size() + kPart3.size() + kPart4.size());
+    combined.reserve(kPart1.size() + kPart2.size() + kPart2b.size() + kPart3.size() + kPart4.size() + kPart4b.size());
     combined.append(kPart1);
     combined.append(kPart2);
     combined.append(kPart2b);
     combined.append(kPart3);
     combined.append(kPart4);
+    combined.append(kPart4b);
     return combined;
   }();
   return html;

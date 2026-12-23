@@ -27,6 +27,7 @@
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "core/kv_mode.h"
+#include "core/sha256.h"
 #include "engine/paged_kv.h"
 #include "gguf/gguf.h"
 #include "kern/cpu_fitq_avx2.h"
@@ -46,6 +47,7 @@
 #include "spec/json_grammar.h"
 #include "spec/prose.h"
 #include "spec/token_recycling.h"
+#include "spec/worker_lifecycle.h"
 #include "tokenizer/tokenizer.h"
 #include "vision/vision_image.h"
 #if defined(AXD_HAVE_CUDA)
@@ -2970,10 +2972,90 @@ void test_v040_usability_suite() {
             AXD_EXPECT(!p_bad_comp.ok,
                        "R2 P1-3: offline fallback rejects bundle when auto-selected companion drafter has mismatched SHA");
 
+            // Case 4 (R3 P1-7): Even when /revision/main fails completely offline (`require_exact_sha=false`),
+            // mixed-commit bundle (main SHA_A + drafter SHA_B, both ref=main) MUST STILL BE REJECTED!
+            axd::cli::PullOptions popts_offline = popts_r2;
+            popts_offline.api_base = "http://127.0.0.1:1";
+            const auto p_mixed_offline = axd::cli::pull_hf_model("hf:org/shatest@main", popts_offline);
+            AXD_EXPECT(!p_mixed_offline.ok,
+                       "R3 P1-7: offline fallback rejects mixed-commit bundle (SHA_A main + SHA_B drafter) even when /revision/main fails");
+
+            // Case 5 (R3 P1-7): Online verified SHA cache hit when commit moves SHA_A -> SHA_B (same file blob SHA-256)
+            // MUST refresh `.vx_rev` line 1 to SHA_B instead of leaving stale SHA_A!
+            const fs::path r3_cache = p0dir / "r3_p17_refresh";
+            const fs::path r3_repo = r3_cache / "org__refresh";
+            fs::create_directories(r3_repo, ec);
+            const std::string blob_content = "GGUF_REFRESH_TEST_PAYLOAD";
+            const fs::path main_f = r3_repo / "m-Q4_K_M.gguf";
+            { std::ofstream(main_f, std::ios::binary) << blob_content; }
+            // SHA-256 of "GGUF_REFRESH_TEST_PAYLOAD" computed via sha256_hex
+            // Write stale SHA_A with matching ref=main first!
+            const auto blob_sha = vx::core::sha256_hex(blob_content.data(), blob_content.size());
+            { std::ofstream(r3_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary) << sha_a << "|" << blob_sha << "\nref=main\n"; }
+
             stop_mock.store(true, std::memory_order_release);
             mock_th.join();
+            close_sock(srv);
+            srv = kInvalid;
+
+            // Mini mock for Case 5 returning /revision/main -> SHA_B and /tree/SHA_B -> [m-Q4_K_M.gguf with blob_sha]
+            SockT srv2 = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (srv2 != kInvalid) {
+              sockaddr_in a2{};
+              a2.sin_family = AF_INET;
+              a2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+              a2.sin_port = 0;
+              socklen_t a2len = sizeof(a2);
+              if (::bind(srv2, reinterpret_cast<sockaddr*>(&a2), sizeof(a2)) == 0 &&
+                  ::getsockname(srv2, reinterpret_cast<sockaddr*>(&a2), &a2len) == 0 &&
+                  ::listen(srv2, 16) == 0) {
+                const uint16_t port2 = ntohs(a2.sin_port);
+                std::atomic<bool> stop2{false};
+                std::thread th2([&]() {
+                  while (!stop2.load(std::memory_order_acquire)) {
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(srv2, &rfds);
+                    timeval tv{0, 50000};
+                    if (::select(static_cast<int>(srv2) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                    SockT cs = ::accept(srv2, nullptr, nullptr);
+                    if (cs == kInvalid) continue;
+                    char rb[2048]{};
+                    const int rn = static_cast<int>(::recv(cs, rb, sizeof(rb) - 1, 0));
+                    std::string rs(rb, rn > 0 ? static_cast<size_t>(rn) : 0u);
+                    std::string body;
+                    if (rs.find("/revision/main") != std::string::npos) {
+                      body = "{\"sha\":\"" + sha_b + "\"}";
+                    } else if (rs.find("/tree/" + sha_b) != std::string::npos) {
+                      body = "[{\"type\":\"file\",\"path\":\"m-Q4_K_M.gguf\",\"size\":" +
+                             std::to_string(blob_content.size()) +
+                             ",\"lfs\":{\"oid\":\"" + blob_sha + "\",\"size\":" +
+                             std::to_string(blob_content.size()) + "}}]";
+                    } else {
+                      body = "[]";
+                    }
+                    const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                    (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                    close_sock(cs);
+                  }
+                });
+                axd::cli::PullOptions popts_r3;
+                popts_r3.cache_dir = r3_cache;
+                popts_r3.api_base = "http://127.0.0.1:" + std::to_string(port2);
+                popts_r3.quiet = true;
+                const auto p_ref = axd::cli::pull_hf_model("hf:org/refresh@main", popts_r3);
+                stop2.store(true, std::memory_order_release);
+                th2.join();
+                std::string rev_line1;
+                { std::ifstream rf(r3_repo / "m-Q4_K_M.gguf.vx_rev"); std::getline(rf, rev_line1); }
+                AXD_EXPECT(p_ref.ok && rev_line1.find(sha_b + "|" + blob_sha) == 0,
+                           "R3 P1-7: verified SHA cache hit refreshes .vx_rev commit SHA from SHA_A to SHA_B atomically");
+              }
+              close_sock(srv2);
+            }
           }
-          close_sock(srv);
+          if (srv != kInvalid) close_sock(srv);
         }
       }
 
@@ -3086,19 +3168,119 @@ void test_v040_usability_suite() {
                          out_arr->arr[2].find("id")->as_string() == "msg_resp_live_il_1" &&
                          sse_wire.find("\"text\":\"Hello AfterTool\"") == std::string::npos,
                      "R2 P1-6: live MuseOutputStreamParser->dispatch_muse_chunk_inline->ResponsesSseFormatter emits Text A -> Tool -> Text B inline");
+
+          // R3 P1-6 (Real derivation): parallel_tool_calls=false with ample max_output_tokens=2048 MUST derive
+          // hit_max_tokens=false and emit event: response.completed (NEVER response.incomplete / max_output_tokens)!
+          {
+            axd::server::MuseOutputStreamParser mp_single(
+                mtok, 0, 1, 2, axd::server::MuseInitialChannel::User, "", {wtool}, true,
+                axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/false);
+            axd::server::StopSequenceFilter sf_s({});
+            axd::server::CanonicalChatResult cres_s;
+            axd::server::ResponsesSseFormatter fmt_s("resp_single_tc", "m", 206);
+            std::string sse_s;
+            bool stopped_single = false;
+            bool stopped_cb = false;
+            int n_gen = 0;
+            auto ep_s = [&](std::string_view c_d, std::string_view r_d) -> bool {
+              if (!r_d.empty()) { cres_s.reasoning.append(r_d); sse_s += fmt_s.emit_reasoning_delta(r_d); }
+              if (!c_d.empty()) { cres_s.content.append(c_d); sse_s += fmt_s.emit_text_delta(c_d); }
+              return true;
+            };
+            auto et_s = [&](const axd::server::ToolCall& tc) -> bool {
+              sse_s += fmt_s.emit_tool_call(tc);
+              return true;
+            };
+            for (int32_t tid : {3, 4, 5, 6, 7}) {
+              ++n_gen;
+              axd::server::MuseParsedChunk ch;
+              mp_single.push_token(tid, ch);
+              if (!axd::server::dispatch_muse_chunk_inline(ch, sf_s, false, cres_s, ep_s, et_s, false, &stopped_single)) {
+                stopped_cb = true;
+                break;
+              }
+            }
+            axd::server::finalize_canonical_stop_reason(
+                cres_s, n_gen, /*max_new_tokens=*/2048, /*hit_stop_token=*/false, sf_s.hit_stop(),
+                stopped_single, stopped_cb);
+            sse_s += fmt_s.emit_completed(cres_s);
+            AXD_EXPECT(stopped_single && stopped_cb && !cres_s.hit_max_tokens &&
+                           cres_s.finish_reason == "tool_calls" &&
+                           sse_s.find("event: response.completed\n") != std::string::npos &&
+                           sse_s.find("event: response.incomplete\n") == std::string::npos,
+                       "R3 P1-6: normal single tool call under parallel_tool_calls=false emits response.completed (NOT max_output_tokens)");
+
+            // Contrast: hitting max_new_tokens=5 after tool call (no clean stop) MUST derive hit_max_tokens=true -> response.incomplete!
+            axd::server::CanonicalChatResult cres_lim;
+            cres_lim.tool_calls = {axd::server::ToolCall{"c1", "get_weather", R"({"city":"Seoul"})"}};
+            axd::server::finalize_canonical_stop_reason(
+                cres_lim, /*generated_tokens=*/5, /*max_new_tokens=*/5, /*hit_stop_token=*/false,
+                /*hit_stop_sequence=*/false, /*stopped_on_single_tool=*/false, /*stopped_by_callback=*/false);
+            axd::server::ResponsesSseFormatter fmt_lim("resp_lim_tc", "m", 207);
+            (void)fmt_lim.emit_tool_call(cres_lim.tool_calls[0]);
+            const std::string sse_lim = fmt_lim.emit_completed(cres_lim);
+            AXD_EXPECT(cres_lim.hit_max_tokens && cres_lim.finish_reason == "tool_calls" &&
+                           sse_lim.find("event: response.incomplete\n") != std::string::npos &&
+                           sse_lim.find("\"reason\":\"max_output_tokens\"") != std::string::npos,
+                       "R3 P1-6: genuine token-limit exhaustion after tool call derives hit_max_tokens=true -> response.incomplete");
+          }
         }
 
-        // P1-10 + R2 P0-2/P1-1: Dense WebUI includes conflict-safe merge, full legacy migration, and literal "default" auto-load
+        // R3 P0-3: Secondary exception inside fatal worker cleanup MUST NOT escape to std::terminate(),
+        // MUST still complete handles, and stop()/concurrent join MUST reclaim worker thread cleanly!
+        {
+          std::mutex join_mu;
+          std::atomic<bool> stop_flag{false};
+          std::atomic<bool> handle_completed{false};
+          std::string handle_err;
+          std::thread worker([&]() {
+            std::string fatal_msg;
+            try {
+              throw std::runtime_error("primary CUDA illegal memory access");
+            } catch (const std::exception& e) {
+              fatal_msg = e.what();
+            }
+            if (!fatal_msg.empty()) {
+              stop_flag.store(true, std::memory_order_release);
+              // Secondary exception thrown during GPU slot/DFlash stream sync cleanup!
+              axd::spec::isolate_cleanup_step([&]() {
+                throw std::runtime_error("secondary CUDA sync_stream failure during fatal cleanup");
+              });
+              axd::spec::isolate_cleanup_step([&]() {
+                handle_err = fatal_msg;
+                handle_completed.store(true, std::memory_order_release);
+              });
+            }
+          });
+          while (!stop_flag.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+          // Concurrent stop/reclaim even though stop_flag is already true (previously skipped join -> std::terminate!)
+          std::thread j1([&]() { axd::spec::reclaim_worker_thread_once(join_mu, worker); });
+          std::thread j2([&]() { axd::spec::reclaim_worker_thread_once(join_mu, worker); });
+          j1.join();
+          j2.join();
+          AXD_EXPECT(!worker.joinable() && handle_completed.load() &&
+                         handle_err.find("primary CUDA") != std::string::npos,
+                     "R3 P0-3: secondary cleanup exception isolated, handle completed, and worker reclaimed without std::terminate()");
+        }
+
+        // P1-10 + R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5: Dense WebUI includes Web Lock serialization, tombstones, safe max_tokens, non-destructive Regen
         const std::string& html = axd::server::webui_playground_html();
         AXD_EXPECT(html.find("loadedModels") != std::string::npos &&
                        html.find("needsLoad") != std::string::npos &&
                        html.find("cx_chat_migrated_v2") != std::string::npos &&
-                       html.find("migrateLegacyIfNeeded") != std::string::npos &&
-                       html.find("mergeTwoChats") != std::string::npos &&
-                       html.find("mergeMessagesById") != std::string::npos &&
-                       html.find("turnBaseRev") != std::string::npos &&
+                       html.find("withStorageLock") != std::string::npos &&
+                       html.find("navigator.locks") != std::string::npos &&
+                       html.find("deletedMsgIds") != std::string::npos &&
+                       html.find("parentUserMsgId") != std::string::npos &&
+                       html.find("sameChatContent") != std::string::npos &&
+                       html.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
+                       html.find("parsedMaxTok >= 1") != std::string::npos &&
+                       html.find("replaceMsgId") != std::string::npos &&
+                       html.find("cm.text.length > ex.text.length") == std::string::npos &&
                        html.find("chosenModel !== \"default\"") == std::string::npos,
-                   "R2 P0-2/P1-1: Dense WebUI includes conflict-safe per-message merge, atomic legacy migration, and non-skipping auto-load");
+                   "R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5: Dense WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen, and zero text-length heuristic");
       }
 
       fs::remove_all(p0dir, ec);

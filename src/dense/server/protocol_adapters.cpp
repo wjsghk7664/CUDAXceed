@@ -1059,7 +1059,8 @@ bool dispatch_muse_chunk_inline(
     CanonicalChatResult& out_res,
     const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& emit_pair,
     const std::function<bool(const ToolCall&)>& emit_tool_call,
-    bool is_final_flush) {
+    bool is_final_flush,
+    bool* stopped_on_single_tool_out) {
   if (!ch.reasoning_delta.empty() && !emit_pair("", ch.reasoning_delta)) return false;
   if (!ch.content_delta.empty()) {
     std::string safe;
@@ -1077,9 +1078,32 @@ bool dispatch_muse_chunk_inline(
       out_res.tool_calls.push_back(std::move(tc));
       if (emit_tool_call && !emit_tool_call(out_res.tool_calls.back())) return false;
     }
-    if (!parallel_tool_calls && !out_res.tool_calls.empty() && !is_final_flush) return false;
+    if (!parallel_tool_calls && !out_res.tool_calls.empty() && !is_final_flush) {
+      if (stopped_on_single_tool_out) *stopped_on_single_tool_out = true;
+      return false;
+    }
   }
   return true;
+}
+
+void finalize_canonical_stop_reason(CanonicalChatResult& out_res,
+                                    int generated_tokens,
+                                    int max_new_tokens,
+                                    bool hit_stop_token,
+                                    bool hit_stop_sequence,
+                                    bool stopped_on_single_tool,
+                                    bool stopped_by_callback) {
+  const bool clean_stop = hit_stop_token || hit_stop_sequence || stopped_on_single_tool;
+  const bool reached_token_or_ctx_limit =
+      !clean_stop && (!stopped_by_callback || (max_new_tokens > 0 && generated_tokens >= max_new_tokens));
+  out_res.hit_max_tokens = reached_token_or_ctx_limit;
+  if (!out_res.tool_calls.empty()) {
+    out_res.finish_reason = "tool_calls";
+  } else if (reached_token_or_ctx_limit) {
+    out_res.finish_reason = "length";
+  } else {
+    out_res.finish_reason = "stop";
+  }
 }
 
 // ============================================================================

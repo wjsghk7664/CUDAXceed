@@ -213,7 +213,18 @@ bool dispatch_muse_chunk_inline(
     CanonicalChatResult& out_res,
     const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& emit_pair,
     const std::function<bool(const ToolCall&)>& emit_tool_call,
-    bool is_final_flush = false);
+    bool is_final_flush = false,
+    bool* stopped_on_single_tool_out = nullptr);
+
+// Derives canonical `hit_max_tokens` and `finish_reason`, distinguishing genuine token/context
+// limit exhaustion from clean EOS, stop-sequence, and single-tool (`parallel_tool_calls=false`) stops!
+void finalize_canonical_stop_reason(CanonicalChatResult& out_res,
+                                    int generated_tokens,
+                                    int max_new_tokens,
+                                    bool hit_stop_token,
+                                    bool hit_stop_sequence,
+                                    bool stopped_on_single_tool,
+                                    bool stopped_by_callback);
 
 std::string iso8601_utc_now();
 
