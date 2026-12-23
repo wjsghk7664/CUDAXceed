@@ -19,6 +19,7 @@
 
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/cpu_fitq1_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
@@ -938,6 +939,7 @@ class Fitq1EngineBackend final : public EngineBackend {
           std::vector<float> inv_l;
           model::compute_rope_inv_freq(ls, ls.rope_llama3_orig_ctx + 1, inv_l, rt.rope_mscale_long);
           rt.d_rope_inv_freq_long = upload_fp32_vec(inv_l);
+          has_long_rope_ = true;
         } else {
           rt.rope_mscale_long = rt.rope_mscale_short;
         }
@@ -1595,7 +1597,9 @@ class Fitq1EngineBackend final : public EngineBackend {
   int max_slots() const override { return max_slots_; }
   int max_logit_rows() const override { return logit_row_cap_; }
   int max_batch_tokens() const override { return max_batch_; }
-  bool supports_batched_prefill() const override { return max_slots_ > 1; }
+  bool supports_batched_prefill() const override {
+    return max_slots_ > 1 && stage_.is_first && stage_.is_last && !kv_fp4_ && !has_long_rope_;
+  }
 
   void reset_slot_kv(int slot_id) override {
     validate_slot(slot_id);
@@ -1852,6 +1856,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   SharedHeadView shared_output_head() const override {
     SharedHeadView v;
+    v.device = cfg_.device;
     v.d_weight = head_.is_plain8 ? head_.d_u8 : reinterpret_cast<const uint8_t*>(head_.d_streams);
     v.n_vocab = spec_.n_vocab;
     v.n_embd = spec_.n_embd;
@@ -2044,7 +2049,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                                 chunk_start_pos + sub, n_sub);
         }
       }
-      if (is_last) {
+      if (is_last && stage_.is_last) {
         AXD_F1_CK(cudaMemcpyAsync(&next_tok, d_argmax_, sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, compute_stream_));
         if (last_logits_out) {
@@ -2065,17 +2070,6 @@ class Fitq1EngineBackend final : public EngineBackend {
                     int32_t* argmax_out,
                     bool keep_device_logits) override {
     if (slices.empty()) return 0;
-    if (slices.size() == 1 || max_slots_ <= 1) {
-      int n_fin = 0;
-      for (size_t i = 0; i < slices.size(); ++i) {
-        const auto& sl = slices[i];
-        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
-                                         keep_device_logits && sl.compute_logits);
-        if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
-        if (sl.compute_logits) ++n_fin;
-      }
-      return n_fin;
-    }
 
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int n_seqs = static_cast<int>(slices.size());
@@ -2107,11 +2101,50 @@ class Fitq1EngineBackend final : public EngineBackend {
       max_prefix_len = std::max(max_prefix_len, cur_seq);
       if (sl.compute_logits) ++n_finished;
     }
-    if (total_m > max_batch_) {
-      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
-    }
     if (stage_.is_last && keep_device_logits && n_finished > logit_row_cap_) {
       vx::fail("Fitq1EngineBackend::prefill_batch: n_finished {} > logit_row_cap {}", n_finished, logit_row_cap_);
+    }
+
+    if (slices.size() == 1 || !supports_batched_prefill()) {
+      if (argmax_out) {
+        for (int s = 0; s < n_seqs; ++s) argmax_out[s] = 0;
+      }
+      if (!keep_device_logits || n_finished == 0 || !stage_.is_last) {
+        for (int s = 0; s < n_seqs; ++s) {
+          const auto& sl = slices[static_cast<size_t>(s)];
+          const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, false);
+          if (argmax_out && sl.compute_logits) argmax_out[s] = tok;
+        }
+        return n_finished;
+      }
+      std::vector<int> fin_indices;
+      fin_indices.reserve(static_cast<size_t>(n_finished));
+      for (int s = 0; s < n_seqs; ++s) {
+        if (slices[static_cast<size_t>(s)].compute_logits) {
+          fin_indices.push_back(s);
+        } else {
+          (void)prefill_slot(slices[static_cast<size_t>(s)].slot_id,
+                             slices[static_cast<size_t>(s)].tokens, nullptr, {}, false);
+        }
+      }
+      const size_t row_bytes = static_cast<size_t>(spec_.n_vocab) * sizeof(float);
+      for (int k = n_finished - 1; k >= 0; --k) {
+        const int s = fin_indices[static_cast<size_t>(k)];
+        const auto& sl = slices[static_cast<size_t>(s)];
+        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, true);
+        if (argmax_out) argmax_out[s] = tok;
+        if (k > 0) {
+          AXD_F1_CK(cudaMemcpyAsync(
+              d_logits_ + static_cast<size_t>(k) * static_cast<size_t>(spec_.n_vocab),
+              d_logits_, row_bytes, cudaMemcpyDeviceToDevice, compute_stream_));
+          AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+        }
+      }
+      return n_finished;
+    }
+
+    if (total_m > max_batch_) {
+      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -2600,6 +2633,32 @@ class Fitq1EngineBackend final : public EngineBackend {
         compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab,
         eff_mult, eff_cap, temperature, min_p, row_max, row_Z,
         dsub, u_rand, out_tok, row_mask, mask_words));
+    return out_tok;
+  }
+
+  bool supports_gpu_dense_residual(int draft_device) const override {
+    return stage_.is_last && (cfg_.device == draft_device);
+  }
+
+  int32_t sample_gpu_dense_residual_row(int row, const float* d_draft_row,
+                                        float draft_mult, float draft_softcap,
+                                        float draft_row_max, double draft_row_Z,
+                                        float temperature, float min_p,
+                                        float target_row_max, double target_row_Z,
+                                        double u_rand,
+                                        const uint64_t* row_mask, int mask_words) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (row < 0 || row >= logit_row_cap_) {
+      vx::fail("Fitq1EngineBackend::sample_gpu_dense_residual_row: invalid row={} (cap={})", row, logit_row_cap_);
+    }
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    int32_t out_tok = 0;
+    AXD_F1_CK(kern::gpu::gpu_sample_dense_residual_row(
+        compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab,
+        eff_mult, eff_cap, d_draft_row, draft_mult, draft_softcap,
+        temperature, min_p, target_row_max, target_row_Z, draft_row_max, draft_row_Z,
+        u_rand, out_tok, row_mask, mask_words));
     return out_tok;
   }
 
@@ -3974,28 +4033,30 @@ class Fitq1EngineBackend final : public EngineBackend {
         }
         // seen == 1: capture graph cleanly after warmup has initialized all Split-K scratch & SMEM attributes!
         cudaGraph_t graph = nullptr;
-        const cudaError_t cap_beg = cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal);
-        if (cap_beg == cudaSuccess) {
-          run_full_vram_body_kernels(M, prefix_before,
-                                     h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
-                                     last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
-                                     batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
-                                     batch_args);
-          const cudaError_t cap_end = cudaStreamEndCapture(compute_stream_, &graph);
-          if (cap_end == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            (void)cudaGraphDestroy(graph);
-            if (inst_err == cudaSuccess && exec != nullptr) {
-              ent->exec = exec;
-              ent->seen = 2;
-              AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
-              stats_.last_step_cpu_ms = 0.0;
-              stats_.last_step_xwait_ms = 0.0;
-              return;
+        {
+          vx::gpu::ScopedStreamCapture cap(compute_stream_);
+          if (cap.active) {
+            run_full_vram_body_kernels(M, prefix_before,
+                                       h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+                                       last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
+                                       batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
+                                       batch_args);
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+              (void)cudaGraphDestroy(graph);
+              if (inst_err == cudaSuccess && exec != nullptr) {
+                ent->exec = exec;
+                ent->seen = 2;
+                AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
+                stats_.last_step_cpu_ms = 0.0;
+                stats_.last_step_xwait_ms = 0.0;
+                return;
+              }
+            } else if (graph != nullptr) {
+              (void)cudaGraphDestroy(graph);
             }
-          } else if (graph != nullptr) {
-            (void)cudaGraphDestroy(graph);
           }
         }
         (void)cudaGetLastError();
@@ -4747,6 +4808,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   int uniform_swa_ring_cap_ = 0;
   int uniform_swa_slot_stride_ = 0;
   int uniform_glob_slot_stride_ = 0;
+  bool has_long_rope_ = false;
   int logit_row_cap_ = kMaxSpecWindow;
   std::vector<int> slot_seq_len_;
   std::vector<int> slot_max_seq_;

@@ -382,8 +382,20 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 #endif
 
 void print_usage() {
+#ifdef CX_BRAND_NAME
+  const char* brand = CX_BRAND_NAME;
+#else
+  const char* brand = "AmpereXceed-Dense";
+#endif
+#ifdef VX_VERSION_STR
+  const char* ver = VX_VERSION_STR;
+#else
+  const char* ver = "0.7.0";
+#endif
   std::printf(
-      "CUDAXceed Dense Engine (`vx dense` v0.4.0) - Universal Dense LLM Engine (FITQ 1.0/128, GGUF, 3-Way Hybrid Offload, Multi-GPU, DFlash-2, Vision, LoRA)\n"
+      "%s (v%s) - Adaptive Full-VRAM + 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + NVFP4/FP8/VTQ/FITQ + DFlash-2 + Vision + LoRA Engine\n",
+      brand, ver);
+  std::printf(
       "\n"
       "Quick Start:\n"
       "  vx dense pull hf:org/repo[:quant]           Download & SHA-256 verify a model bundle into local cache\n"
@@ -2951,7 +2963,17 @@ int cmd_chat(int argc, char** argv) {
   double total_gen_ms = 0.0;
 
   std::printf("\n================================================================================\n");
-  std::printf(" AmpereXceed-Dense Interactive Chat REPL (`axd chat` v0.7.0)\n");
+#ifdef CX_BRAND_NAME
+  const char* chat_brand = CX_BRAND_NAME;
+#else
+  const char* chat_brand = "AmpereXceed-Dense";
+#endif
+#ifdef VX_VERSION_STR
+  const char* chat_ver = VX_VERSION_STR;
+#else
+  const char* chat_ver = "0.7.0";
+#endif
+  std::printf(" %s Interactive Chat REPL (v%s)\n", chat_brand, chat_ver);
   std::printf(" Model: %s | ctx=%d | kv=%s | temp=%.2f | commands: /clear /system /temp /max-tokens /reasoning /stats /save /exit\n",
               model_spec.name.c_str(), max_ctx, kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16"), temperature);
   std::printf("================================================================================\n");
