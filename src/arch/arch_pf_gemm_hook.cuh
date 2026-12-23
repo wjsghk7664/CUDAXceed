@@ -11,6 +11,9 @@
 #if defined(CX_ARCH_PACK_VOLTA)
 #include "volta/arch_pf_gemm_hook.cuh"
 #endif
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "blackwell/arch_pf_gemm_hook.cuh"
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
 #include "ampere/arch_pf_gemm_hook.cuh"
 #endif
@@ -22,6 +25,11 @@ inline bool try_launch_pf_ggml(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t
 #if defined(CX_ARCH_PACK_VOLTA)
   if (cc == 700 || cc == 70) {
     return volta_pf::try_launch_pf_ggml<T, HILO, L4>(a, grid, s, cc);
+  }
+#endif
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (cc == 120 || cc == 121 || cc == 1200 || cc == 1210) {
+    if (blackwell_pf::try_launch_pf_ggml<T, HILO, L4>(a, grid, s, cc)) return true;
   }
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
@@ -87,6 +95,11 @@ inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t 
     return volta_pf::try_launch_pf_vtq<VTYPE, HILO>(a, grid, s, cc);
   }
 #endif
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (cc == 120 || cc == 121 || cc == 1200 || cc == 1210) {
+    if (blackwell_pf::try_launch_pf_vtq<VTYPE, HILO>(a, grid, s, cc)) return true;
+  }
+#endif
   (void)a; (void)grid; (void)s; (void)cc;
   return false;
 }
@@ -104,6 +117,11 @@ inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t sla
 }
 
 inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (cc == 120 || cc == 121 || cc == 1200 || cc == 1210) {
+    if (blackwell_pf::try_launch_pf_kcheck_t64(type, a, grid, s, cc)) return true;
+  }
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (cc >= 800 || (cc >= 80 && cc < 200)) {
     return ampere_pf::try_launch_pf_kcheck_t64(type, a, grid, s, cc);
