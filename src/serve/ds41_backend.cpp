@@ -1,7 +1,26 @@
 #include "serve/ds41_backend.h"
 
-#include "arch/execution_tier.h"
 #include "core/error.h"
+
+#if !defined(__linux__) || !defined(__x86_64__)
+
+namespace vx::serve {
+
+std::unique_ptr<Backend> make_ds41_backend(
+    const std::string& model_path,
+    const std::vector<int32_t>& eos_tokens,
+    const std::map<std::string, std::string>& opt,
+    std::string& notes) {
+  (void)model_path;
+  (void)eos_tokens;
+  (void)opt;
+  (void)notes;
+  fail("DeepSeek-V4.1 Volta (sm_70) GPU backend requires Linux x86_64");
+}
+
+}  // namespace vx::serve
+
+#else
 
 #include <cuda_runtime.h>
 
@@ -19,14 +38,32 @@
 #include <optional>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 
 #define STBI_NO_STDIO
+#define STB_IMAGE_IMPLEMENTATION
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#endif
+#endif
 #include "stb/stb_image.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include "core/parse_util.h"
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_engine.h"
 #include "ds41/ds41_gpu_sampler.cuh"
+#include "ds41/ds41_plan.h"
 #include "ds41/ds41_remote_aux.h"
 #include "ds41/vxds_format.h"
 #include "gguf/gguf.h"
@@ -494,21 +531,7 @@ std::vector<int> select_ds41_gpus(const Opt& o) {
 }
 
 fs::path discover_default_popularity_asset() {
-  std::error_code ec;
-  const fs::path rel("assets/deepseek_v41_popularity_L0_39.bin");
-  if (fs::is_regular_file(rel, ec)) return rel;
-  const fs::path exe = fs::path(vx::platform::executable_dir()) / "vx";
-  if (!exe.parent_path().empty()) {
-    const fs::path dir = exe.parent_path();
-    for (const fs::path& cand : {
-             dir / "assets/deepseek_v41_popularity_L0_39.bin",
-             dir.parent_path() / "assets/deepseek_v41_popularity_L0_39.bin",
-             dir.parent_path() / "share/cudaxceed/assets/deepseek_v41_popularity_L0_39.bin",
-             dir.parent_path() / "share/voltaxceed/assets/deepseek_v41_popularity_L0_39.bin"}) {
-      if (fs::is_regular_file(cand, ec)) return cand;
-    }
-  }
-  return {};
+  return ds41::find_bundled_asset({}, "VXDS_POPULARITY", "deepseek_v41_popularity_L0_39.bin");
 }
 
 // 0-ms lossless online longest-suffix speculative extender when DSpark emits a linear chain or is disabled.
@@ -594,6 +617,40 @@ class Ds41Backend final : public Backend {
               const Opt& opt,
               std::string& notes) {
     Opt eff_opt = opt;
+    if (has_opt(eff_opt, "kv")) {
+      const std::string kv_raw = get_opt(eff_opt, "kv");
+      if (!kv_mode_is_auto(kv_raw)) {
+        const std::optional<KvMode> parsed = parse_kv_mode(kv_raw);
+        if (!parsed.has_value()) {
+          fail("--kv '{}': expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_raw);
+        }
+        if (!kv_option_allowed_for_ds41(kv_raw)) {
+          fail("deepseek_v41: unsupported --kv '{}' (DeepSeek-V4.1 uses native CSA2 FP16/FP4 KV; omit --kv or pass --kv auto|f16)", kv_raw);
+        }
+      }
+    }
+    if (has_opt(eff_opt, "lora") && !trim_ws(get_opt(eff_opt, "lora")).empty()) {
+      fail("deepseek_v41: --lora is not yet supported for DeepSeek-V4.1");
+    }
+    if (has_opt(eff_opt, "slots") || has_opt(eff_opt, "max-slots") || has_opt(eff_opt, "requests")) {
+      int req_slots = -1;
+      auto merge_slot_opt = [&](const char* key, const char* flag_name) {
+        if (!has_opt(eff_opt, key)) return;
+        const int v = cli::parse_strict_int(get_opt(eff_opt, key), flag_name);
+        if (req_slots >= 0 && v != req_slots) {
+          fail("deepseek_v41: conflicting slot flags ({} vs {}={})", req_slots, flag_name, v);
+        }
+        req_slots = v;
+      };
+      merge_slot_opt("slots", "--slots");
+      merge_slot_opt("max-slots", "--max-slots");
+      merge_slot_opt("requests", "--requests");
+      std::string serr;
+      if (!ds41::ds41_validate_slots(req_slots, &serr)) {
+        fail("{}", serr);
+      }
+      max_slots_ = req_slots;
+    }
     if (!has_opt(eff_opt, "mode")) {
       if (const char* em = std::getenv("VX_MODE"); em && *em) {
         eff_opt["mode"] = em;
@@ -606,9 +663,11 @@ class Ds41Backend final : public Backend {
     strict_lossless_ = strict_mode || (get_opt(eff_opt, "no-relax", "0") != "0") || sel_.has_disable("relax");
     adaptive_relax_on_ = !strict_lossless_ && spec::env_adaptive_relax_enabled();
 
+    const auto env_dr = platform::env_utf8("VX_DRAFTER");
     const bool drafter_disabled =
         (get_opt(eff_opt, "no-drafter", "0") != "0") ||
-        (has_opt(eff_opt, "drafter") && is_drafter_disabled_str(get_opt(eff_opt, "drafter")));
+        (has_opt(eff_opt, "drafter") && is_drafter_disabled_str(get_opt(eff_opt, "drafter"))) ||
+        (!has_opt(eff_opt, "drafter") && env_dr && is_drafter_disabled_str(*env_dr));
     std::string explicit_drafter;
     if (!drafter_disabled && has_opt(eff_opt, "drafter")) {
       const std::string dr = trim_ws(get_opt(eff_opt, "drafter"));
@@ -618,9 +677,18 @@ class Ds41Backend final : public Backend {
       }
     }
     // Only load VisionEngine (~1.2 GB on GPU 0, ~85 hot routed experts) when explicitly requested via
-    // --vision / VX_DS41_VISION=1 / VXDS_VISION=1.
+    // --vision / VX_DS41_VISION=1 / VXDS_VISION=1, unless disabled via --no-vision / mmproj=off / VX_MMPROJ=off.
     bool want_vision = false;
-    if (has_opt(eff_opt, "vision")) {
+    std::string mm_opt = get_opt(eff_opt, "mmproj", "");
+    if (mm_opt.empty()) {
+      if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) mm_opt = *env_mm;
+    }
+    const std::string mm_lo = to_lower_ascii(mm_opt);
+    const bool vis_force_off =
+        has_opt(eff_opt, "no-vision") || mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false";
+    if (vis_force_off) {
+      want_vision = false;
+    } else if (has_opt(eff_opt, "vision")) {
       want_vision = (get_opt(eff_opt, "vision", "0") != "0");
     } else if (const auto b = ds41::parse_env_bool("VX_DS41_VISION"); b.has_value()) {
       want_vision = *b;
@@ -654,7 +722,9 @@ class Ds41Backend final : public Backend {
     const std::string raw_ctx = has_opt(eff_opt, "ctx")
                                     ? get_opt(eff_opt, "ctx")
                                     : (has_opt(eff_opt, "max-context") ? get_opt(eff_opt, "max-context") : std::string());
-    const bool ctx_is_auto = raw_ctx.empty() || raw_ctx == "auto" || raw_ctx == "AUTO" || get_opt(eff_opt, "ctx-auto", "0") == "1";
+    const std::string raw_ctx_lo = to_lower_ascii(raw_ctx);
+    const bool has_numeric_ctx = !raw_ctx.empty() && raw_ctx_lo != "auto";
+    const bool ctx_is_auto = !has_numeric_ctx && (raw_ctx.empty() || raw_ctx_lo == "auto" || get_opt(eff_opt, "ctx-auto", "0") == "1");
     const int req_ctx = ctx_is_auto ? 8192 : cli::parse_strict_int(raw_ctx, "--ctx");
     if (req_ctx < 64 || req_ctx > ds41::Config::kMaxPosEmbed) {
       fail("deepseek_v41: --ctx {} outside [64, {}]", req_ctx, ds41::Config::kMaxPosEmbed);
@@ -692,6 +762,11 @@ class Ds41Backend final : public Backend {
     } else if (const char* eap = std::getenv("VXDS_AUX_PEER"); eap && *eap) {
       pcfg.aux_peer = trim_ws(eap);
     }
+    if (has_opt(eff_opt, "pp-peer")) {
+      pcfg.pp_peer = trim_ws(get_opt(eff_opt, "pp-peer"));
+    } else if (const char* epp = std::getenv("VXDS_PP_PEER"); epp && *epp) {
+      pcfg.pp_peer = trim_ws(epp);
+    }
     pcfg.pin_host_ram = true;
 
     const Ds41ResolvedPolicy pol = resolve_and_apply_ds41_policy(eff_opt, sel_, pcfg);
@@ -706,7 +781,6 @@ class Ds41Backend final : public Backend {
     if (const char* eb = std::getenv("VXDS_DSPARK_BLOCK")) {
       dspark_b_ = std::clamp(std::atoi(eb), 1, ds41::Config::kMaxDsparkBlock);
     }
-    cur_dspark_b_ = dspark_b_;
     if (const char* eab = std::getenv("VXDS_DSPARK_ADAPT_B")) {
       dspark_adapt_b_ = std::clamp(std::atoi(eab), 0, ds41::Config::kMaxDsparkBlock);
     }
@@ -729,6 +803,9 @@ class Ds41Backend final : public Backend {
     }
     if (const char* edg = std::getenv("VXDS_DSPARK_GREEDY_DRAFT"); edg && *edg) {
       dspark_greedy_draft_ = (std::atoi(edg) != 0);
+    }
+    if (const char* etp = std::getenv("VXDS_TREE_PRUNE"); etp && *etp) {
+      tree_prune_on_ = (std::atoi(etp) != 0);
     }
 
     // Language guard (--lang-guard off|auto|force|auto-ko-only|force-ko-only|auto-en|force-en|auto-latin|force-latin,
@@ -824,23 +901,13 @@ class Ds41Backend final : public Backend {
         }
       };
 
-      auto build_ds41_prose_table = [](const VocabData& vd) {
-        return spec::ProseTable::from_tokens(
-            vd.tokens.size(),
-            [&](size_t i) -> std::string_view { return vd.tokens[i]; },
-            [&](size_t i) -> bool {
-              return i < vd.types.size() &&
-                     (vd.types[i] == kTokControl || vd.types[i] == kTokUnused || vd.types[i] == kTokUnknown);
-            });
-      };
-
       if (lg_mode_ != spec::LangGuardMode::Off) {
         if (!bm_path.empty()) {
           lg_mask_ = spec::load_lang_guard_mask_file(platform::utf8_path(bm_path), ds41::Config::kVocabSize);
           VocabData vd;
           if (try_load_ds41_vocab(vd)) {
             resolve_image_token_id(vd);
-            prose_tab_ = build_ds41_prose_table(vd);
+            prose_tab_ = spec::ProseTable::from_vocab(vd.tokens, &vd.types);
             spec::LangGuardMask aux = spec::build_lang_guard_mask_from_tokens(vd.tokens, vd.types, -1, lg_profile);
             resize_mask_vocab(aux, ds41::Config::kVocabSize);
             lg_mask_.en_soft_bits = std::move(aux.en_soft_bits);
@@ -858,7 +925,7 @@ class Ds41Backend final : public Backend {
             fail("deepseek_v41: --lang-guard requires tokenizer.json or GGUF vocab (pass --tok-dir DIR or --ban-mask FILE)");
           }
           resolve_image_token_id(vd);
-          prose_tab_ = build_ds41_prose_table(vd);
+          prose_tab_ = spec::ProseTable::from_vocab(vd.tokens, &vd.types);
           lg_mask_ = spec::build_lang_guard_mask_from_tokens(vd.tokens, vd.types, -1, lg_profile);
           resize_mask_vocab(lg_mask_, ds41::Config::kVocabSize);
         }
@@ -870,7 +937,7 @@ class Ds41Backend final : public Backend {
         VocabData vd;
         if (try_load_ds41_vocab(vd)) {
           resolve_image_token_id(vd);
-          prose_tab_ = build_ds41_prose_table(vd);
+          prose_tab_ = spec::ProseTable::from_vocab(vd.tokens, &vd.types);
           lg_mask_ = spec::build_lang_guard_mask_from_tokens(vd.tokens, vd.types, -1, spec::LangGuardProfile::KoEn);
           resize_mask_vocab(lg_mask_, ds41::Config::kVocabSize);
         } else {
@@ -895,19 +962,8 @@ class Ds41Backend final : public Backend {
       }
     }
 
-    int cc_maj = 7, cc_min = 0;
-    if (!pcfg.gpu_ids.empty()) {
-      cudaDeviceProp prop{};
-      if (cudaGetDeviceProperties(&prop, pcfg.gpu_ids.front()) == cudaSuccess) {
-        cc_maj = prop.major;
-        cc_min = prop.minor;
-      }
-    }
-    const auto tier_st = vx::arch::query_model_support(vx::arch::ModelFamily::DeepSeekV41, cc_maj, cc_min);
     const char* fmt_tag = ds41::VxdsShard::source_format_name(pipeline_.source_format());
-    info_.name = std::format("gpu ds41 sm_{}{} [{}] ({}, {})",
-                             cc_maj, cc_min, tier_st.tier_slug, fmt_tag,
-                             ds41::VxdsShard::dtype_name(pipeline_.expert_dtype()));
+    info_.name = std::format("gpu ds41 sm_70 ({}, {})", fmt_tag, ds41::VxdsShard::dtype_name(pipeline_.expert_dtype()));
     info_.n_vocab = ds41::Config::kVocabSize;
     for (int32_t e : eos_tokens) {
       if (e >= 0 && e < info_.n_vocab && std::find(info_.eos.begin(), info_.eos.end(), e) == info_.eos.end()) {
@@ -917,11 +973,16 @@ class Ds41Backend final : public Backend {
     if (std::find(info_.eos.begin(), info_.eos.end(), ds41::Config::kEosTokenId) == info_.eos.end()) {
       info_.eos.push_back(ds41::Config::kEosTokenId);
     }
-    info_.max_slots = 1;
+    info_.max_slots = max_slots_;
     info_.max_context = max_ctx_;
     info_.max_rows = ds41::Config::kMaxSpecWindow;
     info_.prefill_rows = max_chunk_;
     info_.device_sampler = true;
+    info_.snapshots = true;
+    info_.radix_cache = true;
+    info_.snapshot_bytes = 6ULL << 20;
+    info_.kv_bytes_per_token = 3200ULL;
+    info_.kv_mode = KvMode::F16;
     info_.drafter = pipeline_.has_dspark();
     info_.drafter_path = pipeline_.has_dspark() ? rp.dspark_path.string() : std::string{};
     info_.auto_draft_nodes = pipeline_.has_dspark() ? 7 : ((!drafter_disabled && suffix_draft_on_) ? 5 : 0);
@@ -931,8 +992,9 @@ class Ds41Backend final : public Backend {
     // (`prompt_end_pos - pf_far_near`). Require exact full-prompt reuse only so neither partial prefixes nor parked
     // post-decode slots leak KV computed under a different prompt length.
     info_.exact_prompt_reuse_only = (pcfg.pf_far_topk > 0);
-    info_.has_vision = (pipeline_.vision() != nullptr && pipeline_.vision()->is_loaded());
-    if (info_.has_vision) {
+    info_.logprobs = false;
+    info_.vision = (pipeline_.vision() != nullptr && pipeline_.vision()->is_loaded());
+    if (info_.vision) {
       info_.image_token_id = image_token_id_;
       info_.image_placeholder = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
     }
@@ -965,10 +1027,13 @@ class Ds41Backend final : public Backend {
         adaptive_relax_on_ ? 1 : 0, gpu_sampler_enabled_ ? 1 : 0, grammar_jump_on_ ? 1 : 0);
     info_.expert_residency = pipeline_.vram_residency_ratio();
     info_.offloading = true;
+    slots_.resize(static_cast<size_t>(max_slots_));
+    for (auto& sl : slots_) {
+      sl.cur_dspark_b = dspark_b_;
+      sl.prose_state = spec::ProseState(prose_tab_);
+    }
 
-    const auto tier_note = vx::arch::query_model_support(vx::arch::ModelFamily::DeepSeekV41, cc_maj, cc_min);
-    const std::string tier_line = std::format("ds41 arch tier: {} ({})", tier_note.tier_slug, tier_note.summary);
-    notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + tier_line + "\n" + pol_line;
+    notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line;
   }
 
   const BackendInfo& info() const override { return info_; }
@@ -986,7 +1051,7 @@ class Ds41Backend final : public Backend {
     out_spans.clear();
     if (images.empty()) return true;
     ds41::VisionEngine* vis = pipeline_.vision();
-    if (!info_.has_vision || !vis || !vis->is_loaded()) {
+    if (!info_.vision || !vis || !vis->is_loaded()) {
       return fail_mm(400, "DeepSeek-V4.1 vision encoder is not loaded (start server with --vision)");
     }
     const int32_t img_tid = info_.image_token_id;
@@ -1126,34 +1191,57 @@ class Ds41Backend final : public Backend {
 
   int open() override {
     std::lock_guard lk(mu_);
-    if (slot_open_) return -1;
-    slot_open_ = true;
-    pos_ = 0;
-    cur_dspark_b_ = dspark_b_;
-    has_pending_tree_ = false;
-    need_initial_draft_ = false;
-    slot_lg_code_ = spec::encode_lang_guard_slot(lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty(), 0.0f);
-    adaptive_relax_.reset();
-    prose_state_ = spec::ProseState(prose_tab_);
-    first_decode_tok_ = true;
-    pipeline_.reset_kv();
-    suffix_.reset({});
-    return 0;
+    int free_slot = -1;
+    for (int i = 0; i < max_slots_; ++i) {
+      if (!slots_[static_cast<size_t>(i)].open) {
+        free_slot = i;
+        break;
+      }
+    }
+    if (free_slot < 0) return -1;
+    auto& sl = slots_[static_cast<size_t>(free_slot)];
+    sl.open = true;
+    sl.pos = 0;
+    sl.cur_dspark_b = dspark_b_;
+    sl.acc_ema = 4.5;
+    sl.acc_steps = 0;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = false;
+    sl.lg_code = spec::encode_lang_guard_slot(lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty(), 0.0f);
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    sl.suffix.reset({});
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+    sl.has_saved_kv = false;
+    sl.kv_invalidated = false;
+    if (active_hw_slot_ == free_slot) {
+      pipeline_.reset_kv();
+      active_hw_slot_ = -1;
+    }
+    return free_slot;
   }
 
   void close(int slot) override {
     std::lock_guard lk(mu_);
-    if (slot != 0 || !slot_open_) return;
-    slot_open_ = false;
-    pos_ = 0;
-    has_pending_tree_ = false;
-    need_initial_draft_ = false;
-    slot_lg_code_ = 0;
-    adaptive_relax_.reset();
-    prose_state_ = spec::ProseState(prose_tab_);
-    first_decode_tok_ = true;
-    pipeline_.reset_kv();
-    suffix_.reset({});
+    if (!valid_open_slot(slot)) return;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    sl.open = false;
+    sl.pos = 0;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = false;
+    sl.lg_code = 0;
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    sl.suffix.reset({});
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+    sl.has_saved_kv = false;
+    sl.kv_invalidated = false;
+    if (active_hw_slot_ == slot) {
+      pipeline_.reset_kv();
+      active_hw_slot_ = -1;
+    }
   }
 
   bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
@@ -1162,10 +1250,8 @@ class Ds41Backend final : public Backend {
                                     float ko_en_penalty_override = -1.f,
                                     bool ko_en_penalty_force = false) override {
     std::lock_guard lk(mu_);
-    if (slot != 0 || !slot_open_) {
-      slot_lg_code_ = 0;
-      return false;
-    }
+    if (!valid_open_slot(slot)) return false;
+    auto& sl = slots_[static_cast<size_t>(slot)];
     bool hard_on = false;
     if (lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty()) {
       hard_on = true;
@@ -1184,22 +1270,142 @@ class Ds41Backend final : public Backend {
         }
       }
     }
-    slot_lg_code_ = spec::encode_lang_guard_slot(hard_on, soft_pen);
+    sl.lg_code = spec::encode_lang_guard_slot(hard_on, soft_pen);
     // Scheduler::sample_first() invokes apply_first_token_lang_guard() once before the first decode step
-    // of EVERY request (including parked-slot hits where pos_ > 0); reset per-request adaptive state here.
-    cur_dspark_b_ = dspark_b_;
-    adaptive_relax_.reset();
-    prose_state_ = spec::ProseState(prose_tab_);
-    first_decode_tok_ = true;
-    if (slot_lg_code_ != 0 && !logits.empty()) {
-      spec::apply_lang_guard_logits(logits, lg_mask_, slot_lg_code_);
+    // of EVERY request (including parked-slot hits where sl.pos > 0); reset per-request adaptive state here.
+    sl.cur_dspark_b = dspark_b_;
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    if (sl.lg_code != 0 && !logits.empty()) {
+      spec::apply_lang_guard_logits(logits, lg_mask_, sl.lg_code);
     }
     return lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty();
   }
 
   int position(int slot) const override {
     std::lock_guard lk(mu_);
-    return (slot == 0 && slot_open_) ? pos_ : 0;
+    return valid_open_slot(slot) ? slots_[static_cast<size_t>(slot)].pos : 0;
+  }
+
+  SnapshotId snapshot(int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    SnapshotId id = -1;
+    {
+      std::lock_guard lk(mu_);
+      if (!valid_open_slot(slot)) return -1;
+      StoredSnap ss;
+      if (!capture_slot_snapshot_locked(slot, &ss, /*require_complete_for_reuse=*/true)) return -1;
+      id = next_snap_id_++;
+      snapshots_.emplace(id, std::move(ss));
+    }
+    const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard slk(stat_mu_);
+    st_.snapshots += 1;
+    st_.snapshot_ms += dt_ms;
+    return id;
+  }
+
+  bool restore(SnapshotId id, int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    {
+      std::lock_guard lk(mu_);
+      auto it = snapshots_.find(id);
+      if (it == snapshots_.end() || !valid_open_slot(slot)) return false;
+      ok = restore_slot_snapshot_locked(slot, it->second);
+    }
+    if (ok) {
+      const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::lock_guard slk(stat_mu_);
+      st_.restores += 1;
+      st_.restore_ms += dt_ms;
+    }
+    return ok;
+  }
+
+  void drop(SnapshotId id) override {
+    std::lock_guard lk(mu_);
+    snapshots_.erase(id);
+  }
+
+  int snapshot_position(SnapshotId id) const override {
+    std::lock_guard lk(mu_);
+    const auto it = snapshots_.find(id);
+    return (it == snapshots_.end()) ? -1 : it->second.pos;
+  }
+
+  PrefixId save_prefix(int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    PrefixId id = -1;
+    {
+      std::lock_guard lk(mu_);
+      if (!valid_open_slot(slot)) return -1;
+      StoredSnap ss;
+      if (!capture_slot_snapshot_locked(slot, &ss, /*require_complete_for_reuse=*/true)) return -1;
+      id = next_prefix_id_++;
+      prefixes_.emplace(id, std::move(ss));
+    }
+    const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::lock_guard slk(stat_mu_);
+    st_.snapshots += 1;
+    st_.snapshot_ms += dt_ms;
+    return id;
+  }
+
+  bool restore_prefix(PrefixId id, int slot) override {
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    {
+      std::lock_guard lk(mu_);
+      auto it = prefixes_.find(id);
+      if (it == prefixes_.end() || !valid_open_slot(slot)) return false;
+      ok = restore_slot_snapshot_locked(slot, it->second);
+    }
+    if (ok) {
+      const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::lock_guard slk(stat_mu_);
+      st_.restores += 1;
+      st_.restore_ms += dt_ms;
+    }
+    return ok;
+  }
+
+  void drop_prefix(PrefixId id) override {
+    std::lock_guard lk(mu_);
+    prefixes_.erase(id);
+  }
+
+  int prefix_position(PrefixId id) const override {
+    std::lock_guard lk(mu_);
+    const auto it = prefixes_.find(id);
+    return (it == prefixes_.end()) ? -1 : it->second.pos;
+  }
+
+  uint64_t prefix_host_bytes(PrefixId id = -1) const override {
+    std::lock_guard lk(mu_);
+    if (id >= 0) {
+      const auto it = prefixes_.find(id);
+      return (it == prefixes_.end()) ? 0ULL : it->second.bytes;
+    }
+    uint64_t tot = 0;
+    for (const auto& kv : prefixes_) tot += kv.second.bytes;
+    return tot;
+  }
+
+  uint64_t prefix_compat_hash() const override {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ULL;
+    };
+    for (unsigned char c : info_.name) mix(c);
+    mix(static_cast<uint64_t>(max_ctx_));
+    mix(static_cast<uint64_t>(pipeline_.actual_exact_head() ? 1 : 0));
+    mix(static_cast<uint64_t>(pipeline_.expert_dtype()));
+    mix(static_cast<uint64_t>(pipeline_.source_format()));
+    mix(static_cast<uint64_t>(info_.exact_prompt_reuse_only ? 1 : 0));
+    return h ? h : 1ULL;
   }
 
   void prefill(std::vector<PrefillItem>& items) override {
@@ -1209,13 +1415,17 @@ class Ds41Backend final : public Backend {
     {
       std::lock_guard lk(mu_);
       for (auto& it : items) {
-        if (it.slot != 0 || !slot_open_) {
+        if (!valid_open_slot(it.slot)) {
           fail_request(it.slot, "deepseek_v41: invalid slot {} in prefill", it.slot);
+        }
+        auto& sl = slots_[static_cast<size_t>(it.slot)];
+        if (sl.kv_invalidated) {
+          throw RequestError(it.slot, "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot", 500);
         }
         const int n = static_cast<int>(it.tokens.size());
         if (n <= 0) continue;
-        if (pos_ + n > max_ctx_) {
-          fail_request(it.slot, "deepseek_v41: prompt exceeds --ctx ({} + {} > {})", pos_, n, max_ctx_);
+        if (sl.pos + n > max_ctx_) {
+          fail_request(it.slot, "deepseek_v41: prompt exceeds --ctx ({} + {} > {})", sl.pos, n, max_ctx_);
         }
         for (int i = 0; i < n; ++i) {
           if (it.tokens[static_cast<size_t>(i)] < 0 || it.tokens[static_cast<size_t>(i)] >= ds41::Config::kVocabSize) {
@@ -1223,14 +1433,17 @@ class Ds41Backend final : public Backend {
                          it.tokens[static_cast<size_t>(i)], ds41::Config::kVocabSize);
           }
         }
-        if (pos_ == 0) {
+        ensure_hw_slot_locked(it.slot);
+        if (sl.pos == 0) {
           pipeline_.reset_kv();
-          suffix_.reset(it.tokens);
-          adaptive_relax_.reset();
-          prose_state_ = spec::ProseState(prose_tab_);
-          first_decode_tok_ = true;
+          sl.has_saved_kv = false;
+          sl.saved_kv = ds41::Ds41KvSnapshot{};
+          sl.suffix.reset(it.tokens);
+          sl.adaptive_relax.reset();
+          sl.prose_state = spec::ProseState(prose_tab_);
+          sl.first_decode_tok = true;
         } else {
-          for (int32_t tk : it.tokens) suffix_.push_accepted(tk);
+          for (int32_t tk : it.tokens) sl.suffix.push_accepted(tk);
         }
 
         ds41::SamplingParams samp {};
@@ -1239,7 +1452,7 @@ class Ds41Backend final : public Backend {
         samp.relax_r = 0.0f;
         samp.dspark_block = dspark_b_;
 
-        const int chunk_end_pos = pos_ + n;
+        const int chunk_end_pos = sl.pos + n;
         int prompt_end_pos = chunk_end_pos;
         if (it.prompt_tokens > 0) {
           const int total_end = static_cast<int>(
@@ -1247,7 +1460,7 @@ class Ds41Backend final : public Backend {
           prompt_end_pos = std::max(chunk_end_pos, total_end);
         }
         int done = 0;
-        const bool has_vision = (it.ds41_vision_spans != nullptr && !it.ds41_vision_spans->empty());
+        const bool has_vision = (it.vision_spans != nullptr && !it.vision_spans->empty());
         std::vector<uint8_t> chunk_img_mask;
         std::vector<uint16_t> chunk_vis_override;
         while (done < n) {
@@ -1259,7 +1472,7 @@ class Ds41Backend final : public Backend {
             const size_t chunk_abs_beg = it.chunk_start_pos + static_cast<size_t>(done);
             const size_t chunk_abs_end = chunk_abs_beg + static_cast<size_t>(chunk);
             bool overlaps = false;
-            for (const auto& sp : *it.ds41_vision_spans) {
+            for (const auto& sp : *it.vision_spans) {
               if (sp.len > 0 && sp.start < chunk_abs_end && (sp.start + sp.len) > chunk_abs_beg) {
                 overlaps = true;
                 break;
@@ -1269,7 +1482,7 @@ class Ds41Backend final : public Backend {
               constexpr size_t kDim = static_cast<size_t>(ds41::Config::kDim);
               chunk_img_mask.assign(static_cast<size_t>(chunk), 0u);
               chunk_vis_override.assign(static_cast<size_t>(chunk) * kDim, 0u);
-              for (const auto& sp : *it.ds41_vision_spans) {
+              for (const auto& sp : *it.vision_spans) {
                 if (sp.len == 0 || sp.start >= chunk_abs_end || (sp.start + sp.len) <= chunk_abs_beg) continue;
                 const size_t ov_beg = std::max(chunk_abs_beg, sp.start);
                 const size_t ov_end = std::min(chunk_abs_end, sp.start + sp.len);
@@ -1296,7 +1509,7 @@ class Ds41Backend final : public Backend {
           float dconf[ds41::Config::kMaxSpecWindow] = {};
           std::string ferr;
           if (!pipeline_.forward_single_node(
-                  it.tokens.data() + done, chunk, pos_,
+                  it.tokens.data() + done, chunk, sl.pos,
                   img_mask_ptr, vis_ovr_ptr,
                   /*is_prefill=*/true, /*run_dspark=*/false, samp,
                   /*in_tree=*/nullptr, &n_acc, acc, /*out_next_tree=*/nullptr, dconf,
@@ -1305,11 +1518,13 @@ class Ds41Backend final : public Backend {
                   /*host_verify_cb=*/nullptr, prompt_end_pos)) {
             throw_forward_error(it.slot, "prefill", ferr);
           }
-          pos_ += chunk;
+          sl.pos += chunk;
           done += chunk;
         }
-        has_pending_tree_ = false;
-        need_initial_draft_ = pipeline_.has_dspark();
+        sl.has_pending_tree = false;
+        sl.need_initial_draft = pipeline_.has_dspark();
+        sl.acc_ema = 4.5;
+        sl.acc_steps = 0;
         total_toks += static_cast<uint64_t>(n);
       }
     }
@@ -1333,12 +1548,18 @@ class Ds41Backend final : public Backend {
         it.relaxed = 0;
         it.flags = 0;
 
-        if (it.slot != 0 || !slot_open_) {
+        if (!valid_open_slot(it.slot)) {
           it.error_status = 400;
           it.error_msg = "deepseek_v41: invalid slot in decode";
           continue;
         }
-        if (pos_ + 1 > max_ctx_) {
+        auto& sl = slots_[static_cast<size_t>(it.slot)];
+        if (sl.kv_invalidated) {
+          it.error_status = 500;
+          it.error_msg = "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot";
+          continue;
+        }
+        if (sl.pos + 1 > max_ctx_) {
           it.error_status = 400;
           it.error_msg = "deepseek_v41: context full";
           continue;
@@ -1350,12 +1571,13 @@ class Ds41Backend final : public Backend {
         }
 
         try {
+          ensure_hw_slot_locked(it.slot);
           const spec::SamplerConfig& cfg = *it.cfg;
-          if (first_decode_tok_) {
-            if (prose_state_.tab) prose_state_.push(it.root);
-            first_decode_tok_ = false;
+          if (sl.first_decode_tok) {
+            if (sl.prose_state.tab) sl.prose_state.push(it.root);
+            sl.first_decode_tok = false;
           }
-          int32_t eff_lg_code = slot_lg_code_;
+          int32_t eff_lg_code = sl.lg_code;
           if (cfg.grammar != nullptr) {
             const bool keep_hard = spec::decode_lang_guard_hard(eff_lg_code) &&
                                    (lg_mode_ == spec::LangGuardMode::Force) && !lg_mask_.empty();
@@ -1366,20 +1588,20 @@ class Ds41Backend final : public Backend {
           // Resolve effective relaxed acceptance threshold without double-fighting Scheduler's own
           // AdaptiveRelaxState/ProseState:
           //   - When called from Scheduler (it.relax_r >= 0.0f), respect it.relax_r and it.policy.prose_now directly.
-          //   - Only fall back to local adaptive_relax_/prose_state_ for direct non-scheduler callers (it.relax_r < 0.0f).
+          //   - Only fall back to local adaptive_relax/prose_state for direct non-scheduler callers (it.relax_r < 0.0f).
           // Strict invariant: NEVER active under --mode exact/lossless/reproducible, --no-relax, relax_r == 0.0,
           // temperature > 0, or active grammar.
           const bool relax_allowed = !strict_lossless_ && cfg.greedy() && (cfg.grammar == nullptr);
           const bool from_scheduler = (it.relax_r >= 0.0f);
           const bool adapt_allowed = !from_scheduler && relax_allowed && adaptive_relax_on_;
           const bool is_prose = from_scheduler ? it.policy.prose_now
-                                               : (it.policy.prose_now || (prose_state_.tab != nullptr && prose_state_.prose()));
+                                               : (it.policy.prose_now || (sl.prose_state.tab != nullptr && sl.prose_state.prose()));
           float eff_relax_r = 0.0f;
           if (relax_allowed) {
             if (!from_scheduler) {
               const float cfg_base =
                   cfg.relaxed() ? ((is_prose && cfg.relax_r_prose >= 0.0f) ? cfg.relax_r_prose : cfg.relax_r) : 0.0f;
-              eff_relax_r = (adapt_allowed && cfg_base > 0.0f) ? adaptive_relax_.effective_relax_r(cfg_base, true)
+              eff_relax_r = (adapt_allowed && cfg_base > 0.0f) ? sl.adaptive_relax.effective_relax_r(cfg_base, true)
                                                                : std::max(0.0f, cfg_base);
             } else {
               eff_relax_r = it.relax_r;
@@ -1394,22 +1616,30 @@ class Ds41Backend final : public Backend {
           samp.top_p = cfg.top_p;
           samp.seed = it.seed;
           samp.relax_r = eff_relax_r;
-          samp.dspark_block = cur_dspark_b_;
+          samp.dspark_block = sl.cur_dspark_b;
 
-          const int rem_ctx = max_ctx_ - pos_;
+          const int rem_ctx = max_ctx_ - sl.pos;
           const int rem_gen = (it.max_tokens_rem > 0) ? it.max_tokens_rem : ds41::Config::kMaxSpecWindow;
           const int max_win = std::clamp(
               std::min({1 + std::max<int>(0, it.policy.max_nodes), rem_ctx, rem_gen, ds41::Config::kMaxSpecWindow}),
               1, ds41::Config::kMaxSpecWindow);
 
-          if (need_initial_draft_) {
-            need_initial_draft_ = false;
-            if (max_win > 1 && pipeline_.draft_initial_tree(it.root, pos_ - 1, samp, &pending_tree_, draft_conf_)) {
-              has_pending_tree_ = true;
+          if (sl.need_initial_draft) {
+            sl.need_initial_draft = false;
+            if (max_win > 1 && sl.pos > 0) {
+              bool draft_kv_mutated = false;
+              std::string derr;
+              if (pipeline_.draft_initial_tree(it.root, sl.pos - 1, samp, &sl.pending_tree, sl.draft_conf,
+                                               &draft_kv_mutated, &derr)) {
+                sl.has_pending_tree = true;
+              } else if (draft_kv_mutated) {
+                throw_forward_error(it.slot, "draft_initial_tree_flush",
+                                    derr.empty() ? "pending prefill flush failed during initial draft" : derr);
+              }
             }
           }
 
-          suffix_.push_accepted(it.root);
+          sl.suffix.push_accepted(it.root);
 
           auto is_stop_or_eos = [&](int32_t tk) -> bool {
             if (is_eos_token(tk)) return true;
@@ -1421,14 +1651,15 @@ class Ds41Backend final : public Backend {
           float cur_draft_conf[ds41::Config::kMaxSpecWindow] = {};
           int cur_dspark_drafts = 0;
           float cum_p = 1.0f;
-          if (has_pending_tree_ && max_win > 1 && pending_tree_.M > 1 && pending_tree_.tok[0] == it.root) {
-            active_tree = pending_tree_;
+          if (sl.has_pending_tree && max_win > 1 && sl.pending_tree.M > 1 && sl.pending_tree.tok[0] == it.root) {
+            active_tree = sl.pending_tree;
+            for (int i = 0; i < std::max(0, active_tree.M - 1); ++i) cur_draft_conf[i] = sl.draft_conf[i];
             if (!active_tree.is_tree) {
               // Wave-8F confidence-calibrated pruning: drop low-confidence tail drafts to save CPU cold MoE!
               int keep_m = 1;
               const int max_d = std::min(active_tree.M - 1, max_win - 1);
               for (int i = 0; i < max_d; ++i) {
-                const float p_raw = 1.0f / (1.0f + std::exp(-draft_conf_[i]));
+                const float p_raw = 1.0f / (1.0f + std::exp(-sl.draft_conf[i]));
                 const float p = std::min(1.0f, p_raw + (1.0f - p_raw) * samp.relax_r);
                 cum_p *= p;
                 if (i >= dspark_min_draft_ && dspark_min_conf_ > 0.0f && cum_p < dspark_min_conf_) break;
@@ -1436,12 +1667,27 @@ class Ds41Backend final : public Backend {
                 if (is_stop_or_eos(active_tree.tok[keep_m - 1])) break;
               }
               active_tree.M = keep_m;
-            } else if (active_tree.M > max_win) {
-              active_tree.M = max_win;
-              active_tree.finalize_masks();
+            } else {
+              // Extreme Squeeze Pillar 3: Lossless confidence + EMA E[tau] TreeSpark branch pruning for Prose
+              // (`VXDS_TREE_PRUNE=0` opt-out; trims low-confidence branches to M=4..6 when EMA E[tau] < 3.8!).
+              ds41::Ds41TreePruneConfig tpc{};
+              tpc.enabled = tree_prune_on_;
+              tpc.max_win = max_win;
+              tpc.min_keep_m = std::max(1, std::min(4, max_win));
+              tpc.low_ema_cap_m = std::min(6, max_win);
+              tpc.ema_threshold = 3.8;
+              tpc.min_cum_conf = (dspark_min_conf_ > 0.0f) ? dspark_min_conf_ : 0.12f;
+              tpc.relax_r = samp.relax_r;
+              ds41::ds41_prune_treespark_by_confidence(
+                  active_tree.tok, active_tree.parent, cur_draft_conf, active_tree.M, active_tree.is_tree,
+                  sl.acc_ema, sl.acc_steps, tpc, is_stop_or_eos);
+              if (active_tree.is_tree) {
+                active_tree.finalize_masks();
+              } else {
+                active_tree.init_linear(active_tree.tok, active_tree.M);
+              }
             }
             cur_dspark_drafts = std::max(0, active_tree.M - 1);
-            for (int i = 0; i < cur_dspark_drafts; ++i) cur_draft_conf[i] = draft_conf_[i];
           } else {
             active_tree.init_linear(&it.root, 1);
           }
@@ -1449,13 +1695,13 @@ class Ds41Backend final : public Backend {
           // Wave-8F confidence-gated suffix extension (prevents blind M=12 low-confidence stalls!)
           if (!active_tree.is_tree && suffix_draft_on_ && max_win > active_tree.M &&
               (active_tree.M == 1 || cum_p >= 0.45f)) {
-            suffix_.extend_linear_tree(active_tree, max_win, is_stop_or_eos);
+            sl.suffix.extend_linear_tree(active_tree, max_win, is_stop_or_eos);
           }
 
-          // Wave-4B VX_GRAMMAR_JUMP=1 (default ON when grammar active): validate linear draft tokens against
-          // the grammar DFA and extend deterministic forced literal spans (JSON keys/punctuation) up to M<=8
-          // (exact 1 Volta mma.m8n8k4 tile) so forced spans verify losslessly in a single forward pass.
-          if (cfg.grammar != nullptr && grammar_jump_on_ && !active_tree.is_tree && max_win > 1) {
+          // Wave-4B + Extreme Squeeze Pillar 3 (`VX_GRAMMAR_JUMP=1`, default ON when grammar active):
+          // validate linear OR TreeSpark draft branches against the grammar DFA and extend deterministic
+          // forced literal spans (JSON keys/punctuation) along the primary branch up to M<=8 cleanly & losslessly!
+          if (cfg.grammar != nullptr && grammar_jump_on_ && max_win > 1) {
             extend_and_filter_grammar_tree(active_tree, cfg, *it.st, eff_lg_code, max_win, cur_dspark_drafts,
                                            it.stop_tokens);
           }
@@ -1471,14 +1717,15 @@ class Ds41Backend final : public Backend {
           const ds41::Ds41StagePipeline::HostVerifyCallback* host_cb_ptr = nullptr;
           ds41::Ds41StagePipeline::GpuVerifyCallback gpu_cb;
           const ds41::Ds41StagePipeline::GpuVerifyCallback* gpu_cb_ptr = nullptr;
-          const bool use_gpu_sampler = !fast_gpu_verify && gpu_sampler_enabled_ && can_use_gpu_sampler(cfg);
+          const bool use_gpu_sampler = !fast_gpu_verify && !pipeline_.is_remote_pp() &&
+                                       gpu_sampler_enabled_ && can_use_gpu_sampler(cfg);
 
           if (!fast_gpu_verify) {
             host_cb = [&](const float* eval_logits, int n_eval, const ds41::SpecTree* in_tr, const int32_t* lin_ids,
                           int32_t out_acc[ds41::Config::kMaxSpecWindow],
                           int8_t out_nodes[ds41::Config::kMaxSpecWindow]) -> int {
               spec::DraftTree dt;
-              dt.root_pos = pos_;
+              dt.root_pos = sl.pos;
               dt.nodes.resize(static_cast<size_t>(n_eval));
               for (int u = 0; u < n_eval; ++u) {
                 auto& nd = dt.nodes[static_cast<size_t>(u)];
@@ -1573,6 +1820,14 @@ class Ds41Backend final : public Backend {
                 constexpr int32_t V = ds41::Config::kVocabSize;
                 constexpr size_t kMaskWords = static_cast<size_t>((V + 31) / 32);
 
+                if (cfg.grammar != nullptr) {
+                  const int32_t gvs = cfg.grammar->vocab_size();
+                  if (gvs > 0 && gvs != V) {
+                    if (out_need_host_fallback) *out_need_host_fallback = true;
+                    return 0;
+                  }
+                }
+
                 ds41::kern::GpuVerifyParams vp {};
                 vp.base.temperature = cfg.temperature;
                 vp.base.top_p = cfg.top_p;
@@ -1582,7 +1837,7 @@ class Ds41Backend final : public Backend {
                 vp.base.freq_penalty = cfg.frequency_penalty;
                 vp.base.pres_penalty = cfg.presence_penalty;
                 vp.base.base_seed = it.seed;
-                vp.base.start_pos = pos_;
+                vp.base.start_pos = sl.pos;
                 vp.base.is_tree = (in_tr != nullptr && in_tr->is_tree);
                 vp.base.relax_r = (cfg.greedy() && samp.relax_r > 0.0f) ? samp.relax_r : 0.0f;
                 vp.special_lo = ds41::Config::kPadTokenId;
@@ -1669,7 +1924,8 @@ class Ds41Backend final : public Backend {
                     }
                     // Guard against advancing the grammar DFA on an unreachable illegal draft token.
                     if (cfg.grammar != nullptr &&
-                        !cfg.grammar->is_allowed(node_st[static_cast<size_t>(p)]->grammar_state, vp.node_tok[u])) {
+                        !cfg.grammar->is_token_allowed(node_st[static_cast<size_t>(p)]->grammar_state,
+                                                       vp.node_tok[u], V)) {
                       vp.row_valid[u] = 0u;
                       continue;
                     }
@@ -1681,19 +1937,10 @@ class Ds41Backend final : public Backend {
                   const spec::SamplerState& st_u = *node_st[static_cast<size_t>(u)];
                   if (cfg.grammar != nullptr) {
                     uint32_t* dst = gpu_gram_bits_.data() + static_cast<size_t>(u) * kMaskWords;
-                    if (!cfg.grammar->copy_allowed_u32(st_u.grammar_state, dst, V)) {
-                      std::vector<uint8_t> ok;
-                      cfg.grammar->allowed(st_u.grammar_state, ok);
-                      if (static_cast<int32_t>(ok.size()) != V) {
-                        if (out_need_host_fallback) *out_need_host_fallback = true;
-                        return 0;
-                      }
-                      std::fill(dst, dst + kMaskWords, 0u);
-                      for (int32_t ti = 0; ti < V; ++ti) {
-                        if (ok[static_cast<size_t>(ti)]) {
-                          dst[static_cast<size_t>(ti) >> 5] |= (1u << (ti & 31));
-                        }
-                      }
+                    const int32_t m_sz = cfg.grammar->allowed_bits32(st_u.grammar_state, V, dst, kMaskWords);
+                    if (m_sz != V) {
+                      if (out_need_host_fallback) *out_need_host_fallback = true;
+                      return 0;
                     }
                     vp.base.h_grammar_masks[u] = dst;
                   }
@@ -1732,12 +1979,176 @@ class Ds41Backend final : public Backend {
 
                 bool need_fb = false;
                 int relaxed_out = 0;
-                const int na = is_tp4
-                                   ? gpu_sampler_.verify_tp4(devs, streams, d_logits, n_eval, v_loc, V, vp,
-                                                             out_acc, out_nodes, &relaxed_out, &need_fb)
-                                   : gpu_sampler_.verify_single(devs[0], streams[0], d_logits[0], n_eval, V, vp,
-                                                                out_acc, out_nodes, &relaxed_out, &need_fb);
-                if (need_fb || na <= 0) {
+                int fb_node = -1;
+                int na = is_tp4
+                             ? gpu_sampler_.verify_tp4(devs, streams, d_logits, n_eval, v_loc, V, vp,
+                                                       out_acc, out_nodes, &relaxed_out, &need_fb, &fb_node)
+                             : gpu_sampler_.verify_single(devs[0], streams[0], d_logits[0], n_eval, V, vp,
+                                                          out_acc, out_nodes, &relaxed_out, &need_fb, &fb_node);
+                if (need_fb) {
+                  // Extreme Squeeze Pillar 3: Per-row (517 KB) lazy D2H completion from `fb_node` onward
+                  // instead of full-tree 8.27 MB D2H, preserving already-verified GPU prefix [0..na-1]!
+                  if (fb_node < 0 || fb_node >= n_eval || na < 0 || na >= n_eval) {
+                    if (out_need_host_fallback) *out_need_host_fallback = true;
+                    return 0;
+                  }
+                  if (h_fb_row_pin_ == nullptr) {
+                    cudaSetDevice(devs[0]);
+                    if (cudaMallocHost(&h_fb_row_pin_, static_cast<size_t>(V) * sizeof(float)) != cudaSuccess) {
+                      (void)cudaGetLastError();
+                      h_fb_row_pin_ = nullptr;
+                    }
+                  }
+                  float* row_dst = h_fb_row_pin_;
+                  if (row_dst == nullptr) {
+                    h_fb_row_vec_.resize(static_cast<size_t>(V));
+                    row_dst = h_fb_row_vec_.data();
+                  }
+                  auto d2h_single_row = [&](int row_idx) -> bool {
+                    if (is_tp4) {
+                      for (int r = 0; r < 4; ++r) {
+                        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+                            cudaMemcpyAsync(row_dst + static_cast<size_t>(r) * static_cast<size_t>(v_loc),
+                                            d_logits[r] + static_cast<size_t>(row_idx) * static_cast<size_t>(v_loc),
+                                            static_cast<size_t>(v_loc) * sizeof(float),
+                                            cudaMemcpyDeviceToHost, streams[r]) != cudaSuccess) {
+                          (void)cudaGetLastError();
+                          return false;
+                        }
+                      }
+                      for (int r = 0; r < 4; ++r) {
+                        if (cudaSetDevice(devs[r]) != cudaSuccess ||
+                            cudaStreamSynchronize(streams[r]) != cudaSuccess ||
+                            cudaGetLastError() != cudaSuccess) {
+                          (void)cudaGetLastError();
+                          return false;
+                        }
+                      }
+                      return true;
+                    }
+                    if (cudaSetDevice(devs[0]) != cudaSuccess ||
+                        cudaMemcpyAsync(row_dst, d_logits[0] + static_cast<size_t>(row_idx) * static_cast<size_t>(V),
+                                        static_cast<size_t>(V) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, streams[0]) != cudaSuccess ||
+                        cudaStreamSynchronize(streams[0]) != cudaSuccess ||
+                        cudaGetLastError() != cudaSuccess) {
+                      (void)cudaGetLastError();
+                      return false;
+                    }
+                    return true;
+                  };
+
+                  spec::PhiloxDecider dec(it.seed);
+                  int cur_v = fb_node;
+                  int cur_na = na;
+                  bool row_fb_ok = true;
+                  while (cur_v >= 0 && cur_v < n_eval && cur_na < ds41::Config::kMaxSpecWindow) {
+                    if (!node_st[static_cast<size_t>(cur_v)].has_value() || !d2h_single_row(cur_v)) {
+                      row_fb_ok = false;
+                      break;
+                    }
+                    out_nodes[cur_na] = static_cast<int8_t>(cur_v);
+                    const int n_ch = static_cast<int>(vp.node_n_child[cur_v]);
+                    if (eff_cfg.greedy() && samp.relax_r > 0.0f) {
+                      host_z_buf_.assign(row_dst, row_dst + V);
+                      if (eff_lg_code != 0) spec::apply_lang_guard_logits(host_z_buf_, lg_mask_, eff_lg_code);
+                      spec::apply_mask_and_penalties(host_z_buf_, eff_cfg, *node_st[static_cast<size_t>(cur_v)]);
+                      int32_t am = -1;
+                      for (int32_t i = 0; i < V; ++i) {
+                        const float zi = host_z_buf_[static_cast<size_t>(i)];
+                        if (std::isfinite(zi) && (am < 0 || zi > host_z_buf_[static_cast<size_t>(am)])) am = i;
+                      }
+                      if (am < 0) {
+                        row_fb_ok = false;
+                        break;
+                      }
+                      const float zmax = host_z_buf_[static_cast<size_t>(am)];
+                      const auto ds41_prot = [&](int32_t tk) {
+                        return tk <= vp.special_lo || tk >= vp.special_hi;
+                      };
+                      int accepted_c = -1;
+                      for (int j = 0; j < n_ch && j < ds41::Config::kMaxSpecWindow; ++j) {
+                        const int c = static_cast<int>(vp.node_child[cur_v][j]);
+                        if (c > 0 && c < n_eval && vp.node_tok[c] == am) {
+                          accepted_c = c;
+                          break;
+                        }
+                      }
+                      if (accepted_c < 0 && !ds41_prot(am)) {
+                        const double R = static_cast<double>(samp.relax_r);
+                        const double r_min = vp.mtp3_runner_up ? (0.65 * R) : R;
+                        for (int j = 0; j < n_ch && j < ds41::Config::kMaxSpecWindow; ++j) {
+                          const int c = static_cast<int>(vp.node_child[cur_v][j]);
+                          if (c <= 0 || c >= n_eval) continue;
+                          const int32_t tk = vp.node_tok[c];
+                          if (tk < 0 || tk >= V || ds41_prot(tk)) continue;
+                          const float zt = host_z_buf_[static_cast<size_t>(tk)];
+                          if (!std::isfinite(zt) || !std::isfinite(zmax)) continue;
+                          const double rel = std::exp(static_cast<double>(zt) - static_cast<double>(zmax));
+                          if (!(rel >= r_min)) continue;
+                          int above = 0;
+                          for (int32_t i = 0; i < V && above < 20; ++i) {
+                            const float zi = host_z_buf_[static_cast<size_t>(i)];
+                            above += (zi > zt || (zi == zt && i < tk)) ? 1 : 0;
+                          }
+                          if ((rel >= R && above < 20) || (vp.mtp3_runner_up && above == 1 && rel >= r_min)) {
+                            accepted_c = c;
+                            ++relaxed_out;
+                            break;
+                          }
+                        }
+                      }
+                      if (accepted_c >= 0) {
+                        out_acc[cur_na++] = vp.node_tok[accepted_c];
+                        cur_v = accepted_c;
+                        continue;
+                      }
+                      out_acc[cur_na++] = am;
+                      break;
+                    } else {
+                      spec::Dist p = fast_make_dist(row_dst, V, eff_cfg, *node_st[static_cast<size_t>(cur_v)],
+                                                    eff_lg_code);
+                      if (p.empty()) {
+                        row_fb_ok = false;
+                        break;
+                      }
+                      const int32_t pos = sl.pos + static_cast<int32_t>(vp.node_depth[cur_v]) + 1;
+                      int accepted_c = -1;
+                      int tries = 0;
+                      for (int j = 0; j < n_ch && j < ds41::Config::kMaxSpecWindow; ++j) {
+                        const int c = static_cast<int>(vp.node_child[cur_v][j]);
+                        if (c <= 0 || c >= n_eval) continue;
+                        const int32_t tk = vp.node_tok[c];
+                        const double a = p.prob(tk);
+                        const bool ok = (a >= 1.0) ? true : ((a <= 0.0) ? false : dec.coin(a, pos, cur_v, j));
+                        if (ok) {
+                          accepted_c = c;
+                          break;
+                        }
+                        ++tries;
+                        p = spec::remove_token(p, tk);
+                        if (p.empty()) {
+                          row_fb_ok = false;
+                          break;
+                        }
+                      }
+                      if (!row_fb_ok) break;
+                      if (accepted_c >= 0) {
+                        out_acc[cur_na++] = vp.node_tok[accepted_c];
+                        cur_v = accepted_c;
+                        continue;
+                      }
+                      const int32_t ix = dec.pick(p, pos, cur_v, tries, spec::Draw::Residual);
+                      out_acc[cur_na++] = p.tok[static_cast<size_t>(ix)];
+                      break;
+                    }
+                  }
+                  if (!row_fb_ok || cur_na <= 0) {
+                    if (out_need_host_fallback) *out_need_host_fallback = true;
+                    return 0;
+                  }
+                  na = cur_na;
+                } else if (na <= 0) {
                   if (out_need_host_fallback) *out_need_host_fallback = true;
                   return 0;
                 }
@@ -1759,11 +2170,11 @@ class Ds41Backend final : public Backend {
                                          std::atoi(std::getenv("VXDS_STEP_PROFILE")) != 0);
           ds41::SingleNodeStepProfile sprof {};
           if (!pipeline_.forward_single_node(
-                  active_tree.tok, active_tree.M, pos_,
+                  active_tree.tok, active_tree.M, sl.pos,
                   /*image_mask=*/nullptr, /*vision_override_f16=*/nullptr,
                   /*is_prefill=*/false, want_next_draft, samp,
                   is_tree_win ? &active_tree : nullptr,
-                  &n_acc, acc, want_next_draft ? &next_tree : nullptr, draft_conf_,
+                  &n_acc, acc, want_next_draft ? &next_tree : nullptr, sl.draft_conf,
                   &ferr, step_prof ? &sprof : nullptr, /*out_last_logits=*/nullptr,
                   host_cb_ptr, /*prompt_total_end_pos=*/-1, gpu_cb_ptr)) {
             throw_forward_error(it.slot, "decode", ferr);
@@ -1772,18 +2183,21 @@ class Ds41Backend final : public Backend {
             const float tot_ms = sprof.pre_ms + sprof.tpep_ms + sprof.post_ms + sprof.head_ms + sprof.dspark_ms;
             std::fprintf(stderr,
                          "[step-prof] pos=%4d M=%2d acc=%2d | pre=%5.2fms tpep=%5.2fms post=%4.2fms head=%4.2fms dspark=%4.2fms | tot=%5.2fms (%.1f tok/s)\n",
-                         pos_, active_tree.M, n_acc, sprof.pre_ms, sprof.tpep_ms, sprof.post_ms,
+                         sl.pos, active_tree.M, n_acc, sprof.pre_ms, sprof.tpep_ms, sprof.post_ms,
                          sprof.head_ms, sprof.dspark_ms, tot_ms, tot_ms > 0.0f ? (1000.0f * n_acc / tot_ms) : 0.0f);
           }
 
           total_rows += static_cast<uint64_t>(active_tree.M);
-          pos_ += n_acc;
+          sl.pos += n_acc;
+          sl.acc_ema = (sl.acc_steps == 0ULL) ? static_cast<double>(n_acc)
+                                              : (0.75 * sl.acc_ema + 0.25 * static_cast<double>(n_acc));
+          ++sl.acc_steps;
 
           // Wave-8F adaptive DSpark block size: boost B=5->8 on full-accept streaks, revert when n_acc < 4.
           if (dspark_adapt_b_ > dspark_b_) {
             const int max_path = active_tree.is_tree ? (active_tree.max_depth() + 1) : active_tree.M;
-            if (n_acc >= max_path && n_acc >= 4) cur_dspark_b_ = dspark_adapt_b_;
-            else if (n_acc < 4) cur_dspark_b_ = dspark_b_;
+            if (n_acc >= max_path && n_acc >= 4) sl.cur_dspark_b = dspark_adapt_b_;
+            else if (n_acc < 4) sl.cur_dspark_b = dspark_b_;
           }
 
           if (fast_gpu_verify) {
@@ -1795,11 +2209,11 @@ class Ds41Backend final : public Backend {
           }
 
           for (int j = 0; j + 1 < n_acc; ++j) {
-            suffix_.push_accepted(acc[j]);
+            sl.suffix.push_accepted(acc[j]);
           }
-          if (prose_state_.tab) {
+          if (sl.prose_state.tab) {
             for (int j = 0; j < n_acc; ++j) {
-              prose_state_.push(acc[j]);
+              sl.prose_state.push(acc[j]);
             }
           }
 
@@ -1820,7 +2234,7 @@ class Ds41Backend final : public Backend {
             }
           }
           if (adapt_allowed && win_drafted > 0 && (cfg.relaxed() || it.relax_r > 0.0f)) {
-            adaptive_relax_.observe(win_drafted, win_accepted, win_relaxed, eff_relax_r);
+            sl.adaptive_relax.observe(win_drafted, win_accepted, win_relaxed, eff_relax_r);
           }
 
           it.drafted = win_drafted;
@@ -1828,10 +2242,10 @@ class Ds41Backend final : public Backend {
           it.relax_r = eff_relax_r;
           it.out.assign(acc, acc + n_acc);
           if (want_next_draft && next_tree.M > 1) {
-            pending_tree_ = next_tree;
-            has_pending_tree_ = true;
+            sl.pending_tree = next_tree;
+            sl.has_pending_tree = true;
           } else {
-            has_pending_tree_ = false;
+            sl.has_pending_tree = false;
           }
         } catch (const ResourceExhaustedError& re) {
           it.error_status = re.http_status > 0 ? re.http_status : 503;
@@ -1865,6 +2279,10 @@ class Ds41Backend final : public Backend {
   }
 
   ~Ds41Backend() override {
+    if (h_fb_row_pin_ != nullptr) {
+      cudaFreeHost(h_fb_row_pin_);
+      h_fb_row_pin_ = nullptr;
+    }
     const auto cs = pipeline_.aggregate_cache_stats();
     if (cs.lookups > 0) {
       const double denom = static_cast<double>(cs.lookups);
@@ -1929,18 +2347,251 @@ class Ds41Backend final : public Backend {
     return true;
   }
 
+  struct SlotState {
+    bool open = false;
+    int pos = 0;
+    int32_t lg_code = 0;
+    int cur_dspark_b = ds41::Config::kDsparkBlockSize;
+    double acc_ema = 4.5;
+    uint64_t acc_steps = 0;
+    bool first_decode_tok = true;
+    bool need_initial_draft = false;
+    bool has_pending_tree = false;
+    ds41::SpecTree pending_tree{};
+    float draft_conf[ds41::Config::kMaxSpecWindow] = {};
+    spec::ProseState prose_state;
+    spec::AdaptiveRelaxState adaptive_relax;
+    OnlineSuffixExtender suffix;
+    ds41::Ds41KvSnapshot saved_kv;
+    bool has_saved_kv = false;
+    bool kv_invalidated = false;
+  };
+
+  struct StoredSnap {
+    ds41::Ds41KvSnapshot kv;
+    int pos = 0;
+    std::vector<int32_t> suffix_hist;
+    int suffix_prompt_len = 0;
+    uint64_t bytes = 0;
+  };
+
+  bool valid_open_slot(int slot) const {
+    return slot >= 0 && slot < max_slots_ && slots_[static_cast<size_t>(slot)].open;
+  }
+
+  void invalidate_slot_kv_locked(int slot) {
+    if (slot < 0 || slot >= max_slots_) return;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    sl.kv_invalidated = true;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = false;
+    sl.has_saved_kv = false;
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+  }
+
+  void handle_snapshot_kv_failure_locked(int failed_slot, ds41::Ds41SnapshotKvStatus snap_st) {
+    const cudaError_t ce = cudaPeekAtLastError();
+    const bool sticky = ds41_is_sticky_cuda_fault(ce);
+    if (snap_st == ds41::Ds41SnapshotKvStatus::FailedKvMutated) {
+      invalidate_slot_kv_locked(failed_slot);
+      if (active_hw_slot_ == failed_slot) active_hw_slot_ = -1;
+      if (!sticky) {
+        (void)cudaGetLastError();
+        pipeline_.reset_kv();
+      }
+    } else if (!sticky) {
+      (void)cudaGetLastError();
+    }
+  }
+
+  [[noreturn]] void throw_switch_error_preserving_other_slots(int req_slot, const char* op, const std::string& ferr,
+                                                              bool reset_dirty_gpu_kv) {
+    const cudaError_t ce = cudaPeekAtLastError();
+    if (ds41_is_sticky_cuda_fault(ce)) {
+      fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
+    }
+    (void)cudaGetLastError();
+    if (reset_dirty_gpu_kv && active_hw_slot_ == -1) {
+      pipeline_.reset_kv();
+    }
+    const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
+                        (ferr.find("out of memory") != std::string::npos) ||
+                        (ferr.find("cudaMalloc") != std::string::npos);
+    if (is_oom) {
+      fail_resource(req_slot, "deepseek_v41 {} out of memory: {}", op, ferr);
+    }
+    throw RequestError(req_slot, std::format("deepseek_v41 {} failed: {}", op, ferr), 500);
+  }
+
+  void ensure_hw_slot_locked(int slot) {
+    auto& cur = slots_[static_cast<size_t>(slot)];
+    const int prev_slot = active_hw_slot_;
+    const bool prev_needs_save =
+        (prev_slot >= 0 && prev_slot < max_slots_ &&
+         slots_[static_cast<size_t>(prev_slot)].open &&
+         slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
+         !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
+    std::string op_err;
+    const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_switch(
+        active_hw_slot_, slot, cur.kv_invalidated, cur.pos, cur.has_saved_kv, prev_needs_save,
+        [&](int ps) -> ds41::Ds41SnapshotKvStatus {
+          auto& prev = slots_[static_cast<size_t>(ps)];
+          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
+          if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
+          return st;
+        },
+        [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
+        [&](int ts) -> bool {
+          auto& tgt = slots_[static_cast<size_t>(ts)];
+          if (!pipeline_.restore_kv(tgt.saved_kv, &op_err)) return false;
+          tgt.has_saved_kv = false;
+          tgt.saved_kv = ds41::Ds41KvSnapshot{};
+          return true;
+        },
+        [&]() { pipeline_.reset_kv(); });
+    if (fail_kind == ds41::Ds41SlotOpFailure::None) return;
+    if (fail_kind == ds41::Ds41SlotOpFailure::TargetInvalidated) {
+      throw RequestError(slot, "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot", 500);
+    }
+    if (fail_kind == ds41::Ds41SlotOpFailure::TargetMissingSavedKv) {
+      throw RequestError(slot, "deepseek_v41: inactive slot has positive position without saved KV state", 500);
+    }
+    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevUnmutated) {
+      // Previous active slot's GPU KV was untouched; fail ONLY requesting slot without wiping active slot!
+      throw_switch_error_preserving_other_slots(slot, "slot_switch_snapshot", op_err, /*reset_dirty_gpu_kv=*/false);
+    }
+    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
+      // Previous active slot was invalidated and active_hw_slot_ is -1; reset dirty GPU KV and fail requesting slot.
+      throw_switch_error_preserving_other_slots(slot, "slot_switch_snapshot", op_err, /*reset_dirty_gpu_kv=*/true);
+    }
+    // RestoreTargetFailed: active_hw_slot_ is already -1; throw_forward_error checks sticky CUDA faults,
+    // invalidates target slot, and resets dirty GPU KV.
+    throw_forward_error(slot, "slot_switch_restore", op_err);
+  }
+
+  bool capture_slot_snapshot_locked(int slot, StoredSnap* out, bool require_complete_for_reuse) {
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    if (sl.kv_invalidated) return false;
+    out->pos = sl.pos;
+    out->suffix_hist = sl.suffix.hist;
+    out->suffix_prompt_len = sl.suffix.prompt_len;
+    if (active_hw_slot_ == slot) {
+      if (require_complete_for_reuse && pipeline_.would_be_ced_incomplete(sl.pos)) {
+        return false;
+      }
+      std::string serr;
+      const ds41::Ds41SnapshotKvStatus snap_st = pipeline_.snapshot_kv(&out->kv, sl.pos, &serr);
+      if (snap_st != ds41::Ds41SnapshotKvStatus::Ok) {
+        handle_snapshot_kv_failure_locked(slot, snap_st);
+        return false;
+      }
+      if (require_complete_for_reuse && !out->kv.is_complete_for_reuse()) {
+        out->kv = ds41::Ds41KvSnapshot{};
+        return false;
+      }
+    } else if (sl.has_saved_kv) {
+      if (require_complete_for_reuse && !sl.saved_kv.is_complete_for_reuse()) {
+        return false;
+      }
+      out->kv = sl.saved_kv;
+    } else {
+      // Fresh empty slot at pos == 0: capture empty KV state from pipeline via unified transition helper.
+      if (sl.pos != 0) return false;
+      const int prev_slot = active_hw_slot_;
+      const bool prev_needs_save =
+          (prev_slot >= 0 && prev_slot < max_slots_ &&
+           slots_[static_cast<size_t>(prev_slot)].open &&
+           slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
+           !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
+      std::string serr;
+      const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_capture_empty(
+          active_hw_slot_, slot, prev_needs_save,
+          [&](int ps) -> ds41::Ds41SnapshotKvStatus {
+            auto& prev = slots_[static_cast<size_t>(ps)];
+            const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr);
+            if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
+            return st;
+          },
+          [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
+          [&]() { pipeline_.reset_kv(); },
+          [&]() -> ds41::Ds41SnapshotKvStatus { return pipeline_.snapshot_kv(&out->kv, 0, &serr); });
+      if (fail_kind != ds41::Ds41SlotOpFailure::None) {
+        const cudaError_t ce = cudaPeekAtLastError();
+        if (!ds41_is_sticky_cuda_fault(ce)) {
+          (void)cudaGetLastError();
+          if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
+            pipeline_.reset_kv();
+          }
+        }
+        return false;
+      }
+    }
+    out->bytes = static_cast<uint64_t>(out->kv.host_bytes() + out->suffix_hist.size() * sizeof(int32_t));
+    return true;
+  }
+
+  bool restore_slot_snapshot_locked(int slot, const StoredSnap& ss) {
+    if (!ss.kv.is_complete_for_reuse()) return false;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    const int prev_slot = active_hw_slot_;
+    const bool prev_needs_save =
+        (prev_slot >= 0 && prev_slot < max_slots_ &&
+         slots_[static_cast<size_t>(prev_slot)].open &&
+         slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
+         !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
+    std::string op_err;
+    const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_restore_snapshot(
+        active_hw_slot_, slot, sl.pos, sl.has_saved_kv, prev_needs_save,
+        [&](int ps) -> ds41::Ds41SnapshotKvStatus {
+          auto& prev = slots_[static_cast<size_t>(ps)];
+          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
+          if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
+          return st;
+        },
+        [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
+        [&]() -> bool { return pipeline_.restore_kv(ss.kv, &op_err); });
+    if (fail_kind != ds41::Ds41SlotOpFailure::None) {
+      const cudaError_t ce = cudaPeekAtLastError();
+      if (!ds41_is_sticky_cuda_fault(ce)) {
+        (void)cudaGetLastError();
+        if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed ||
+            fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
+          pipeline_.reset_kv();
+        }
+      }
+      return false;
+    }
+    sl.pos = ss.pos;
+    sl.suffix.hist = ss.suffix_hist;
+    sl.suffix.prompt_len = ss.suffix_prompt_len;
+    sl.has_pending_tree = false;
+    sl.need_initial_draft = (ss.pos > 0 && pipeline_.has_dspark());
+    sl.cur_dspark_b = dspark_b_;
+    sl.adaptive_relax.reset();
+    sl.prose_state = spec::ProseState(prose_tab_);
+    sl.first_decode_tok = true;
+    sl.has_saved_kv = false;
+    sl.saved_kv = ds41::Ds41KvSnapshot{};
+    sl.kv_invalidated = false;
+    return true;
+  }
+
   [[noreturn]] void throw_forward_error(int slot, const char* op, const std::string& ferr) {
     const cudaError_t ce = cudaPeekAtLastError();
     if (ds41_is_sticky_cuda_fault(ce)) {
       fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
     }
-    // Recoverable / non-sticky error: clear transient CUDA state and reset slot KV so Scheduler fails
-    // ONLY this request without permanently latching backend_faulted_ = true.
+    // Recoverable / non-sticky error: clear transient CUDA state and invalidate+reset slot KV so Scheduler fails
+    // ONLY this request without permanently latching backend_faulted_ = true or allowing silent continuation.
     (void)cudaGetLastError();
-    pipeline_.reset_kv();
-    pos_ = 0;
-    has_pending_tree_ = false;
-    need_initial_draft_ = false;
+    if (slot >= 0 && slot < max_slots_) {
+      invalidate_slot_kv_locked(slot);
+      slots_[static_cast<size_t>(slot)].pos = 0;
+    }
+    if (active_hw_slot_ == slot || active_hw_slot_ == -1) {
+      pipeline_.reset_kv();
+      active_hw_slot_ = -1;
+    }
     const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
                         (ferr.find("out of memory") != std::string::npos) ||
                         (ferr.find("cudaMalloc") != std::string::npos);
@@ -1955,23 +2606,161 @@ class Ds41Backend final : public Backend {
     return std::find(info_.eos.begin(), info_.eos.end(), tk) != info_.eos.end();
   }
 
-  // VX_GRAMMAR_JUMP=1: validate linear draft tokens against the grammar DFA and extend forced
-  // deterministic spans (JSON keys / punctuation) up to M <= min(max_win, 8) cleanly and losslessly.
+  // VX_GRAMMAR_JUMP=1 + Pillar 3 TreeSpark Grammar Filtering: validate linear OR TreeSpark draft
+  // tokens against the grammar DFA and extend forced deterministic spans (JSON keys / punctuation)
+  // along the primary branch up to M <= min(max_win, 8) cleanly and losslessly.
   void extend_and_filter_grammar_tree(ds41::SpecTree& tree, const spec::SamplerConfig& cfg,
                                       const spec::SamplerState& base_st, int32_t eff_lg_code,
                                       int max_win, int& cur_dspark_drafts,
                                       const std::vector<int32_t>* stop_tokens) const {
-    if (!cfg.grammar || tree.is_tree || max_win <= 1 || tree.M < 1) return;
+    if (!cfg.grammar || max_win <= 1 || tree.M < 1) return;
     auto is_stop = [&](int32_t tk) -> bool {
       if (is_eos_token(tk)) return true;
       return stop_tokens != nullptr &&
              std::find(stop_tokens->begin(), stop_tokens->end(), tk) != stop_tokens->end();
     };
     const spec::Grammar& gram = *cfg.grammar;
-    constexpr int32_t gv = ds41::Config::kVocabSize;
+    const int32_t g_vs = gram.vocab_size();
+    const int32_t gv = (g_vs > 0) ? std::min<int32_t>(ds41::Config::kVocabSize, g_vs) : ds41::Config::kVocabSize;
+    if (gv <= 0) return;
 
     const bool hard_lg = (eff_lg_code != 0) && spec::decode_lang_guard_hard(eff_lg_code) && !lg_mask_.empty();
-    const int eff_cap = std::min(max_win, 8);  // Stay within 1 Volta mma.m8n8k4 tile (M <= 8)
+    const int eff_cap = std::min(max_win, 8);  // Stay within 1 Volta mma.m8n8k4 tile (M <= 8) for forced extensions
+
+    if (tree.is_tree) {
+      uint64_t root_gs = 0;
+      try {
+        root_gs = gram.advance(base_st.grammar_state, tree.tok[0]);
+      } catch (const std::exception&) {
+        return;
+      }
+
+      const int tree_cap = std::min(max_win, ds41::Config::kMaxSpecWindow);
+      int32_t out_tok[ds41::Config::kMaxSpecWindow] = {};
+      int8_t out_parent[ds41::Config::kMaxSpecWindow] = {};
+      uint64_t out_gs[ds41::Config::kMaxSpecWindow] = {};
+      bool out_is_stop[ds41::Config::kMaxSpecWindow] = {};
+      int8_t first_child[ds41::Config::kMaxSpecWindow];
+      int8_t remap[ds41::Config::kMaxSpecWindow];
+      for (int i = 0; i < ds41::Config::kMaxSpecWindow; ++i) {
+        first_child[i] = -1;
+        remap[i] = -1;
+      }
+
+      out_tok[0] = tree.tok[0];
+      out_parent[0] = -1;
+      out_gs[0] = root_gs;
+      out_is_stop[0] = is_stop(tree.tok[0]);
+      remap[0] = 0;
+      int out_m = 1;
+
+      for (int u = 1; u < tree.M && out_m < tree_cap; ++u) {
+        const int old_p = static_cast<int>(tree.parent[u]);
+        if (old_p < 0 || old_p >= u || remap[old_p] < 0) continue;
+        const int new_p = static_cast<int>(remap[old_p]);
+        if (out_is_stop[new_p]) continue;
+        const int32_t cand = tree.tok[u];
+        if (cand < 0 || cand >= gv || (hard_lg && lg_mask_.is_banned(cand)) ||
+            !gram.is_token_allowed(out_gs[new_p], cand, gv)) {
+          continue;
+        }
+        uint64_t next_gs = 0;
+        try {
+          next_gs = gram.advance(out_gs[new_p], cand);
+        } catch (const std::exception&) {
+          continue;
+        }
+        const int nid = out_m++;
+        remap[u] = static_cast<int8_t>(nid);
+        out_tok[nid] = cand;
+        out_parent[nid] = static_cast<int8_t>(new_p);
+        out_gs[nid] = next_gs;
+        out_is_stop[nid] = is_stop(cand);
+        if (first_child[new_p] < 0) first_child[new_p] = static_cast<int8_t>(nid);
+      }
+
+      // Walk the surviving primary branch (lowest-index, highest-confidence child at each depth) to its leaf,
+      // then extend mandatory forced literal spans (JSON keys/punctuation) up to `eff_cap = min(max_win, 8)`.
+      int cur = 0;
+      while (first_child[cur] >= 0 && !out_is_stop[cur]) {
+        cur = static_cast<int>(first_child[cur]);
+      }
+      uint64_t cur_gs = out_gs[cur];
+      while (out_m < eff_cap && !out_is_stop[cur]) {
+        const auto jf = gram.forced_tokens(cur_gs, eff_cap - out_m);
+        if (!jf.empty()) {
+          int added = 0;
+          bool stop = false;
+          for (int32_t ft : jf) {
+            if (out_m >= eff_cap) { stop = true; break; }
+            if (ft < 0 || ft >= gv || (hard_lg && lg_mask_.is_banned(ft)) ||
+                !gram.is_token_allowed(cur_gs, ft, gv)) {
+              stop = true;
+              break;
+            }
+            uint64_t ngs = 0;
+            try {
+              ngs = gram.advance(cur_gs, ft);
+            } catch (const std::exception&) {
+              stop = true;
+              break;
+            }
+            const int nid = out_m++;
+            out_tok[nid] = ft;
+            out_parent[nid] = static_cast<int8_t>(cur);
+            out_gs[nid] = ngs;
+            out_is_stop[nid] = is_stop(ft);
+            cur = nid;
+            cur_gs = ngs;
+            ++added;
+            if (out_is_stop[nid]) { stop = true; break; }
+          }
+          if (stop || added == 0) break;
+          continue;
+        }
+        const int32_t single = gram.single_allowed_token(cur_gs, gv);
+        if (single >= 0 && single < gv && !(hard_lg && lg_mask_.is_banned(single))) {
+          uint64_t ngs = 0;
+          try {
+            ngs = gram.advance(cur_gs, single);
+          } catch (const std::exception&) {
+            break;
+          }
+          const int nid = out_m++;
+          out_tok[nid] = single;
+          out_parent[nid] = static_cast<int8_t>(cur);
+          out_gs[nid] = ngs;
+          out_is_stop[nid] = is_stop(single);
+          cur = nid;
+          cur_gs = ngs;
+          if (out_is_stop[nid]) break;
+          continue;
+        }
+        break;
+      }
+
+      bool still_tree = false;
+      for (int i = 1; i < out_m; ++i) {
+        if (out_parent[i] != static_cast<int8_t>(i - 1)) {
+          still_tree = true;
+          break;
+        }
+      }
+      if (!still_tree) {
+        tree.init_linear(out_tok, out_m);
+      } else {
+        tree.M = out_m;
+        tree.is_tree = true;
+        for (int i = 0; i < out_m; ++i) {
+          tree.tok[i] = out_tok[i];
+          tree.parent[i] = out_parent[i];
+        }
+        tree.finalize_masks();
+      }
+      cur_dspark_drafts = std::min(cur_dspark_drafts, std::max(0, out_m - 1));
+      return;
+    }
+
     uint64_t gs = 0;
     try {
       gs = gram.advance(base_st.grammar_state, tree.tok[0]);
@@ -1988,7 +2777,7 @@ class Ds41Backend final : public Backend {
       if (dspark_chain_valid && g_len < tree.M) {
         const int32_t cand = tree.tok[g_len];
         if (cand >= 0 && cand < gv && !(hard_lg && lg_mask_.is_banned(cand)) &&
-            gram.is_allowed(gs, cand)) {
+            gram.is_token_allowed(gs, cand, gv)) {
           g_ids[g_len++] = cand;
           if (is_stop(cand)) break;
           try {
@@ -2009,7 +2798,7 @@ class Ds41Backend final : public Backend {
         for (int32_t ft : jf) {
           if (g_len >= eff_cap) { stop = true; break; }
           if (ft < 0 || ft >= gv || (hard_lg && lg_mask_.is_banned(ft)) ||
-              !gram.is_allowed(gs, ft)) {
+              !gram.is_token_allowed(gs, ft, gv)) {
             stop = true;
             break;
           }
@@ -2028,7 +2817,7 @@ class Ds41Backend final : public Backend {
       }
 
       // Single-allowed-token probe (populates grammar mask cache reused immediately by GPU verify).
-      const int32_t single = gram.unique_allowed_token(gs);
+      const int32_t single = gram.single_allowed_token(gs, gv);
       if (single >= 0 && single < gv && !(hard_lg && lg_mask_.is_banned(single))) {
         g_ids[g_len++] = single;
         if (is_stop(single)) break;
@@ -2094,8 +2883,8 @@ class Ds41Backend final : public Backend {
 
     if (cfg.grammar != nullptr) {
       // O(1) forced-token shortcut when the grammar allows exactly 1 token (common on JSON keys/punctuation).
-      {
-        const int32_t single = cfg.grammar->unique_allowed_token(st.grammar_state);
+      if (cfg.grammar->vocab_size() == V) {
+        const int32_t single = cfg.grammar->single_allowed_token(st.grammar_state, V);
         if (single >= 0 && single < V && std::isfinite(row[single]) && !(hard_lg && lg_mask_.is_banned(single))) {
           return spec::point_mass(single);
         }
@@ -2103,19 +2892,7 @@ class Ds41Backend final : public Backend {
 
       const size_t n_words = static_cast<size_t>((V + 31) / 32);
       if (host_gram_bits_.size() < n_words) host_gram_bits_.resize(n_words, 0u);
-      int32_t m_sz = V;
-      if (!cfg.grammar->copy_allowed_u32(st.grammar_state, host_gram_bits_.data(), V)) {
-        std::vector<uint8_t> ok;
-        cfg.grammar->allowed(st.grammar_state, ok);
-        m_sz = static_cast<int32_t>(ok.size());
-        std::fill(host_gram_bits_.begin(), host_gram_bits_.begin() + n_words, 0u);
-        const int32_t pack_lim = std::min(m_sz, V);
-        for (int32_t ti = 0; ti < pack_lim; ++ti) {
-          if (ok[static_cast<size_t>(ti)]) {
-            host_gram_bits_[static_cast<size_t>(ti) >> 5] |= (1u << (ti & 31));
-          }
-        }
-      }
+      const int32_t m_sz = cfg.grammar->allowed_bits32(st.grammar_state, V, host_gram_bits_.data(), n_words);
       bool padded_tail_masked = (m_sz > 0 && m_sz < V);
       if (padded_tail_masked) {
         for (int32_t t = m_sz; t < V; ++t) {
@@ -2415,10 +3192,10 @@ class Ds41Backend final : public Backend {
   ds41::kern::GpuSamplerWorkspace gpu_sampler_;
   BackendInfo info_;
   BackendStats st_;
+  int max_slots_ = 1;
   int max_ctx_ = 8192;
   int max_chunk_ = 512;
   int dspark_b_ = ds41::Config::kDsparkBlockSize;
-  int cur_dspark_b_ = ds41::Config::kDsparkBlockSize;
   int dspark_adapt_b_ = 7;  // M = 1 + 7 = 8: exact 1 Volta mma.m8n8k4 tile (avoids M=9 2x tile cliff!)
   int dspark_min_draft_ = 3;
   float dspark_min_conf_ = 0.10f;
@@ -2426,23 +3203,21 @@ class Ds41Backend final : public Backend {
   bool grammar_jump_on_ = true;
   bool gpu_sampler_enabled_ = true;
   bool dspark_greedy_draft_ = true;
-  bool slot_open_ = false;
-  int32_t slot_lg_code_ = 0;
+  bool tree_prune_on_ = true;
+  float* h_fb_row_pin_ = nullptr;
+  std::vector<float> h_fb_row_vec_;
   spec::LangGuardMode lg_mode_ = spec::LangGuardMode::Off;
   spec::KoEnPenaltyConfig ko_en_cfg_;
   spec::LangGuardMask lg_mask_;
   std::vector<uint32_t> lg_allow_hard_bits_;
   std::vector<uint32_t> lg_allow_soft_bits_;
   std::shared_ptr<const spec::ProseTable> prose_tab_;
-  spec::ProseState prose_state_;
-  spec::AdaptiveRelaxState adaptive_relax_;
-  bool first_decode_tok_ = true;
-  int pos_ = 0;
-  bool need_initial_draft_ = false;
-  bool has_pending_tree_ = false;
-  ds41::SpecTree pending_tree_;
-  float draft_conf_[ds41::Config::kMaxSpecWindow] = {};
-  OnlineSuffixExtender suffix_;
+  std::vector<SlotState> slots_;
+  int active_hw_slot_ = -1;
+  std::unordered_map<SnapshotId, StoredSnap> snapshots_;
+  SnapshotId next_snap_id_ = 1;
+  std::unordered_map<PrefixId, StoredSnap> prefixes_;
+  PrefixId next_prefix_id_ = 1;
   std::vector<float> host_z_buf_;
   std::vector<uint32_t> host_gram_bits_;
   std::vector<uint32_t> gpu_gram_bits_;
@@ -2460,3 +3235,5 @@ std::unique_ptr<Backend> make_ds41_backend(
 }
 
 }  // namespace vx::serve
+
+#endif  // defined(__linux__) && defined(__x86_64__)
