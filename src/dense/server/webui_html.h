@@ -512,6 +512,9 @@ let sendTokenSeq = 0;
 let activeSendToken = 0;
 let activeTurnToken = 0;
 let draftEpoch = 0;
+let composerSessionSeq = 1;
+let composerSessionId = 1;
+const attachSessionRoutes = new Map();
 let storageWarningActive = false;
 let activeTurnState = null;  // { chatId, msgId, baseRev }
 let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
@@ -533,6 +536,8 @@ function saveComposerDraft(chatId){
 function loadComposerDraft(chatId){
   const d = (chatId && chatDrafts.get(chatId)) || { text: "", images: [] };
   if (chatId) chatDrafts.delete(chatId);
+  const newSid = nextComposerSession();
+  if (chatId) retargetChatDraftSessions(chatId, { kind: "session", sessionId: newSid });
   promptEl.value = d.text || "";
   promptEl.style.height = "auto";
   pendingImages = (d.images || []).slice();
@@ -542,7 +547,9 @@ function loadComposerDraft(chatId){
 function switchActiveChat(nextChatId, skipSavePrev = false){
   if (!nextChatId) return;
   if (!skipSavePrev && activeChatId && activeChatId !== nextChatId){
+    const prevSid = composerSessionId;
     saveComposerDraft(activeChatId);
+    attachSessionRoutes.set(prevSid, { kind: "chatDraft", chatId: activeChatId });
   }
   activeChatId = nextChatId;
   loadComposerDraft(nextChatId);
@@ -601,7 +608,9 @@ function preserveRecoveredDraft(text, images, fromChatId, reason){
   return item;
 }
 function discardRecoveredDraft(id){
+  const removed = recoveredDrafts.find(x => x && x.id === id);
   recoveredDrafts = recoveredDrafts.filter(x => x && x.id !== id);
+  if (removed) retargetRecoveredItemSessions(removed, { kind: "discarded" });
   renderRecoveredDraftBanner();
 }
 function restoreRecoveredDraftToActive(id = null){
@@ -611,34 +620,31 @@ function restoreRecoveredDraftToActive(id = null){
     : (recoveredDrafts.length - 1);
   if (idx < 0) return;
   const rd = recoveredDrafts.splice(idx, 1)[0];
-  // R9 P1-2: Capture edit owner BEFORE exiting edit mode; if an orphaned edit from another chat
-  // occupied the composer while activeChatId points to Z, also preserve Z's stored chatDrafts[Z]!
+  const oldSid = composerSessionId;
+  // R9 P1-2 + R10 P1-1/P1-2: Capture edit owner BEFORE exiting edit mode; preserve both
+  // displaced composer content (+ its in-flight FileReaders) AND any stored chatDrafts[activeChatId]!
   const editOwnerId = editingState ? editingState.chatId : null;
-  // R8 P1-4: ALWAYS exit edit mode before restoring so restored text never inherits edit truncation!
   if (editingState) clearEditMode(false);
-  // Preserve any displaced current composer text/images into recoveredDrafts instead of overwriting!
   if (promptEl.value || pendingImages.length){
-    recoveredDrafts.push({
+    const dispItem = {
       id: ++recoveredDraftSeq,
       text: promptEl.value || "",
       images: pendingImages.slice(),
       fromChatId: editOwnerId || activeChatId || "",
       reason: "displaced"
-    });
+    };
+    recoveredDrafts.push(dispItem);
+    attachSessionRoutes.set(oldSid, { kind: "recovered", item: dispItem });
+  } else if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
+    attachSessionRoutes.set(oldSid, { kind: "deferredRecovered", fromChatId: editOwnerId, reason: "displaced" });
+  } else {
+    attachSessionRoutes.set(oldSid, { kind: "discarded" });
   }
   if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
-    const storedActive = chatDrafts.get(activeChatId);
-    if (storedActive && ((storedActive.text && storedActive.text.trim()) || (storedActive.images && storedActive.images.length))){
-      recoveredDrafts.push({
-        id: ++recoveredDraftSeq,
-        text: storedActive.text || "",
-        images: (storedActive.images || []).slice(),
-        fromChatId: activeChatId,
-        reason: "displaced"
-      });
-    }
-    chatDrafts.delete(activeChatId);
+    displaceStoredDraft(activeChatId, "displaced");
   }
+  const newSid = nextComposerSession();
+  retargetRecoveredItemSessions(rd, { kind: "session", sessionId: newSid });
   promptEl.value = rd.text || "";
   promptEl.style.height = "auto";
   pendingImages = (rd.images || []).slice();
@@ -763,7 +769,89 @@ function deleteChatById(chatId){
 }
 )HTML";
 
-    static constexpr std::string_view kPart2b2 = R"HTML(function showEditConflictBanner(isDeleted = false){
+    static constexpr std::string_view kPart2b2 = R"HTML(function nextComposerSession(){
+  composerSessionId = ++composerSessionSeq;
+  return composerSessionId;
+}
+function resolveAttachRoute(sid){
+  let cur = sid;
+  for (let hop = 0; hop < 32; hop++){
+    const route = attachSessionRoutes.get(cur);
+    if (!route){
+      return (cur === composerSessionId) ? { key: cur, kind: "live" } : { key: cur, kind: "discarded" };
+    }
+    if (route.kind === "session"){
+      cur = route.sessionId;
+      continue;
+    }
+    return { key: cur, ...route };
+  }
+  return { key: cur, kind: "discarded" };
+}
+function retargetChatDraftSessions(chatId, nextRoute){
+  if (!chatId) return;
+  for (const [sid, route] of attachSessionRoutes.entries()){
+    if (route && route.kind === "chatDraft" && route.chatId === chatId){
+      attachSessionRoutes.set(sid, nextRoute);
+    }
+  }
+}
+function retargetRecoveredItemSessions(recItem, nextRoute){
+  if (!recItem) return;
+  for (const [sid, route] of attachSessionRoutes.entries()){
+    if (route && route.kind === "recovered" && route.item === recItem){
+      attachSessionRoutes.set(sid, nextRoute);
+    }
+  }
+}
+function displaceStoredDraft(chatId, reason = "displaced"){
+  if (!chatId) return null;
+  const stored = chatDrafts.get(chatId);
+  chatDrafts.delete(chatId);
+  const hasContent = Boolean(stored && ((stored.text && stored.text.trim()) || (stored.images && stored.images.length)));
+  const recItem = hasContent
+    ? preserveRecoveredDraft(stored.text || "", stored.images || [], chatId, reason)
+    : null;
+  retargetChatDraftSessions(chatId, recItem
+    ? { kind: "recovered", item: recItem }
+    : { kind: "deferredRecovered", fromChatId: chatId, reason });
+  return recItem;
+}
+function deliverAsyncImage(snapSid, dataUrl){
+  const route = resolveAttachRoute(snapSid);
+  if (!route || route.kind === "discarded" || route.kind === "submitted") return;
+  if (route.kind === "live"){
+    pendingImages.push(dataUrl);
+    bumpDraftEpoch();
+    renderImageStrip();
+    return;
+  }
+  if (route.kind === "recovered"){
+    if (route.item && recoveredDrafts.includes(route.item)){
+      if (!Array.isArray(route.item.images)) route.item.images = [];
+      route.item.images.push(dataUrl);
+      renderRecoveredDraftBanner();
+    }
+    return;
+  }
+  if (route.kind === "deferredRecovered"){
+    const recItem = preserveRecoveredDraft("", [dataUrl], route.fromChatId, route.reason || "deleted");
+    if (recItem) attachSessionRoutes.set(route.key, { kind: "recovered", item: recItem });
+    return;
+  }
+  if (route.kind === "chatDraft" && route.chatId){
+    const deletedNow = readJsonKey(CHAT_DEL_KEY, {});
+    if (!deletedNow[route.chatId] && chats.some(c => c && c.id === route.chatId)){
+      const cur = chatDrafts.get(route.chatId) || { text: "", images: [] };
+      cur.images.push(dataUrl);
+      chatDrafts.set(route.chatId, cur);
+    } else {
+      const recItem = preserveRecoveredDraft("", [dataUrl], route.chatId, "deleted");
+      if (recItem) attachSessionRoutes.set(route.key, { kind: "recovered", item: recItem });
+    }
+  }
+}
+function showEditConflictBanner(isDeleted = false){
   const msg = isDeleted
     ? (lang === "ko"
         ? "편집 중이던 대화가 다른 탭에서 삭제되었습니다 — 초안은 유지됩니다. 다른 대화로 보내려면 먼저 편집 취소를 누르세요."
@@ -791,11 +879,7 @@ function deleteChatById(chatId){
       const editOwnerId = editingState ? editingState.chatId : null;
       clearEditMode(false);
       if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
-        const storedActive = chatDrafts.get(activeChatId);
-        if (storedActive && ((storedActive.text && storedActive.text.trim()) || (storedActive.images && storedActive.images.length))){
-          preserveRecoveredDraft(storedActive.text || "", storedActive.images || [], activeChatId, "displaced");
-        }
-        chatDrafts.delete(activeChatId);
+        displaceStoredDraft(activeChatId, "displaced");
       }
     };
     const discBtn = document.createElement("button");
@@ -803,6 +887,8 @@ function deleteChatById(chatId){
     discBtn.textContent = lang === "ko" ? "초안 삭제" : "Discard Draft";
     discBtn.onclick = () => {
       const wasOrphaned = Boolean(editingState && editingState.orphaned);
+      attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+      nextComposerSession();
       clearEditMode(true);
       if (wasOrphaned) loadComposerDraft(activeChatId);
     };
@@ -817,16 +903,14 @@ function syncFromStorageSync(){
     const prevActiveId = activeChatId;
     const composerOwnerId = (editingState && editingState.chatId) ? editingState.chatId : prevActiveId;
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
-    // R9 P1-1: Preserve any remotely-deleted chat's saved chatDrafts[delId] into recoveredDrafts
-    // BEFORE deleting its key (skipping composerOwnerId, handled below without dupes)!
+    // R9 P1-1 + R10 P1-2: Preserve any remotely-deleted chat's saved chatDrafts[delId] (and migrate
+    // in-flight FileReaders) into recoveredDrafts BEFORE deleting its key (skipping composerOwnerId)!
     for (const delId of Object.keys(deleted || {})){
       if (delId !== composerOwnerId){
-        const d = chatDrafts.get(delId);
-        if (d && ((d.text && d.text.trim()) || (d.images && d.images.length))){
-          preserveRecoveredDraft(d.text || "", d.images || [], delId, "deleted");
-        }
+        displaceStoredDraft(delId, "deleted");
+      } else {
+        chatDrafts.delete(delId);
       }
-      chatDrafts.delete(delId);
     }
     const remote = loadChatsFromStorage();
     const needsPersist = [];
@@ -853,11 +937,17 @@ function syncFromStorageSync(){
     const isEditingDeletedActive = Boolean(activeWasDeleted && editingState && editingState.chatId === prevActiveId);
     const preserveComposer = isEditingDeletedActive || isForeignEdit;
     if (activeWasDeleted){
-      // R7 P1-1: Never leave deleted Chat X's unsent text/images inside Chat Z's composer!
-      // Preserve X's unsent draft into recoveredDrafts and load Z's own per-chat draft cleanly
+      // R7 P1-1 + R10 P1-2: Never leave deleted Chat X's unsent text/images inside Chat Z's composer!
+      // Preserve X's unsent draft (+ in-flight FileReaders) into recoveredDrafts and load Z's own draft cleanly
       // (unless active/orphaned edit mode is guarding the composer via editingState).
-      if (!preserveComposer && (promptEl.value || pendingImages.length)){
-        preserveRecoveredDraft(promptEl.value, pendingImages, prevActiveId, "deleted");
+      if (!preserveComposer){
+        const oldSid = composerSessionId;
+        const recItem = (promptEl.value || pendingImages.length)
+          ? preserveRecoveredDraft(promptEl.value, pendingImages, prevActiveId, "deleted")
+          : null;
+        attachSessionRoutes.set(oldSid, recItem
+          ? { kind: "recovered", item: recItem }
+          : { kind: "deferredRecovered", fromChatId: prevActiveId, reason: "deleted" });
       }
       chatDrafts.delete(prevActiveId);
       activeChatId = chats[0].id;
@@ -922,6 +1012,8 @@ function showEditMode(chatId, msgId, baseRev, displayIdx, origText = "", baseDis
   cb.className = "msg-act";
   cb.textContent = lang === "ko" ? "취소" : "Cancel";
   cb.onclick = () => {
+    attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+    nextComposerSession();
     clearEditMode(true);
   };
   eb.appendChild(cb);
@@ -1062,13 +1154,24 @@ function wireCopyButtons(container, blocks){
       e.stopPropagation();
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
       const hadForeignOrphan = Boolean(editingState && editingState.chatId !== c.id && c.id === activeChatId);
-      if (hadForeignOrphan && (promptEl.value || pendingImages.length)){
-        preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+      if (hadForeignOrphan){
+        const oldSid = composerSessionId;
+        const recItem = (promptEl.value || pendingImages.length)
+          ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
+          : null;
+        attachSessionRoutes.set(oldSid, recItem
+          ? { kind: "recovered", item: recItem }
+          : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        nextComposerSession();
+      } else if (deletingEdited || c.id === activeChatId){
+        attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+        nextComposerSession();
       }
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited || hadForeignOrphan);
       }
       chatDrafts.delete(c.id);
+      retargetChatDraftSessions(c.id, { kind: "discarded" });
       chats = chats.filter(x => x.id !== c.id);
       deleteChatById(c.id);
       if (!chats.length) chats.push(makeChat());
@@ -1081,12 +1184,23 @@ function wireCopyButtons(container, blocks){
     item.onclick = () => {
       if (c.id === activeChatId){ $("sidebar").classList.remove("open"); return; }
       const hadForeignOrphan = Boolean(editingState && editingState.chatId !== activeChatId);
-      if (hadForeignOrphan && (promptEl.value || pendingImages.length)){
-        preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+      const hadNormalEdit = Boolean(editingState && !hadForeignOrphan && editingState.chatId !== c.id);
+      if (hadForeignOrphan){
+        const oldSid = composerSessionId;
+        const recItem = (promptEl.value || pendingImages.length)
+          ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
+          : null;
+        attachSessionRoutes.set(oldSid, recItem
+          ? { kind: "recovered", item: recItem }
+          : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+        nextComposerSession();
+      } else if (hadNormalEdit){
+        attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+        nextComposerSession();
       }
       if (editingState && editingState.chatId !== c.id) clearEditMode(true);
       else if (editingState) clearEditMode(false);
-      switchActiveChat(c.id, hadForeignOrphan);
+      switchActiveChat(c.id, hadForeignOrphan || hadNormalEdit);
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
     };
@@ -1124,9 +1238,24 @@ function buildMsgNode(msg, idx){
       ensureMessageIds(c);
       const targetMsg = c.messages[idx];
       if (!targetMsg || !targetMsg.id) return;
-      if (editingState && editingState.orphaned && editingState.chatId !== c.id && (promptEl.value || pendingImages.length)){
-        preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+      const oldSid = composerSessionId;
+      if (editingState && editingState.chatId !== c.id){
+        const orphanItem = (promptEl.value || pendingImages.length)
+          ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
+          : null;
+        attachSessionRoutes.set(oldSid, orphanItem
+          ? { kind: "recovered", item: orphanItem }
+          : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+      } else if (!editingState && (promptEl.value || pendingImages.length)){
+        const dispItem = preserveRecoveredDraft(promptEl.value, pendingImages, c.id, "displaced");
+        attachSessionRoutes.set(oldSid, dispItem
+          ? { kind: "recovered", item: dispItem }
+          : { kind: "discarded" });
+      } else {
+        attachSessionRoutes.set(oldSid, { kind: "discarded" });
       }
+      displaceStoredDraft(c.id, "displaced");
+      nextComposerSession();
       promptEl.value = targetMsg.text || "";
       pendingImages = (targetMsg.images || []).slice();
       bumpDraftEpoch();
@@ -1244,21 +1373,13 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
-  const attachChatId = activeChatId;
+  const snapSid = composerSessionId;
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     bumpDraftEpoch();
     const r = new FileReader();
     r.onload = () => {
-      if (activeChatId === attachChatId){
-        pendingImages.push(r.result);
-        bumpDraftEpoch();
-        renderImageStrip();
-      } else if (attachChatId){
-        const cur = chatDrafts.get(attachChatId) || { text: "", images: [] };
-        cur.images.push(r.result);
-        chatDrafts.set(attachChatId, cur);
-      }
+      deliverAsyncImage(snapSid, r.result);
     };
     r.readAsDataURL(f);
   }
@@ -1696,6 +1817,8 @@ function authHeaders(){
   sendingPending = true;
 
   // Transfer ownership of submitted text, images & pending edit state synchronously before awaiting storage lock!
+  attachSessionRoutes.set(composerSessionId, { kind: "submitted" });
+  nextComposerSession();
   if (pendingEdit) clearEditMode(false);
   promptEl.value = "";
   promptEl.style.height = "auto";
@@ -1835,9 +1958,13 @@ function authHeaders(){
         $("loadBanner").classList.add("show");
       } else if (commitRes && commitRes.reason === "deleted_edited"){
         if (editingState && editingState.chatId === targetChatId){
-          if (promptEl.value || pendingImages.length){
-            preserveRecoveredDraft(promptEl.value, pendingImages, targetChatId, "deleted");
-          }
+          const oldSid = composerSessionId;
+          const recItem = (promptEl.value || pendingImages.length)
+            ? preserveRecoveredDraft(promptEl.value, pendingImages, targetChatId, "deleted")
+            : null;
+          attachSessionRoutes.set(oldSid, recItem
+            ? { kind: "recovered", item: recItem }
+            : { kind: "deferredRecovered", fromChatId: targetChatId, reason: "deleted" });
           clearEditMode(false);
           loadComposerDraft(activeChatId);
         }
@@ -1897,13 +2024,24 @@ $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.val
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
   const hadForeignOrphan = Boolean(editingState && editingState.chatId !== activeChatId);
-  if (hadForeignOrphan && (promptEl.value || pendingImages.length)){
-    preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+  const hadAnyEdit = Boolean(editingState);
+  if (hadForeignOrphan){
+    const oldSid = composerSessionId;
+    const recItem = (promptEl.value || pendingImages.length)
+      ? preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited")
+      : null;
+    attachSessionRoutes.set(oldSid, recItem
+      ? { kind: "recovered", item: recItem }
+      : { kind: "deferredRecovered", fromChatId: editingState.chatId, reason: "deleted_edited" });
+    nextComposerSession();
+  } else if (hadAnyEdit){
+    attachSessionRoutes.set(composerSessionId, { kind: "discarded" });
+    nextComposerSession();
   }
-  clearEditMode(Boolean(editingState));
+  clearEditMode(hadAnyEdit);
   const nc = makeChat();
   chats.unshift(nc);
-  switchActiveChat(nc.id, hadForeignOrphan);
+  switchActiveChat(nc.id, hadAnyEdit);
   saveChats(nc); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
