@@ -14,11 +14,17 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -3051,6 +3057,211 @@ void test_v040_usability_suite() {
                 { std::ifstream rf(r3_repo / "m-Q4_K_M.gguf.vx_rev"); std::getline(rf, rev_line1); }
                 AXD_EXPECT(p_ref.ok && rev_line1.find(sha_b + "|" + blob_sha) == 0,
                            "R3 P1-7: verified SHA cache hit refreshes .vx_rev commit SHA from SHA_A to SHA_B atomically");
+
+                // Case 6 (R4 P1-5): FITQ main cache-hit + tokenizer.json download failure MUST NOT
+                // mutate model.fitq.vx_rev from SHA_A to SHA_B — existing offline SHA_A cache stays usable!
+                const fs::path r4_p15_cache = p0dir / "r4_p15_fitq";
+                const fs::path r4_p15_repo = r4_p15_cache / "org__fitqatom";
+                fs::create_directories(r4_p15_repo, ec);
+                const std::string fitq_blob = "FITQ_ATOMIC_WEIGHTS_BLOB";
+                const std::string tok_a_blob = "{\"version\":\"1.0\",\"rev\":\"A\"}";
+                const std::string tok_b_blob = "{\"version\":\"1.0\",\"rev\":\"B_NEW\"}";
+                const std::string fitq_sha = vx::core::sha256_hex(fitq_blob.data(), fitq_blob.size());
+                const std::string tok_a_sha = vx::core::sha256_hex(tok_a_blob.data(), tok_a_blob.size());
+                const std::string tok_b_sha = vx::core::sha256_hex(tok_b_blob.data(), tok_b_blob.size());
+                { std::ofstream(r4_p15_repo / "model.fitq", std::ios::binary) << fitq_blob; }
+                { std::ofstream(r4_p15_repo / "model.fitq.vx_rev", std::ios::binary) << sha_a << "|" << fitq_sha << "\nref=main\n"; }
+                { std::ofstream(r4_p15_repo / "tokenizer.json", std::ios::binary) << tok_a_blob; }
+                { std::ofstream(r4_p15_repo / "tokenizer.json.vx_rev", std::ios::binary) << sha_a << "|" << tok_a_sha << "\nref=main\n"; }
+
+                SockT srv3 = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (srv3 != kInvalid) {
+                  sockaddr_in a3{};
+                  a3.sin_family = AF_INET;
+                  a3.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                  a3.sin_port = 0;
+                  socklen_t a3len = sizeof(a3);
+                  if (::bind(srv3, reinterpret_cast<sockaddr*>(&a3), sizeof(a3)) == 0 &&
+                      ::getsockname(srv3, reinterpret_cast<sockaddr*>(&a3), &a3len) == 0 &&
+                      ::listen(srv3, 16) == 0) {
+                    const uint16_t port3 = ntohs(a3.sin_port);
+                    std::atomic<bool> stop3{false};
+                    std::thread th3([&]() {
+                      while (!stop3.load(std::memory_order_acquire)) {
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        FD_SET(srv3, &rfds);
+                        timeval tv{0, 50000};
+                        if (::select(static_cast<int>(srv3) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                        SockT cs = ::accept(srv3, nullptr, nullptr);
+                        if (cs == kInvalid) continue;
+                        char rb[2048]{};
+                        const int rn = static_cast<int>(::recv(cs, rb, sizeof(rb) - 1, 0));
+                        std::string rs(rb, rn > 0 ? static_cast<size_t>(rn) : 0u);
+                        std::string resp;
+                        if (rs.find("/revision/main") != std::string::npos) {
+                          const std::string body = "{\"sha\":\"" + sha_b + "\"}";
+                          resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        } else if (rs.find("/tree/" + sha_b) != std::string::npos) {
+                          const std::string body =
+                              "[{\"type\":\"file\",\"path\":\"model.fitq\",\"size\":" + std::to_string(fitq_blob.size()) +
+                              ",\"lfs\":{\"oid\":\"" + fitq_sha + "\",\"size\":" + std::to_string(fitq_blob.size()) + "}},"
+                              "{\"type\":\"file\",\"path\":\"tokenizer.json\",\"size\":" + std::to_string(tok_b_blob.size()) +
+                              ",\"lfs\":{\"oid\":\"" + tok_b_sha + "\",\"size\":" + std::to_string(tok_b_blob.size()) + "}}]";
+                          resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        } else {
+                          resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                        }
+                        (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                        close_sock(cs);
+                      }
+                    });
+                    axd::cli::PullOptions popts_p15;
+                    popts_p15.cache_dir = r4_p15_cache;
+                    popts_p15.api_base = "http://127.0.0.1:" + std::to_string(port3);
+                    popts_p15.quiet = true;
+                    const auto p_fail = axd::cli::pull_hf_model("hf:org/fitqatom@main", popts_p15);
+                    stop3.store(true, std::memory_order_release);
+                    th3.join();
+                    std::string m_rev1, t_rev1;
+                    { std::ifstream rf(r4_p15_repo / "model.fitq.vx_rev"); std::getline(rf, m_rev1); }
+                    { std::ifstream rf(r4_p15_repo / "tokenizer.json.vx_rev"); std::getline(rf, t_rev1); }
+                    axd::cli::PullOptions popts_p15_off = popts_p15;
+                    popts_p15_off.api_base = "http://127.0.0.1:1";
+                    const auto p_off = axd::cli::pull_hf_model("hf:org/fitqatom@main", popts_p15_off);
+                    AXD_EXPECT(!p_fail.ok &&
+                                   m_rev1.find(sha_a + "|" + fitq_sha) == 0 &&
+                                   t_rev1.find(sha_a + "|" + tok_a_sha) == 0 &&
+                                   !fs::exists(r4_p15_repo / "model.fitq.vx_rev.vx_dl", ec) &&
+                                   p_off.ok,
+                               "R4 P1-5: failed tokenizer download preserves SHA_A model.fitq.vx_rev atomically so offline cache stays usable");
+                  }
+                  close_sock(srv3);
+                }
+
+                // Case 7 (R4 P1-6): File replaced while Pull C waits on RepoPullLock MUST force
+                // re-validation & download inside lock instead of stamping SHA_C onto Rev B bytes!
+                const fs::path r4_p16_cache = p0dir / "r4_p16_lockrace";
+                const fs::path r4_p16_repo = r4_p16_cache / "org__lockrace";
+                fs::create_directories(r4_p16_repo, ec);
+                const std::string sha_c = "cccccccccccccccccccccccccccccccccccccccc";
+                const std::string blob_c = "GGUF_REV_C_BYTES_ORIGINAL";
+                const std::string blob_b = "GGUF_REV_B_DIFFERENT_BYTES_REPLACED";
+                const std::string sha_c_blob = vx::core::sha256_hex(blob_c.data(), blob_c.size());
+                const std::string sha_b_blob = vx::core::sha256_hex(blob_b.data(), blob_b.size());
+                { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf", std::ios::binary) << blob_c; }
+                { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary) << sha_a << "|" << sha_c_blob << "\nref=main\n"; }
+
+                SockT srv4 = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (srv4 != kInvalid) {
+                  sockaddr_in a4{};
+                  a4.sin_family = AF_INET;
+                  a4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                  a4.sin_port = 0;
+                  socklen_t a4len = sizeof(a4);
+                  if (::bind(srv4, reinterpret_cast<sockaddr*>(&a4), sizeof(a4)) == 0 &&
+                      ::getsockname(srv4, reinterpret_cast<sockaddr*>(&a4), &a4len) == 0 &&
+                      ::listen(srv4, 16) == 0) {
+                    const uint16_t port4 = ntohs(a4.sin_port);
+                    std::atomic<bool> stop4{false};
+                    std::atomic<bool> tree_served{false};
+                    std::atomic<int> resolve_hits{0};
+                    std::thread th4([&]() {
+                      while (!stop4.load(std::memory_order_acquire)) {
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        FD_SET(srv4, &rfds);
+                        timeval tv{0, 50000};
+                        if (::select(static_cast<int>(srv4) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                        SockT cs = ::accept(srv4, nullptr, nullptr);
+                        if (cs == kInvalid) continue;
+                        char rb[2048]{};
+                        const int rn = static_cast<int>(::recv(cs, rb, sizeof(rb) - 1, 0));
+                        std::string rs(rb, rn > 0 ? static_cast<size_t>(rn) : 0u);
+                        std::string body;
+                        std::string ctype = "application/json";
+                        if (rs.find("/revision/main") != std::string::npos) {
+                          body = "{\"sha\":\"" + sha_c + "\"}";
+                        } else if (rs.find("/tree/" + sha_c) != std::string::npos) {
+                          body = "[{\"type\":\"file\",\"path\":\"m-Q4_K_M.gguf\",\"size\":" + std::to_string(blob_c.size()) +
+                                 ",\"lfs\":{\"oid\":\"" + sha_c_blob + "\",\"size\":" + std::to_string(blob_c.size()) + "}}]";
+                          tree_served.store(true, std::memory_order_release);
+                        } else if (rs.find("/resolve/" + sha_c + "/m-Q4_K_M.gguf") != std::string::npos) {
+                          resolve_hits.fetch_add(1, std::memory_order_acq_rel);
+                          body = blob_c;
+                          ctype = "application/octet-stream";
+                        } else {
+                          body = "[]";
+                        }
+                        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: " + ctype + "\r\nContent-Length: " +
+                                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                        (void)::send(cs, resp.data(), static_cast<int>(resp.size()), 0);
+                        close_sock(cs);
+                      }
+                    });
+
+                    // Hold real OS-level `.vx_pull.lock` while Pull C runs pre-lock check and blocks on lock!
+                    const fs::path lk_path = r4_p16_repo / ".vx_pull.lock";
+#if defined(_WIN32)
+                    HANDLE lk_h = CreateFileW(lk_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                              FILE_ATTRIBUTE_NORMAL, nullptr);
+                    OVERLAPPED lk_ov{};
+                    const bool lk_ok = (lk_h != INVALID_HANDLE_VALUE) &&
+                                       (LockFileEx(lk_h, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &lk_ov) != 0);
+#else
+                    int lk_fd = ::open(lk_path.c_str(), O_CREAT | O_RDWR, 0644);
+                    const bool lk_ok = (lk_fd >= 0) && (::flock(lk_fd, LOCK_EX) == 0);
+#endif
+                    AXD_EXPECT(lk_ok, "R4 P1-6: test acquired OS RepoPullLock");
+                    axd::cli::PullOptions popts_p16;
+                    popts_p16.cache_dir = r4_p16_cache;
+                    popts_p16.api_base = "http://127.0.0.1:" + std::to_string(port4);
+                    popts_p16.quiet = true;
+                    axd::cli::PullResult p_c{};
+                    std::thread pull_c_th([&]() {
+                      p_c = axd::cli::pull_hf_model("hf:org/lockrace@main", popts_p16);
+                    });
+                    for (int w = 0; w < 200 && !tree_served.load(std::memory_order_acquire); ++w) {
+                      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    // Give Pull C time to finish pre-lock SHA check on blob_c and block waiting on RepoPullLock
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    // Simulate Pull B replacing the live file with Rev B bytes before releasing lock!
+                    { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf", std::ios::binary | std::ios::trunc) << blob_b; }
+                    { std::ofstream(r4_p16_repo / "m-Q4_K_M.gguf.vx_rev", std::ios::binary | std::ios::trunc)
+                          << sha_b << "|" << sha_b_blob << "\nref=main\n"; }
+#if defined(_WIN32)
+                    if (lk_h != INVALID_HANDLE_VALUE) {
+                      (void)UnlockFileEx(lk_h, 0, MAXDWORD, MAXDWORD, &lk_ov);
+                      CloseHandle(lk_h);
+                    }
+#else
+                    if (lk_fd >= 0) {
+                      (void)::flock(lk_fd, LOCK_UN);
+                      ::close(lk_fd);
+                    }
+#endif
+                    pull_c_th.join();
+                    stop4.store(true, std::memory_order_release);
+                    th4.join();
+
+                    std::string final_bytes, final_rev1;
+                    {
+                      std::ifstream bf(r4_p16_repo / "m-Q4_K_M.gguf", std::ios::binary);
+                      final_bytes.assign(std::istreambuf_iterator<char>(bf), std::istreambuf_iterator<char>());
+                    }
+                    { std::ifstream rf(r4_p16_repo / "m-Q4_K_M.gguf.vx_rev"); std::getline(rf, final_rev1); }
+                    AXD_EXPECT(p_c.ok &&
+                                   resolve_hits.load(std::memory_order_acquire) >= 1 &&
+                                   final_bytes == blob_c &&
+                                   final_rev1.find(sha_c + "|" + sha_c_blob) == 0,
+                               "R4 P1-6: concurrent lock-holder replacement forces in-lock re-validation & download instead of stamping SHA_C onto Rev B bytes");
+                  }
+                  close_sock(srv4);
+                }
               }
               close_sock(srv2);
             }
@@ -3278,9 +3489,12 @@ void test_v040_usability_suite() {
                        html.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
                        html.find("parsedMaxTok >= 1") != std::string::npos &&
                        html.find("replaceMsgId") != std::string::npos &&
+                       html.find("sawDone && sawFinishReason && hasContent") != std::string::npos &&
+                       html.find("edit_conflict") != std::string::npos &&
+                       html.find("pinnedChatId") != std::string::npos &&
                        html.find("cm.text.length > ex.text.length") == std::string::npos &&
                        html.find("chosenModel !== \"default\"") == std::string::npos,
-                   "R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5: Dense WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen, and zero text-length heuristic");
+                   "R3/R4 + BX WebUI: Dense WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen completion proof, edit conflict guard, and pinned chat sends");
       }
 
       fs::remove_all(p0dir, ec);

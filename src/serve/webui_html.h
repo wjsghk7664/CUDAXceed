@@ -282,23 +282,37 @@ function sameChatContent(a, b){
 }
 function mergeMessagesById(diskMsgs, localMsgs, mergedDel, activeTurnMsgId = null){
   const out = [];
-  const idxById = new Map();
+  const seenIds = new Set();
   for (const m of (diskMsgs || [])){
     if (!m || isMsgDeleted(m, mergedDel)) continue;
     const cm = cloneMsg(m);
-    if (!idxById.has(cm.id)){
-      idxById.set(cm.id, out.length);
+    if (!seenIds.has(cm.id)){
+      seenIds.add(cm.id);
       out.push(cm);
     }
   }
   for (const m of (localMsgs || [])){
     if (!m || isMsgDeleted(m, mergedDel)) continue;
     const cm = cloneMsg(m);
-    if (!idxById.has(cm.id)){
-      idxById.set(cm.id, out.length);
+    if (!seenIds.has(cm.id)){
+      seenIds.add(cm.id);
+      // P1-3: Restore regenerated/concurrent assistant replies right after their parentUserMsgId
+      // so Q1 -> A1-new -> Q2 -> A2 ordering stays intact instead of appending A1-new at the end!
+      if (cm.role === "assistant" && cm.parentUserMsgId){
+        const pIdx = out.findIndex(x => x && x.id === cm.parentUserMsgId);
+        if (pIdx >= 0){
+          let insIdx = pIdx + 1;
+          while (insIdx < out.length && out[insIdx] && out[insIdx].role === "assistant" && out[insIdx].parentUserMsgId === cm.parentUserMsgId){
+            insIdx++;
+          }
+          out.splice(insIdx, 0, cm);
+          continue;
+        }
+      }
       out.push(cm);
     } else if (activeTurnMsgId && cm.id === activeTurnMsgId){
-      out[idxById.get(cm.id)] = cm;
+      const exIdx = out.findIndex(x => x && x.id === cm.id);
+      if (exIdx >= 0) out[exIdx] = cm;
     }
   }
   return out;
@@ -489,7 +503,7 @@ let chats = loadChatsFromStorage();
 if (!chats.length) chats = [makeChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
-let editingState = null;  // { chatId, index }
+let editingState = null;  // { chatId, msgId, baseRev, displayIdx, origText }
 let abortCtrl = null;
 let activeTurnState = null;  // { chatId, msgId, baseRev }
 let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
@@ -565,7 +579,7 @@ function syncFromStorageSync(){
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
     const remote = loadChatsFromStorage();
     const needsPersist = [];
-    chats = mergeChatLists(abortCtrl ? [activeChat()] : chats, remote, deleted, activeTurnState, needsPersist);
+    chats = mergeChatLists(chats, remote, deleted, activeTurnState, needsPersist);
     for (const rec of needsPersist){
       if (rec && rec.id && !deleted[rec.id]){
         localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
@@ -601,8 +615,8 @@ function clearEditMode(resetDraft = false){
     renderImageStrip();
   }
 }
-function showEditMode(chatId, idx){
-  editingState = { chatId, index: idx };
+function showEditMode(chatId, msgId, baseRev, displayIdx, origText = ""){
+  editingState = { chatId, msgId, baseRev, displayIdx, origText };
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -610,7 +624,8 @@ function showEditMode(chatId, idx){
     eb.style.cssText = "display:flex;align-items:center;justify-content:space-between;padding:4px 10px;margin-bottom:6px;border-radius:8px;background:rgba(59,130,246,.14);font-size:12px;";
     promptEl.parentNode.insertBefore(eb, promptEl);
   }
-  const label = lang === "ko" ? `메시지 #${idx + 1} 편집 중 (전송 시 반영)` : `Editing message #${idx + 1} (applied on send)`;
+  const num = (typeof displayIdx === "number" && displayIdx >= 0) ? (displayIdx + 1) : 1;
+  const label = lang === "ko" ? `메시지 #${num} 편집 중 (전송 시 반영)` : `Editing message #${num} (applied on send)`;
   eb.innerHTML = `<span>${label}</span>`;
   const cb = document.createElement("button");
   cb.className = "msg-act";
@@ -629,7 +644,7 @@ function applyI18n(){
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  if (editingState) showEditMode(editingState.chatId, editingState.index);
+  if (editingState) showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.displayIdx, editingState.origText);
   renderChat();
 }
 
@@ -795,10 +810,14 @@ function buildMsgNode(msg, idx){
     edBtn.textContent = t("edit");
     edBtn.onclick = () => {
       if (abortCtrl) return;
-      promptEl.value = msg.text || "";
-      pendingImages = (msg.images || []).slice();
+      const c = activeChat();
+      ensureMessageIds(c);
+      const targetMsg = c.messages[idx];
+      if (!targetMsg || !targetMsg.id) return;
+      promptEl.value = targetMsg.text || "";
+      pendingImages = (targetMsg.images || []).slice();
       renderImageStrip();
-      showEditMode(activeChat().id, idx);
+      showEditMode(c.id, targetMsg.id, c.rev || 1, idx, targetMsg.text || "");
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -813,7 +832,7 @@ function buildMsgNode(msg, idx){
       ensureMessageIds(c);
       const lastMsg = c.messages[c.messages.length - 1];
       if (!lastMsg || lastMsg.role !== "assistant") return;
-      runAssistantTurn({ replaceMsgId: lastMsg.id });
+      runAssistantTurn({ chatId: c.id, replaceMsgId: lastMsg.id, baseRev: c.rev || 1 });
     };
     acts.appendChild(rgBtn);
   }
@@ -1007,13 +1026,21 @@ function authHeaders(){
 
 async function runAssistantTurn(opts){
   const replaceMsgId = (opts && opts.replaceMsgId) || "";
-  const c = activeChat();
+  const pinnedChatId = (opts && opts.chatId) || "";
+  const pinnedUserMsgId = (opts && opts.userMsgId) || "";
+  const turnChatId = pinnedChatId || activeChatId;
+  const deletedPre = readJsonKey(CHAT_DEL_KEY, {});
+  if (!turnChatId || deletedPre[turnChatId]) return;
+  const c = pinnedChatId ? chats.find(x => x && x.id === pinnedChatId) : activeChat();
+  if (!c) return;
   ensureMessageIds(c);
+  if (pinnedUserMsgId && !c.messages.some(m => m && m.id === pinnedUserMsgId)) return;
+
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
   if (sys) apiMessages.push({ role: "system", content: sys });
   for (const m of c.messages){
-    if (replaceMsgId && m.id === replaceMsgId) continue;
+    if (replaceMsgId && m.id === replaceMsgId) break;
     if (m.role === "user" && m.images && m.images.length){
       const parts = m.images.map(u => ({ type: "image_url", image_url: { url: u } }));
       if (m.text) parts.push({ type: "text", text: m.text });
@@ -1024,40 +1051,62 @@ async function runAssistantTurn(opts){
       if (m.tool_calls && m.tool_calls.length) o.tool_calls = m.tool_calls;
       apiMessages.push(o);
     }
+    if (pinnedUserMsgId && m.id === pinnedUserMsgId) break;
   }
 
   const selectedModel = $("modelSelect").value || serverInfo.model || "";
   const chosenModel = selectedModel || "default";
-  const turnChatId = c.id;
-  const turnBaseRev = c.rev || 1;
+  const turnBaseRev = (opts && typeof opts.baseRev === "number") ? opts.baseRev : (c.rev || 1);
   const turnMsgId = makeMsgId();
-  let parentUserMsgId = "";
-  for (let i = c.messages.length - 1; i >= 0; i--){
-    if (replaceMsgId && c.messages[i] && c.messages[i].id === replaceMsgId) continue;
-    if (c.messages[i] && c.messages[i].role === "user" && c.messages[i].id){ parentUserMsgId = c.messages[i].id; break; }
+  let parentUserMsgId = pinnedUserMsgId;
+  if (!parentUserMsgId && replaceMsgId){
+    const oldIdx = c.messages.findIndex(m => m && m.id === replaceMsgId);
+    if (oldIdx >= 0 && c.messages[oldIdx].parentUserMsgId){
+      parentUserMsgId = c.messages[oldIdx].parentUserMsgId;
+    } else {
+      const start = oldIdx >= 0 ? oldIdx - 1 : c.messages.length - 1;
+      for (let i = start; i >= 0; i--){
+        if (c.messages[i] && c.messages[i].role === "user" && c.messages[i].id){ parentUserMsgId = c.messages[i].id; break; }
+      }
+    }
+  }
+  if (!parentUserMsgId){
+    for (let i = c.messages.length - 1; i >= 0; i--){
+      if (replaceMsgId && c.messages[i] && c.messages[i].id === replaceMsgId) continue;
+      if (c.messages[i] && c.messages[i].role === "user" && c.messages[i].id){ parentUserMsgId = c.messages[i].id; break; }
+    }
   }
   const aMsg = { id: turnMsgId, parentUserMsgId, role: "assistant", model: chosenModel, text: "", reasoning: "", tool_calls: [], thinkSec: 0, meta: null };
+  const isViewingTurn = () => activeChatId === turnChatId;
   let wrap = null, bodyEl = null;
   if (replaceMsgId){
-    renderChat();
-    const oldNodes = chatEl.querySelectorAll(".msg.assistant");
-    if (oldNodes.length) oldNodes[oldNodes.length - 1].style.opacity = "0.45";
-    const nodeObj = buildMsgNode(aMsg, c.messages.length);
-    wrap = nodeObj.wrap;
-    bodyEl = nodeObj.body;
-    chatEl.appendChild(wrap);
-    chatEl.scrollTop = chatEl.scrollHeight;
+    if (isViewingTurn()){
+      renderChat();
+      const oldNodes = chatEl.querySelectorAll(".msg.assistant");
+      if (oldNodes.length) oldNodes[oldNodes.length - 1].style.opacity = "0.45";
+      const nodeObj = buildMsgNode(aMsg, c.messages.length);
+      wrap = nodeObj.wrap;
+      bodyEl = nodeObj.body;
+      chatEl.appendChild(wrap);
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
   } else {
     c.messages.push(aMsg);
-    renderChat();
-    const nodes = chatEl.querySelectorAll(".msg.assistant");
-    wrap = nodes[nodes.length - 1];
-    bodyEl = wrap.querySelector(".md");
+    if (isViewingTurn()){
+      renderChat();
+      const nodes = chatEl.querySelectorAll(".msg.assistant");
+      wrap = nodes[nodes.length - 1];
+      bodyEl = wrap ? wrap.querySelector(".md") : null;
+    }
   }
   let thinkDetails = null, thinkBody = null, thinkSum = null;
   let thinkT0 = 0;
   let turnOk = false;
+  let turnFailed = false;
+  let turnAborted = false;
   let turnErrMsg = "";
+  let sawDone = false;
+  let sawFinishReason = false;
 
   abortCtrl = new AbortController();
   activeTurnState = { chatId: turnChatId, msgId: turnMsgId, baseRev: turnBaseRev };
@@ -1075,8 +1124,9 @@ async function runAssistantTurn(opts){
         body: JSON.stringify({ model: chosenModel }), signal: abortCtrl.signal
       });
       if (!lr.ok && lr.status !== 501){
+        turnFailed = true;
         turnErrMsg = `HTTP ${lr.status}: ` + await lr.text();
-        if (!replaceMsgId){ aMsg.text = turnErrMsg; bodyEl.textContent = aMsg.text; }
+        if (!replaceMsgId){ aMsg.text = turnErrMsg; if (bodyEl && isViewingTurn()) bodyEl.textContent = aMsg.text; }
         return;
       }
       await pollStatus();
@@ -1106,18 +1156,72 @@ async function runAssistantTurn(opts){
       method: "POST", headers: authHeaders(), body: JSON.stringify(reqBody), signal: abortCtrl.signal
     });
     if (!resp.ok){
+      turnFailed = true;
       turnErrMsg = `HTTP ${resp.status}: ` + await resp.text();
-      if (!replaceMsgId){ aMsg.text = turnErrMsg; bodyEl.textContent = aMsg.text; }
+      if (!replaceMsgId){ aMsg.text = turnErrMsg; if (bodyEl && isViewingTurn()) bodyEl.textContent = aMsg.text; }
       return;
     }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
-    let buf = "", finalMeta = null, finalUsage = null, renderTick = 0, gotAnyEvent = false;
+    let buf = "", finalMeta = null, finalUsage = null, renderTick = 0;
     const paintMd = () => {
+      if (!bodyEl || !isViewingTurn()) return;
       const r = renderMarkdown(aMsg.text);
       bodyEl.innerHTML = r.html;
       wireCopyButtons(bodyEl, r.blocks);
       chatEl.scrollTop = chatEl.scrollHeight;
+    };
+    const processFrame = (frame) => {
+      for (const line of frame.split("\n")){
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (payload === "[DONE]"){ sawDone = true; continue; }
+        const ev = JSON.parse(payload);
+        if (ev.error){
+          throw new Error((ev.error && ev.error.message) ? ev.error.message : JSON.stringify(ev.error));
+        }
+        if (ev.choices && ev.choices.length){
+          const ch0 = ev.choices[0];
+          const fr = ch0.finish_reason;
+          if (typeof fr === "string" && fr.length > 0 && fr !== "cancelled" && fr !== "error"){
+            sawFinishReason = true;
+          }
+          const delta = ch0.delta || {};
+          if (delta.reasoning_content){
+            if (!thinkDetails && wrap && bodyEl && isViewingTurn()){
+              thinkT0 = performance.now();
+              thinkDetails = document.createElement("details");
+              thinkDetails.className = "think";
+              thinkDetails.open = true;
+              thinkSum = document.createElement("summary");
+              thinkBody = document.createElement("div");
+              thinkBody.className = "think-body";
+              thinkDetails.appendChild(thinkSum);
+              thinkDetails.appendChild(thinkBody);
+              wrap.insertBefore(thinkDetails, bodyEl);
+            } else if (!thinkT0){
+              thinkT0 = performance.now();
+            }
+            aMsg.reasoning += delta.reasoning_content;
+            aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
+            if (thinkSum && thinkBody && isViewingTurn()){
+              thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
+              thinkBody.textContent = aMsg.reasoning;
+            }
+          }
+          if (delta.content){
+            if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
+            aMsg.text += delta.content;
+            const now = performance.now();
+            if (now - renderTick > 45){ renderTick = now; paintMd(); }
+          }
+          if (delta.tool_calls && delta.tool_calls.length){
+            for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
+          }
+        }
+        if (ev.meta_info) finalMeta = ev.meta_info;
+        if (ev.usage) finalUsage = ev.usage;
+      }
     };
     while (true){
       const { value, done } = await reader.read();
@@ -1127,62 +1231,28 @@ async function runAssistantTurn(opts){
       while ((idx = buf.indexOf("\n\n")) !== -1){
         const frame = buf.slice(0, idx).trim();
         buf = buf.slice(idx + 2);
-        for (const line of frame.split("\n")){
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (payload === "[DONE]"){ gotAnyEvent = true; continue; }
-          const ev = JSON.parse(payload);
-          gotAnyEvent = true;
-          if (ev.error){
-            throw new Error((ev.error && ev.error.message) ? ev.error.message : JSON.stringify(ev.error));
-          }
-          if (ev.choices && ev.choices.length){
-            const delta = ev.choices[0].delta || {};
-            if (delta.reasoning_content){
-              if (!thinkDetails){
-                thinkT0 = performance.now();
-                thinkDetails = document.createElement("details");
-                thinkDetails.className = "think";
-                thinkDetails.open = true;
-                thinkSum = document.createElement("summary");
-                thinkBody = document.createElement("div");
-                thinkBody.className = "think-body";
-                thinkDetails.appendChild(thinkSum);
-                thinkDetails.appendChild(thinkBody);
-                wrap.insertBefore(thinkDetails, bodyEl);
-              }
-              aMsg.reasoning += delta.reasoning_content;
-              aMsg.thinkSec = (performance.now() - thinkT0) / 1000;
-              thinkSum.textContent = `${t("thinking")} (${aMsg.thinkSec.toFixed(1)}s)`;
-              thinkBody.textContent = aMsg.reasoning;
-            }
-            if (delta.content){
-              if (thinkDetails && thinkDetails.open && !aMsg.text) thinkDetails.open = false;
-              aMsg.text += delta.content;
-              const now = performance.now();
-              if (now - renderTick > 45){ renderTick = now; paintMd(); }
-            }
-            if (delta.tool_calls && delta.tool_calls.length){
-              for (const tc of delta.tool_calls) aMsg.tool_calls.push(tc);
-            }
-          }
-          if (ev.meta_info) finalMeta = ev.meta_info;
-          if (ev.usage) finalUsage = ev.usage;
-        }
+        if (frame) processFrame(frame);
       }
     }
+    if (buf.trim()) processFrame(buf.trim());
     paintMd();
     if (finalMeta && finalUsage){
       const cached = (finalUsage.prompt_tokens_details && finalUsage.prompt_tokens_details.cached_tokens) || 0;
       aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
     }
-    if (gotAnyEvent || aMsg.text || aMsg.reasoning || aMsg.tool_calls.length){
+    // P0-1: Require clean terminal completion (sawDone && sawFinishReason) AND non-empty payload
+    // before replacing an existing regenerated assistant answer!
+    const hasContent = Boolean((aMsg.text || "").trim().length > 0 || (aMsg.reasoning || "").trim().length > 0 || (aMsg.tool_calls && aMsg.tool_calls.length > 0));
+    if (!turnFailed && !turnAborted && sawDone && sawFinishReason && hasContent){
       turnOk = true;
-    } else {
-      turnErrMsg = "[Error: Empty SSE stream]";
+    } else if (!turnAborted && !turnErrMsg){
+      turnErrMsg = !hasContent ? "[Error: Empty response]" : "[Error: Incomplete SSE stream]";
     }
   } catch (e){
-    if (e.name !== "AbortError"){
+    if (e && e.name === "AbortError"){
+      turnAborted = true;
+    } else {
+      turnFailed = true;
       turnErrMsg = `[Error: ${e.message}]`;
       if (!replaceMsgId) aMsg.text += `\n${turnErrMsg}`;
     }
@@ -1191,9 +1261,11 @@ async function runAssistantTurn(opts){
     activeTurnState = null;
     sendBtn.textContent = t("send");
     sendBtn.className = "";
+    const deletedNow = readJsonKey(CHAT_DEL_KEY, {});
+    const chatDeleted = Boolean(deletedNow[turnChatId]);
     if (replaceMsgId){
-      if (turnOk){
-        const targetChat = chats.find(x => x.id === turnChatId) || c;
+      if (turnOk && !chatDeleted){
+        const targetChat = chats.find(x => x && x.id === turnChatId) || c;
         ensureMessageIds(targetChat);
         const repIdx = targetChat.messages.findIndex(m => m && m.id === replaceMsgId);
         if (repIdx >= 0) targetChat.messages[repIdx] = aMsg;
@@ -1211,14 +1283,16 @@ async function runAssistantTurn(opts){
         pollStatus();
       }
     } else {
-      const targetChat = chats.find(x => x.id === turnChatId) || c;
-      ensureMessageIds(targetChat);
-      const exIdx = targetChat.messages.findIndex(m => m && m.id === turnMsgId);
-      if (exIdx >= 0) targetChat.messages[exIdx] = aMsg;
-      else targetChat.messages.push(aMsg);
-      targetChat._baseRev = turnBaseRev;
-      touchChat(targetChat);
-      await saveChats(targetChat, turnBaseRev, turnMsgId);
+      if (!chatDeleted){
+        const targetChat = chats.find(x => x && x.id === turnChatId) || c;
+        ensureMessageIds(targetChat);
+        const exIdx = targetChat.messages.findIndex(m => m && m.id === turnMsgId);
+        if (exIdx >= 0) targetChat.messages[exIdx] = aMsg;
+        else targetChat.messages.push(aMsg);
+        targetChat._baseRev = turnBaseRev;
+        touchChat(targetChat);
+        await saveChats(targetChat, turnBaseRev, turnMsgId);
+      }
       renderSidebar(); renderChat(); pollStatus();
     }
     promptEl.focus();
@@ -1230,31 +1304,111 @@ async function runAssistantTurn(opts){
   if (abortCtrl){ abortCtrl.abort(); return; }
   const text = promptEl.value.trim();
   if (!text && !pendingImages.length) return;
-  const c = activeChat();
-  ensureMessageIds(c);
-  const prevRev = c.rev || 0;
-  c._baseRev = prevRev;
-  if (editingState && editingState.chatId === c.id && editingState.index >= 0 && editingState.index < c.messages.length){
-    const delTs = Date.now();
-    for (const removed of c.messages.slice(editingState.index)){
-      if (removed && removed.id) c.deletedMsgIds[removed.id] = delTs;
-    }
-    c.messages = c.messages.slice(0, editingState.index);
-    clearEditMode(false);
-  } else if (editingState && editingState.chatId !== c.id) {
-    clearEditMode(false);
-  }
-  if (!c.title) c.title = (text || "Image chat").slice(0, 34);
+  // P1-4: Pin target chat, edit metadata, draft, and user message ID BEFORE any async await!
+  const initChat = activeChat();
+  if (!initChat || !initChat.id) return;
+  ensureMessageIds(initChat);
+  const targetChatId = initChat.id;
+  const pendingEdit = (editingState && editingState.chatId === targetChatId) ? { ...editingState } : null;
+  const hasForeignEdit = Boolean(editingState && editingState.chatId !== targetChatId);
+  const imgsCopy = pendingImages.slice();
   const uMsgId = makeMsgId();
-  c.messages.push({ id: uMsgId, role: "user", text, images: pendingImages.slice() });
-  touchChat(c);
+  const localBaseRev = initChat.rev || 0;
+
+  const commitRes = await withStorageLock(() => {
+    try {
+      migrateLegacyIfNeededSync();
+      const deleted = readJsonKey(CHAT_DEL_KEY, {});
+      if (deleted[targetChatId]){
+        syncFromStorageSync();
+        return { ok: false, reason: "deleted" };
+      }
+      const disk = readJsonKey(CHAT_KEY_PFX + targetChatId, null);
+      const memChat = chats.find(x => x && x.id === targetChatId) || initChat;
+      const baseChat = disk
+        ? { ...disk, messages: (disk.messages || []).map(cloneMsg), deletedMsgIds: { ...(disk.deletedMsgIds || {}) } }
+        : { ...memChat, messages: (memChat.messages || []).map(cloneMsg), deletedMsgIds: { ...(memChat.deletedMsgIds || {}) } };
+      ensureMessageIds(baseChat);
+      const baseRev = baseChat.rev || 1;
+
+      if (pendingEdit){
+        const editIdx = baseChat.messages.findIndex(m => m && m.id === pendingEdit.msgId);
+        const diskRev = disk ? (disk.rev || 1) : (memChat.rev || 1);
+        // P0-2: Re-verify target message ID & revision inside the lock; abort on conflict without truncating!
+        if (editIdx < 0 || diskRev !== pendingEdit.baseRev){
+          syncFromStorageSync();
+          return { ok: false, reason: "edit_conflict" };
+        }
+        const delTs = Date.now();
+        const prefixUserIds = new Set();
+        for (let i = 0; i < editIdx; i++){
+          if (baseChat.messages[i] && baseChat.messages[i].role === "user" && baseChat.messages[i].id){
+            prefixUserIds.add(baseChat.messages[i].id);
+          }
+        }
+        const kept = baseChat.messages.slice(0, editIdx);
+        for (let i = editIdx; i < baseChat.messages.length; i++){
+          const m = baseChat.messages[i];
+          if (!m) continue;
+          if (m.role === "assistant" && m.parentUserMsgId && prefixUserIds.has(m.parentUserMsgId)){
+            kept.push(m);
+          } else if (m.id){
+            baseChat.deletedMsgIds[m.id] = delTs;
+          }
+        }
+        baseChat.messages = kept;
+      }
+
+      if (!baseChat.title) baseChat.title = (text || "Image chat").slice(0, 34);
+      baseChat.messages.push({ id: uMsgId, role: "user", text, images: imgsCopy });
+      baseChat._baseRev = disk ? baseRev : localBaseRev;
+      touchChat(baseChat);
+      const nextRec = mergeTwoChats(disk, baseChat, baseChat._baseRev, uMsgId);
+      localStorage.setItem(CHAT_KEY_PFX + targetChatId, JSON.stringify(nextRec));
+
+      const updatedChat = { ...nextRec, _baseRev: nextRec.rev, _dirty: false };
+      const liveIdx = chats.findIndex(x => x && x.id === targetChatId);
+      if (liveIdx >= 0) chats[liveIdx] = updatedChat;
+      else chats.unshift(updatedChat);
+
+      const needsPersist = [];
+      const merged = mergeChatLists(chats, loadChatsFromStorage(), deleted, activeTurnState, needsPersist);
+      for (const rec of needsPersist){
+        if (rec && rec.id && !deleted[rec.id]){
+          localStorage.setItem(CHAT_KEY_PFX + rec.id, JSON.stringify(sanitizeChatForDisk(rec)));
+        }
+      }
+      chats = merged.length ? merged : [makeChat()];
+      localStorage.setItem(CHAT_ORDER_KEY, JSON.stringify(chats.map(x => x.id)));
+      return { ok: true, chatId: targetChatId, userMsgId: uMsgId, baseRev: nextRec.rev };
+    } catch (e) {
+      showStorageFullWarning();
+      return { ok: false, reason: "storage_error" };
+    }
+  });
+
+  if (!commitRes || !commitRes.ok){
+    if (commitRes && commitRes.reason === "edit_conflict"){
+      clearEditMode(false);
+      renderSidebar(); renderChat();
+      $("loadBanner").textContent = lang === "ko"
+        ? "편집 취소: 다른 탭에서 대화가 갱신되었습니다. 작성 중인 초안은 유지되었습니다."
+        : "Edit canceled: this chat changed in another tab. Your draft was preserved.";
+      $("loadBanner").classList.add("show");
+    } else if (commitRes && commitRes.reason === "deleted"){
+      clearEditMode(false);
+      renderSidebar(); renderChat();
+    }
+    return;
+  }
+
+  if (pendingEdit || hasForeignEdit) clearEditMode(false);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
   renderImageStrip();
-  await saveChats(c, prevRev, uMsgId);
   renderSidebar(); renderChat();
-  runAssistantTurn();
+  await runAssistantTurn({ chatId: commitRes.chatId, userMsgId: commitRes.userMsgId, baseRev: commitRes.baseRev });
 }
 
 sendBtn.onclick = sendOrStop;

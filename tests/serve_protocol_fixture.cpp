@@ -7182,9 +7182,12 @@ void test_v040_usability_suite() {
               r_ui->body.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
               r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
               r_ui->body.find("replaceMsgId") != std::string::npos &&
+              r_ui->body.find("sawDone && sawFinishReason && hasContent") != std::string::npos &&
+              r_ui->body.find("edit_conflict") != std::string::npos &&
+              r_ui->body.find("pinnedChatId") != std::string::npos &&
               r_ui->body.find("cm.text.length > ex.text.length") == std::string::npos &&
               r_ui->body.find("chosenModel !== \"default\"") == std::string::npos,
-          "R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5(serve): Unified WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen, and zero text-length heuristic");
+          "R3/R4 + BX WebUI(serve): Unified WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen completion proof, edit conflict guard, and pinned chat sends");
 
     // R2 Hygiene #9 + R3 P1-4: Default HttpConfig CORS is disabled (""), SAME-ORIGIN browser POSTs SUCCEED (200)
     // without emitting ACAO, while CROSS-ORIGIN browser POSTs are BLOCKED (403 forbidden_origin)!

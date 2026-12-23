@@ -2573,89 +2573,70 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       verified_selected_paths.push_back(repo_dir / vx::platform::utf8_path(rf.local_name));
     }
 
-    // Refresh `.vx_rev` provenance on verified SHA cache hits whenever the stored commit/token
-    // (line 1) differs from `want_id` OR `ref=<requested_rev>` is missing, using atomic staging +
-    // lock (degrading gracefully if the cache directory is mounted read-only).
-    auto refresh_cached_provenance_if_needed = [&](const RemoteFile& rf, bool already_locked) {
+    // Pure read-only check: does `.vx_rev` already match both commit/blob token (line 1) AND ref?
+    auto provenance_already_current = [&](const RemoteFile& rf) -> bool {
       const std::string exp_sha = expected_sha_for(rf);
       const std::string want_id = provenance_token_for(rf, exp_sha);
-      if (want_id.empty()) return;
+      if (want_id.empty()) return true;
       const fs::path dst = repo_dir / vx::platform::utf8_path(rf.local_name);
       const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev");
       const bool need_ref = (spec.explicit_revision && requested_rev != pinned_rev);
       const bool token_ok = (read_sidecar_token(prov_dst) == want_id);
       const bool ref_ok = !need_ref || sidecar_matches_requested_rev(dst, requested_rev, /*require_exact_sha=*/false);
-      if (token_ok && ref_ok) return;
-
-      auto write_atomic = [&]() {
-        std::vector<std::string> extra_refs;
-        if (token_ok && fs::is_regular_file(prov_dst, ec)) {
-          // Only preserve prior `ref=` aliases when commit SHA (line 1) stayed identical;
-          // if commit moved (SHA_A -> SHA_B with same blob), discard stale aliases from SHA_A!
-          std::ifstream mf(prov_dst);
-          std::string l;
-          bool first = true;
-          while (std::getline(mf, l)) {
-            l = trim_ws(l);
-            if (first) { first = false; continue; }
-            if (l.starts_with("ref=") && (!need_ref || l.substr(4) != requested_rev)) extra_refs.push_back(l);
-          }
-        }
-        std::string body = want_id + "\n";
-        for (const auto& er : extra_refs) body += er + "\n";
-        if (need_ref) body += "ref=" + requested_rev + "\n";
-        const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev.vx_dl");
-        std::ofstream out(prov_tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return;
-        out.write(body.data(), static_cast<std::streamsize>(body.size()));
-        out.flush();
-        out.close();
-        if (!out) {
-          std::error_code rec;
-          fs::remove(prov_tmp, rec);
-          return;
-        }
-        std::string rerr;
-        if (!replace_file_no_predelete(prov_tmp, prov_dst, rerr)) {
-          std::error_code rec;
-          fs::remove(prov_tmp, rec);
-        }
-      };
-
-      try {
-        if (already_locked) {
-          write_atomic();
-        } else {
-          RepoPullLock lk(repo_dir);
-          write_atomic();
-        }
-      } catch (const std::exception&) {
-        if (!opts.quiet) {
-          std::fprintf(stderr, "[HUB] Warning: cache appears read-only; skipped provenance refresh for %s\n",
-                       rf.local_name.c_str());
-        }
-      }
+      return token_ok && ref_ok;
     };
 
-    // Read-only fast path: zero lockfile or disk mutation if everything is already verified on disk!
+    // Build refreshed `.vx_rev` body for a file verified INSIDE RepoPullLock (never written directly —
+    // always staged into `staged_swaps` and committed atomically with the entire bundle!).
+    auto build_refreshed_provenance_body = [&](const RemoteFile& rf) -> std::string {
+      const std::string exp_sha = expected_sha_for(rf);
+      const std::string want_id = provenance_token_for(rf, exp_sha);
+      if (want_id.empty()) return {};
+      const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev");
+      const bool need_ref = (spec.explicit_revision && requested_rev != pinned_rev);
+      const bool token_ok = (read_sidecar_token(prov_dst) == want_id);
+      std::vector<std::string> extra_refs;
+      if (token_ok && fs::is_regular_file(prov_dst, ec)) {
+        // Only preserve prior `ref=` aliases when commit SHA (line 1) stayed identical;
+        // if commit moved (SHA_A -> SHA_B with same blob), discard stale aliases from SHA_A!
+        std::ifstream mf(prov_dst);
+        std::string l;
+        bool first = true;
+        while (std::getline(mf, l)) {
+          l = trim_ws(l);
+          if (first) { first = false; continue; }
+          if (l.starts_with("ref=") && (!need_ref || l.substr(4) != requested_rev)) extra_refs.push_back(l);
+        }
+      }
+      std::string body = want_id + "\n";
+      for (const auto& er : extra_refs) body += er + "\n";
+      if (need_ref) body += "ref=" + requested_rev + "\n";
+      return body;
+    };
+
+    // Strict read-only fast path: zero lockfile or disk mutation ONLY when BOTH files AND provenance
+    // are already current on disk. If ANY provenance refresh or download is needed, acquire
+    // RepoPullLock first and re-validate ALL selected files inside the lock (P1-5 & P1-6)!
+    bool fast_all_cached = false;
+    bool fast_all_prov_current = true;
+    std::unordered_map<std::string, fs::path> fast_cached_paths;
     if (!opts.force_redownload && fs::is_directory(repo_dir, ec)) {
-      bool all_cached = true;
-      std::unordered_map<std::string, fs::path> cached_paths;
+      fast_all_cached = true;
       for (const auto& rf : selected) {
         if (!is_live_file_valid(rf, /*announce=*/true)) {
-          all_cached = false;
+          fast_all_cached = false;
           break;
         }
-        cached_paths[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
+        if (!provenance_already_current(rf)) fast_all_prov_current = false;
+        fast_cached_paths[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
       }
-      if (all_cached) {
-        if (!check_filter_main_model(cached_paths)) {
+      if (fast_all_cached && fast_all_prov_current) {
+        if (!check_filter_main_model(fast_cached_paths)) {
           res.error = "files matching ':" + spec.quant_filter + "' in '" + spec.repo +
                       "' do not include a main model";
           return res;
         }
         for (const auto& rf : selected) {
-          refresh_cached_provenance_if_needed(rf, /*already_locked=*/false);
           res.skipped_files.push_back(rf.local_name);
           if (!opts.quiet) {
             std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
@@ -2668,12 +2649,40 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       }
     }
 
-    fs::create_directories(repo_dir, ec);
-    if (ec) {
-      res.error = "cannot create cache directory '" + vx::platform::path_to_utf8(repo_dir) + "': " + ec.message();
-      return res;
+    // Acquire repo-wide lock BEFORE any provenance write or download. When all files were already
+    // verified on disk and only provenance refresh was needed, degrade gracefully on read-only mounts.
+    std::unique_ptr<RepoPullLock> repo_lock;
+    if (fast_all_cached && !fast_all_prov_current) {
+      try {
+        repo_lock = std::make_unique<RepoPullLock>(repo_dir);
+      } catch (const std::exception&) {
+        if (!opts.quiet) {
+          std::fprintf(stderr, "[HUB] Warning: cache appears read-only; skipped provenance refresh\n");
+        }
+        if (!check_filter_main_model(fast_cached_paths)) {
+          res.error = "files matching ':" + spec.quant_filter + "' in '" + spec.repo +
+                      "' do not include a main model";
+          return res;
+        }
+        for (const auto& rf : selected) {
+          res.skipped_files.push_back(rf.local_name);
+          if (!opts.quiet) {
+            std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
+          }
+        }
+        res.bundle = discover_bundle_from_paths(repo_dir, verified_selected_paths, spec.quant_filter, false, false);
+        res.ok = !res.bundle.model_path.empty();
+        if (!res.ok) res.error = "no runnable model found in verified cached files";
+        return res;
+      }
+    } else {
+      fs::create_directories(repo_dir, ec);
+      if (ec) {
+        res.error = "cannot create cache directory '" + vx::platform::path_to_utf8(repo_dir) + "': " + ec.message();
+        return res;
+      }
+      repo_lock = std::make_unique<RepoPullLock>(repo_dir);
     }
-    RepoPullLock repo_lock(repo_dir);
 
     auto fetch_to_temp = [&](const RemoteFile& rf, const fs::path& dl_tmp, bool allow_resume) {
       if (!allow_resume && fs::exists(dl_tmp, ec)) fs::remove(dl_tmp, ec);
@@ -2702,11 +2711,14 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       }
     };
 
+    // P1-6: ALWAYS (re-)validate ALL selected files INSIDE RepoPullLock before deciding cache hits
+    // vs downloads so a concurrent pull replacing files while we waited for the lock can NEVER be
+    // stamped with stale provenance!
     std::unordered_map<std::string, bool> file_valid;
     std::set<std::pair<std::string, int>> split_groups_needing_update;
     std::set<std::pair<std::string, int>> split_groups_missing_sha;
     for (const auto& rf : selected) {
-      const bool ok = is_live_file_valid(rf, /*announce=*/true);
+      const bool ok = !opts.force_redownload && is_live_file_valid(rf, /*announce=*/true);
       file_valid[rf.local_name] = ok;
       const SplitNameInfo si = parse_split_gguf_name(rf.local_name);
       if (si.is_split) {
@@ -2723,11 +2735,14 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       }
     }
 
+    bool any_download_needed = false;
     for (const auto& rf : selected) {
-      if (file_valid[rf.local_name]) continue;
-      const std::string exp_sha = expected_sha_for(rf);
-      const std::string want_id = provenance_token_for(rf, exp_sha);
-      require_verifiable_pull_identity(exp_sha, want_id, rf.local_name);
+      if (!file_valid[rf.local_name]) {
+        any_download_needed = true;
+        const std::string exp_sha = expected_sha_for(rf);
+        const std::string want_id = provenance_token_for(rf, exp_sha);
+        require_verifiable_pull_identity(exp_sha, want_id, rf.local_name);
+      }
     }
 
     auto write_staged_text_strict = [](const fs::path& tmp_p, std::string_view content, std::string_view label) {
@@ -2745,15 +2760,71 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       }
     };
 
+    // RAII guard ensures staged metadata temp files (`.vx_rev.vx_dl`, `SHA256SUMS.txt.vx_dl`) are
+    // removed if any later download or verification fails, leaving live cache files untouched!
+    struct StagedMetaGuard {
+      std::vector<fs::path> temps;
+      bool committed = false;
+      ~StagedMetaGuard() {
+        if (committed) return;
+        std::error_code rec;
+        for (const auto& p : temps) fs::remove(p, rec);
+      }
+    } meta_guard;
+
     std::vector<std::pair<fs::path, fs::path>> staged_swaps;
     std::vector<fs::path> staged_removals;
     std::vector<fs::path> temp_meta_files;
     std::unordered_map<std::string, fs::path> staged_or_live_path;
 
+    // Provenance-only refresh path (all selected files re-verified valid inside RepoPullLock!):
+    // Stage ALL `.vx_rev` refreshes together and commit atomically (degrading gracefully if read-only).
+    if (!any_download_needed) {
+      for (const auto& rf : selected) {
+        staged_or_live_path[rf.local_name] = repo_dir / vx::platform::utf8_path(rf.local_name);
+      }
+      if (!check_filter_main_model(staged_or_live_path)) {
+        res.error = "files matching ':" + spec.quant_filter + "' in '" + spec.repo +
+                    "' do not include a main model (header check failed)";
+        return res;
+      }
+      try {
+        for (const auto& rf : selected) {
+          if (provenance_already_current(rf)) continue;
+          const std::string body = build_refreshed_provenance_body(rf);
+          if (body.empty()) continue;
+          const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev");
+          const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev.vx_dl");
+          write_staged_text_strict(prov_tmp, body, "provenance sidecar");
+          meta_guard.temps.push_back(prov_tmp);
+          staged_swaps.emplace_back(prov_tmp, prov_dst);
+        }
+        if (!staged_swaps.empty()) {
+          commit_staged_files_atomic(staged_swaps, {});
+          meta_guard.committed = true;
+        }
+      } catch (const std::exception&) {
+        if (!opts.quiet) {
+          std::fprintf(stderr, "[HUB] Warning: cache appears read-only; skipped provenance refresh\n");
+        }
+      }
+      for (const auto& rf : selected) {
+        res.skipped_files.push_back(rf.local_name);
+        if (!opts.quiet) {
+          std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
+        }
+      }
+      res.bundle = discover_bundle_from_paths(repo_dir, verified_selected_paths, spec.quant_filter, false, false);
+      res.ok = !res.bundle.model_path.empty();
+      if (!res.ok) res.error = "no runnable model found in verified cached files";
+      return res;
+    }
+
     if (has_sha_file) {
       const fs::path sha_dst = repo_dir / vx::platform::utf8_path(sha_file.local_name);
       const fs::path sha_tmp = repo_dir / vx::platform::utf8_path(sha_file.local_name + ".vx_dl");
       write_staged_text_strict(sha_tmp, sha_text, "SHA256SUMS.txt");
+      meta_guard.temps.push_back(sha_tmp);
       staged_swaps.emplace_back(sha_tmp, sha_dst);
     }
 
@@ -2763,7 +2834,18 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
       const bool has_expected_sha = !exp_sha.empty();
 
       if (file_valid[rf.local_name]) {
-        refresh_cached_provenance_if_needed(rf, /*already_locked=*/true);
+        // P1-5: Stage cache-hit `.vx_rev` refresh into `staged_swaps` instead of mutating live
+        // `.vx_rev` early, so a later file download failure leaves the existing cache 100% intact!
+        if (!provenance_already_current(rf)) {
+          const std::string body = build_refreshed_provenance_body(rf);
+          if (!body.empty()) {
+            const fs::path prov_dst = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev");
+            const fs::path prov_tmp = repo_dir / vx::platform::utf8_path(rf.local_name + ".vx_rev.vx_dl");
+            write_staged_text_strict(prov_tmp, body, "provenance sidecar");
+            meta_guard.temps.push_back(prov_tmp);
+            staged_swaps.emplace_back(prov_tmp, prov_dst);
+          }
+        }
         res.skipped_files.push_back(rf.local_name);
         if (!opts.quiet) {
           std::printf("[HUB] Cached: %s (%.2f MiB)\n", rf.local_name.c_str(), static_cast<double>(rf.size) / 1048576.0);
@@ -2838,6 +2920,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
           prov_body += "ref=" + requested_rev + "\n";
         }
         write_staged_text_strict(prov_tmp, prov_body, "provenance sidecar");
+        meta_guard.temps.push_back(prov_tmp);
         staged_swaps.emplace_back(prov_tmp, prov_dst);
       } else {
         staged_removals.push_back(prov_dst);
@@ -2858,6 +2941,7 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
     }
 
     commit_staged_files_atomic(staged_swaps, staged_removals);
+    meta_guard.committed = true;
     for (const auto& mp : temp_meta_files) fs::remove(mp, ec);
 
     res.bundle = discover_bundle_from_paths(repo_dir, verified_selected_paths, spec.quant_filter, false, false);
