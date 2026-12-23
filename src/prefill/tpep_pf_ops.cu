@@ -18,6 +18,7 @@
 #endif
 #if defined(CX_ARCH_PACK_ADA)
 #include "arch/ada/ada_l2_policy.cuh"
+#include "arch/ada/ada_moe_policy.h"
 #endif
 
 #include <algorithm>
@@ -5990,12 +5991,20 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
           sm86_opt, s, fill_cnt, off, eptr, ep_lo, n_local, SI.act_chunks_cap, SI.act_chunks, SI.act_meta, d_flags);
       vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_from_chunks_kernel<<<static_cast<unsigned>(std::max(1, SI.num_sms)), 256, 0, s>>>(
           SI.act_chunks, SI.act_meta, order, cells, SI.act_inv_pos);
+#if defined(CX_ARCH_PACK_ADA)
+      const int dev_cc = pf_tpep_dev_cc(dev);
+      const auto ada_tel = (dev_cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev, s) : vx::arch::ada::AdaDeviceTelemetry{};
+      const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+      const unsigned grid_gu = static_cast<unsigned>(
+          (dev_cc >= 89) ? vx::arch::ada::plan_qwen4_moe_persistent_ctas(ada_tel.sm_count, ada_tel.optin_smem_bytes, 0)
+                         : std::max(1, SI.num_sms * 2));
+      const unsigned grid_dn = grid_gu;
+#else
       const unsigned grid_gu = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
+      const unsigned grid_dn = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
+#endif
       {
 #if defined(CX_ARCH_PACK_ADA)
-        const int dev_cc = pf_tpep_dev_cc(dev);
-        const auto ada_tel = (dev_cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev, s) : vx::arch::ada::AdaDeviceTelemetry{};
-        const auto& ada_env = vx::arch::ada::cached_ada_env_config();
         const size_t xq_bytes = static_cast<size_t>(n_f) * static_cast<size_t>(H >> 7) * sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
         vx::arch::ada::AdaL2PersistGuard l2_xq(
             s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
@@ -6005,12 +6014,8 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
             sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
         VX_CK(cudaGetLastError());
       }
-      const unsigned grid_dn = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
       {
 #if defined(CX_ARCH_PACK_ADA)
-        const int dev_cc = pf_tpep_dev_cc(dev);
-        const auto ada_tel = (dev_cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev, s) : vx::arch::ada::AdaDeviceTelemetry{};
-        const auto& ada_env = vx::arch::ada::cached_ada_env_config();
         const size_t hq_bytes = static_cast<size_t>(npos) * static_cast<size_t>(ff >> 7) * sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
         vx::arch::ada::AdaL2PersistGuard l2_hq(
             s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,

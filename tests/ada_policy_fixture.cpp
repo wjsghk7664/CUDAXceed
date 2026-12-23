@@ -12,6 +12,7 @@
 #include <random>
 #include <vector>
 
+#include "arch/ada/ada_moe_policy.h"
 #include "arch/ada/ada_policy.h"
 #include "arch/execution_tier.h"
 #include "arch/rank_route.h"
@@ -376,6 +377,76 @@ int main() {
     check(cs_mixed.is_heterogeneous_arch && cs_mixed.is_heterogeneous_vram && cs_mixed.is_heterogeneous_speed &&
               cluster_allows_bf16_wire(cs_mixed.ranks),
           "T5.5: Cross-arch RTX 4090 (sm_89) + RTX 3060 (sm_86) keeps independent routes & BF16 wire");
+  }
+
+  // =========================================================================
+  // 6) Phase 3 Ada MoE Foundation Policy (Qwen4-35B-A3B, Flash-Next 125.7B, Mistral 5 Nano 95B)
+  // =========================================================================
+  {
+    AdaEnvConfig env{};
+    const auto sm34_win = make_tel(34, 32, 24, 128, true, 1.95);
+    const auto sm128_lin = make_tel(128, 72, 48, 384, false, 1.71);
+    const auto sm142_dc = make_tel(142, 96, 64, 384, false, 1.01);
+    auto sm86_amp = make_tel(82, 6, 4, 384, false, 1.0);
+    sm86_amp.cc_minor = 6;
+    sm86_amp.compiled_has_fp8 = false;
+
+    // 6.1 MoE L2 persistence rejects pre-Ada and oversized working sets, scales cleanly on Ada
+    const auto ml2_amp = plan_moe_l2_persist_budget(sm86_amp, env, 16ull << 20, true);
+    const auto ml2_ada = plan_moe_l2_persist_budget(sm128_lin, env, 24ull << 20, true);
+    const auto ml2_dec = plan_moe_l2_persist_budget(sm34_win, env, 8ull << 20, false);
+    const auto ml2_ovr = plan_moe_l2_persist_budget(sm34_win, env, 256ull << 20, true);
+    check(!ml2_amp.enable && ml2_ada.enable && ml2_dec.enable && !ml2_ovr.enable,
+          "T6.1: MoE L2 persistence activates cleanly on sm_89 and avoids thrash on oversized buffers");
+
+    // 6.2 Telemetry-driven Mistral 5 grouped IMMA splits & Qwen4 persistent CTA sizing
+    const int sp_34 = plan_m5_moe_splits(96, 32, 8192, false, 34);
+    const int sp_128 = plan_m5_moe_splits(96, 32, 8192, false, 128);
+    const int sp_sat = plan_m5_moe_splits(512, 64, 16384, true, 128);
+    check(sp_34 == 1 && sp_128 >= 2 && sp_128 <= 4 && sp_sat == 1,
+          "T6.2: Mistral 5 MoE splits adapt to SM count (34 SMs stays 1; 128 SMs splits; saturated stays 1)");
+
+    const int q4_grid_34 = plan_qwen4_moe_persistent_ctas(34, 102400, 48000);
+    const int q4_grid_128 = plan_qwen4_moe_persistent_ctas(128, 102400, 48000);
+    check(q4_grid_34 == 68 && q4_grid_128 == 256,
+          "T6.3: Qwen4/Flash-Next persistent CTA count scales cleanly with SM count and SMEM occupancy");
+
+    // 6.3 Phase 3b Ada FP8 E4M3/128 MoE Prefill readiness gate
+    const auto fp8_amp = plan_moe_fp8_prefill_eligibility(sm86_amp, env, 256, 4096, 4096, 64ull << 20);
+    const auto fp8_sparse = plan_moe_fp8_prefill_eligibility(sm128_lin, env, 8, 4096, 4096, 64ull << 20);
+    const auto fp8_4090 = plan_moe_fp8_prefill_eligibility(sm128_lin, env, 256, 4096, 4096, 64ull << 20);
+    const auto fp8_dc = plan_moe_fp8_prefill_eligibility(sm142_dc, env, 256, 4096, 4096, 64ull << 20);
+    check(!fp8_amp.eligible && !fp8_sparse.eligible &&
+              fp8_4090.eligible && fp8_4090.accum_mode == Fp8AccumMode::F16Block128 && fp8_4090.strip_rows >= 64 &&
+              fp8_dc.eligible && fp8_dc.accum_mode == Fp8AccumMode::F32Direct,
+          "T6.4: MoE FP8 prefill gate rejects sm_86/sparse chunks and picks F16Block128 (GeForce) vs F32Direct (DC)");
+
+    // 6.4 Zero-duplication consumer Ada MoE recipes for P1 Qwen4-35B, P2 Flash-Next 125.7B, P3 Mistral 5 Nano 95B
+    const auto r_q4_8g = plan_moe_consumer_recipe(AdaMoeTarget::Qwen4_35B, 8ULL << 30, true, 32ULL << 30, 1);
+    const auto r_q4_16g = plan_moe_consumer_recipe(AdaMoeTarget::Qwen4_35B, 16ULL << 30, true, 64ULL << 30, 1);
+    const auto r_q4_24g = plan_moe_consumer_recipe(AdaMoeTarget::Qwen4_35B, 24ULL << 30, false, 64ULL << 30, 1);
+    const auto r_fl_24g = plan_moe_consumer_recipe(AdaMoeTarget::Qwen38_FlashNext_125B, 24ULL << 30, false, 64ULL << 30, 1);
+    const auto r_m5_24g = plan_moe_consumer_recipe(AdaMoeTarget::Mistral5_Nano_95B, 24ULL << 30, false, 64ULL << 30, 1);
+    const auto r_m5_2x24g = plan_moe_consumer_recipe(AdaMoeTarget::Mistral5_Nano_95B, 24ULL << 30, false, 64ULL << 30, 2);
+    check(r_q4_8g.reuses_existing_hf_quant && std::strcmp(r_q4_8g.hf_pull_or_repo, "qwen4-2.2bpw") == 0 &&
+              r_q4_16g.exec_mode == AdaMoeExecMode::VrHybridOffload && std::strcmp(r_q4_16g.hf_pull_or_repo, "qwen4-3.4bpw") == 0 &&
+              r_q4_24g.exec_mode == AdaMoeExecMode::FullVram && std::strcmp(r_q4_24g.hf_pull_or_repo, "qwen4-4.2bpw") == 0,
+          "T6.5: P1 Qwen4-35B-A3B consumer recipes scale cleanly from 8GB -> 16GB -> 24GB Full-VRAM with zero duplicate quant");
+    check(r_fl_24g.reuses_existing_hf_quant && r_fl_24g.exec_mode == AdaMoeExecMode::VrHybridOffload &&
+              std::strcmp(r_fl_24g.drafter_hint, "flash-dflash2") == 0 && r_fl_24g.host_ram_sufficient,
+          "T6.6: P2 Qwen3.8-Flash-Next 125.7B selects existing FITQ-128 + flash-dflash2 VR Hybrid on 24GB/64GB");
+    check(r_m5_24g.reuses_existing_hf_quant && r_m5_24g.exec_mode == AdaMoeExecMode::VrHybridOffload &&
+              r_m5_2x24g.exec_mode == AdaMoeExecMode::DualGpuTpEp && std::strcmp(r_m5_24g.quant_format, "FITQ 1.0 (.fitq)") == 0,
+          "T6.7: P3 Mistral 5 Nano 95B maps to FITQ 1.0 (.fitq) VR Hybrid (1x24G) and TP+EP (2x24G)");
+
+    // 6.5 Verify NativeSpecialized routing for Qwen4Exp & Mistral5 on sm_89 when ada+ampere packs are compiled
+    const RankRoute rq4 = resolve_rank_route(ModelFamily::Qwen4Exp, 0, 0, 8, 9, 128, 0, 24ULL << 30, 1008.0, "Ada-128SM");
+    const RankRoute rm5 = resolve_rank_route(ModelFamily::Mistral5, 0, 0, 8, 9, 128, 0, 24ULL << 30, 1008.0, "Ada-128SM");
+    if (is_pack_compiled("ada") && is_pack_compiled("ampere")) {
+      check(rq4.tier == ExecutionTier::NativeSpecialized && std::strcmp(rq4.active_pack, "ada") == 0 &&
+                rm5.tier == ExecutionTier::NativeSpecialized && std::strcmp(rm5.active_pack, "ada") == 0,
+            "T6.8: Qwen4Exp and Mistral5 route to 'ada' NativeSpecialized tier on sm_89");
+    }
   }
 
   std::printf("vx-ada-policy-fixture: %d passed, %d failed\n", g_pass, g_fail);
