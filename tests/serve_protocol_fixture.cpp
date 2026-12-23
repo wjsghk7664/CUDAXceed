@@ -7186,6 +7186,10 @@ void test_v040_usability_suite() {
               r_ui->body.find("hasFinalOutput") != std::string::npos &&
               r_ui->body.find("buildEffectiveChat") != std::string::npos &&
               r_ui->body.find("sendingPending") != std::string::npos &&
+              r_ui->body.find("activeSendToken") != std::string::npos &&
+              r_ui->body.find("baseDiskRev") != std::string::npos &&
+              r_ui->body.find("chatDrafts") != std::string::npos &&
+              r_ui->body.find("storageWarnBanner") != std::string::npos &&
               r_ui->body.find("draftEpoch") != std::string::npos &&
               r_ui->body.find("showEditConflictBanner") != std::string::npos &&
               r_ui->body.find("edit_conflict") != std::string::npos &&

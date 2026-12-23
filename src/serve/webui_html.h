@@ -144,6 +144,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
       </div>
     </header>
     <div class="banner" id="loadBanner"></div>
+    <div class="banner" id="storageWarnBanner"></div>
     <div class="body-wrap">
       <main id="chat"></main>
       <aside class="settings" id="settingsPane">
@@ -507,11 +508,15 @@ let chats = loadChatsFromStorage();
 if (!chats.length) chats = [makeChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
-let editingState = null;  // { chatId, msgId, baseRev, displayIdx, origText, orphaned? }
+const chatDrafts = new Map();  // chatId -> { text, images }
+let editingState = null;  // { chatId, msgId, baseRev, baseDiskRev, knownMsgIds, displayIdx, origText, orphaned? }
 let abortCtrl = null;
 let sendingPending = false;
+let sendTokenSeq = 0;
+let activeSendToken = 0;
 let activeTurnToken = 0;
 let draftEpoch = 0;
+let storageWarningActive = false;
 let activeTurnState = null;  // { chatId, msgId, baseRev }
 let serverInfo = { model: "", loaded: false, vision: false, max_context: 4096 };
 let loadedModels = new Set();
@@ -522,14 +527,49 @@ const chatEl = $("chat"), promptEl = $("promptBox"), sendBtn = $("sendBtn");
 function t(k){ return (I18N[lang] || I18N.en)[k] || k; }
 function bumpDraftEpoch(){ draftEpoch++; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
-function showStorageFullWarning(){
-  const b = $("loadBanner");
-  if (b) {
+function saveComposerDraft(chatId){
+  if (!chatId) return;
+  chatDrafts.set(chatId, { text: promptEl.value || "", images: pendingImages.slice() });
+}
+function loadComposerDraft(chatId){
+  const d = (chatId && chatDrafts.get(chatId)) || { text: "", images: [] };
+  promptEl.value = d.text || "";
+  promptEl.style.height = "auto";
+  pendingImages = (d.images || []).slice();
+  bumpDraftEpoch();
+  renderImageStrip();
+}
+function switchActiveChat(nextChatId){
+  if (!nextChatId) return;
+  if (activeChatId && activeChatId !== nextChatId){
+    saveComposerDraft(activeChatId);
+  }
+  activeChatId = nextChatId;
+  loadComposerDraft(nextChatId);
+}
+function updateStorageWarningBanner(){
+  const b = $("storageWarnBanner");
+  if (!b) return;
+  const hasUnsaved = chats.some(c => c && c._dirty);
+  if (storageWarningActive || hasUnsaved){
     b.textContent = lang === "ko"
       ? "브라우저 저장 공간이 가득 찼습니다 — 현재 세션에서는 메모리로 유지되지만, 오래된 대화를 내보내거나 삭제해 주세요."
       : "Browser storage is full — unsaved turns remain in memory for this session; export or delete old chats to persist.";
     b.classList.add("show");
+  } else {
+    b.textContent = "";
+    b.classList.remove("show");
   }
+}
+function showStorageFullWarning(){
+  storageWarningActive = true;
+  updateStorageWarningBanner();
+}
+function clearStorageWarningIfClean(){
+  if (!chats.some(c => c && c._dirty)){
+    storageWarningActive = false;
+  }
+  updateStorageWarningBanner();
 }
 function buildEffectiveChat(disk, memChat){
   if (!disk){
@@ -597,6 +637,7 @@ function saveChatsSync(dirtyChat = null, baseRevOverride = null, activeTurnMsgId
     storageFailed = true;
   }
   if (storageFailed) showStorageFullWarning();
+  else clearStorageWarningIfClean();
   return !storageFailed;
 }
 function saveChats(dirtyChat = null, baseRevOverride = null, activeTurnMsgId = null){
@@ -635,11 +676,19 @@ function showEditConflictBanner(isDeleted = false){
   }
   if (eb){
     eb.innerHTML = `<span>${msg}</span>`;
-    const cb = document.createElement("button");
-    cb.className = "msg-act";
-    cb.textContent = lang === "ko" ? "편집 취소" : "Cancel Edit";
-    cb.onclick = () => { clearEditMode(true); };
-    eb.appendChild(cb);
+    const acts = document.createElement("span");
+    acts.style.cssText = "display:inline-flex;gap:6px;flex-shrink:0;";
+    const keepBtn = document.createElement("button");
+    keepBtn.className = "msg-act";
+    keepBtn.textContent = lang === "ko" ? "초안 유지·편집 종료" : "Keep Draft & Close";
+    keepBtn.onclick = () => { clearEditMode(false); };
+    const discBtn = document.createElement("button");
+    discBtn.className = "msg-act";
+    discBtn.textContent = lang === "ko" ? "초안 삭제" : "Discard Draft";
+    discBtn.onclick = () => { clearEditMode(true); };
+    acts.appendChild(keepBtn);
+    acts.appendChild(discBtn);
+    eb.appendChild(acts);
   }
 }
 function syncFromStorageSync(){
@@ -675,6 +724,7 @@ function syncFromStorageSync(){
     storageFailed = true;
   }
   if (storageFailed) showStorageFullWarning();
+  else clearStorageWarningIfClean();
 }
 window.addEventListener("storage", e => {
   if (!e || !e.key) return;
@@ -698,8 +748,15 @@ function clearEditMode(resetDraft = false){
     renderImageStrip();
   }
 }
-function showEditMode(chatId, msgId, baseRev, displayIdx, origText = ""){
-  editingState = { chatId, msgId, baseRev, displayIdx, origText };
+function showEditMode(chatId, msgId, baseRev, displayIdx, origText = "", baseDiskRevArg = null, knownMsgIdsArg = null){
+  const targetC = chats.find(x => x && x.id === chatId);
+  const derivedDiskRev = (typeof baseDiskRevArg === "number")
+    ? baseDiskRevArg
+    : (targetC && targetC._dirty && typeof targetC._baseRev === "number" ? targetC._baseRev : baseRev);
+  const derivedIds = Array.isArray(knownMsgIdsArg)
+    ? knownMsgIdsArg.slice()
+    : (targetC && Array.isArray(targetC.messages) ? targetC.messages.map(m => m && m.id).filter(Boolean) : []);
+  editingState = { chatId, msgId, baseRev, baseDiskRev: derivedDiskRev, knownMsgIds: derivedIds, displayIdx, origText };
   let eb = $("editBanner");
   if (!eb) {
     eb = document.createElement("div");
@@ -729,8 +786,9 @@ function applyI18n(){
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
   if (editingState){
     if (editingState.orphaned) showEditConflictBanner(true);
-    else showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.displayIdx, editingState.origText);
+    else showEditMode(editingState.chatId, editingState.msgId, editingState.baseRev, editingState.displayIdx, editingState.origText, editingState.baseDiskRev, editingState.knownMsgIds);
   }
+  updateStorageWarningBanner();
   renderChat();
 }
 )HTML";
@@ -854,17 +912,21 @@ function wireCopyButtons(container, blocks){
       if (deletingEdited || c.id === activeChatId) {
         clearEditMode(deletingEdited);
       }
+      chatDrafts.delete(c.id);
       chats = chats.filter(x => x.id !== c.id);
       deleteChatById(c.id);
       if (!chats.length) chats.push(makeChat());
-      if (activeChatId === c.id) activeChatId = chats[0].id;
+      if (activeChatId === c.id){
+        activeChatId = chats[0].id;
+        loadComposerDraft(activeChatId);
+      }
       saveChats(); renderSidebar(); renderChat();
     };
     item.onclick = () => {
+      if (c.id === activeChatId){ $("sidebar").classList.remove("open"); return; }
       if (editingState && editingState.chatId !== c.id) clearEditMode(true);
-      else if (c.id !== activeChatId) clearEditMode(Boolean(editingState));
-      activeChatId = c.id;
-      bumpDraftEpoch();
+      else if (editingState) clearEditMode(false);
+      switchActiveChat(c.id);
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
     };
@@ -906,7 +968,9 @@ function buildMsgNode(msg, idx){
       pendingImages = (targetMsg.images || []).slice();
       bumpDraftEpoch();
       renderImageStrip();
-      showEditMode(c.id, targetMsg.id, c.rev || 1, idx, targetMsg.text || "");
+      const baseDiskRev = (c._dirty && typeof c._baseRev === "number") ? c._baseRev : (c.rev || 1);
+      const knownIds = c.messages.map(m => m && m.id).filter(Boolean);
+      showEditMode(c.id, targetMsg.id, c.rev || 1, idx, targetMsg.text || "", baseDiskRev, knownIds);
       promptEl.focus();
     };
     acts.appendChild(edBtn);
@@ -1017,11 +1081,22 @@ function renderImageStrip(){
 }
 
 function addImageFiles(files){
+  const attachChatId = activeChatId;
   for (const f of files){
     if (!f || !f.type.startsWith("image/")) continue;
     bumpDraftEpoch();
     const r = new FileReader();
-    r.onload = () => { pendingImages.push(r.result); bumpDraftEpoch(); renderImageStrip(); };
+    r.onload = () => {
+      if (activeChatId === attachChatId){
+        pendingImages.push(r.result);
+        bumpDraftEpoch();
+        renderImageStrip();
+      } else if (attachChatId){
+        const cur = chatDrafts.get(attachChatId) || { text: "", images: [] };
+        cur.images.push(r.result);
+        chatDrafts.set(attachChatId, cur);
+      }
+    };
     r.readAsDataURL(f);
   }
 }
@@ -1122,13 +1197,20 @@ function authHeaders(){
   const pinnedChatId = (opts && opts.chatId) || "";
   const pinnedUserMsgId = (opts && opts.userMsgId) || "";
   const preStorageWarn = Boolean(opts && opts.storageWarn);
+  const pinnedSendToken = (opts && typeof opts.sendToken === "number") ? opts.sendToken : 0;
   const turnChatId = pinnedChatId || activeChatId;
   const deletedPre = readJsonKey(CHAT_DEL_KEY, {});
-  if (!turnChatId || deletedPre[turnChatId]){ sendingPending = false; return; }
+  const releaseOwnedSend = () => {
+    if (pinnedSendToken && activeSendToken === pinnedSendToken){
+      sendingPending = false;
+      activeSendToken = 0;
+    }
+  };
+  if (!turnChatId || deletedPre[turnChatId]){ releaseOwnedSend(); return; }
   const c = pinnedChatId ? chats.find(x => x && x.id === pinnedChatId) : activeChat();
-  if (!c){ sendingPending = false; return; }
+  if (!c){ releaseOwnedSend(); return; }
   ensureMessageIds(c);
-  if (pinnedUserMsgId && !c.messages.some(m => m && m.id === pinnedUserMsgId)){ sendingPending = false; return; }
+  if (pinnedUserMsgId && !c.messages.some(m => m && m.id === pinnedUserMsgId)){ releaseOwnedSend(); return; }
 
   const apiMessages = [];
   const sys = ($("sysPrompt").value || "").trim();
@@ -1206,7 +1288,7 @@ function authHeaders(){
   const myToken = ++activeTurnToken;
   const myAbort = new AbortController();
   abortCtrl = myAbort;
-  sendingPending = false;
+  releaseOwnedSend();
   activeTurnState = { chatId: turnChatId, msgId: turnMsgId, baseRev: turnBaseRev };
   sendBtn.textContent = t("stop");
   sendBtn.className = "danger";
@@ -1340,8 +1422,8 @@ function authHeaders(){
       aMsg.meta = { toks: finalMeta.decode_tok_per_s || 0, tau: finalMeta.spec_accept_length || 1, ttft: finalMeta.prefill_ms || 0, cached, prompt: finalUsage.prompt_tokens || 0 };
     }
     if (myAbort.signal.aborted) turnAborted = true;
-    // R5 P0-1: Distinguish final answer content (text or completed tool call) from reasoning-only output.
-    // On finish_reason="length" (or error/content_filter) with NO final answer, NEVER overwrite existing A1!
+    // R5/R6 P0-1: Require strict final answer content (non-empty text or completed tool call) AND clean finish_reason
+    // before replacing an existing regenerated assistant answer (never replace on reasoning-only stop/length or error/content_filter)!
     const hasToolCalls = Boolean(aMsg.tool_calls && aMsg.tool_calls.some(tc => {
       if (!tc) return false;
       const fn = tc.function || tc;
@@ -1357,12 +1439,12 @@ function authHeaders(){
     const hasFinalOutput = Boolean((aMsg.text || "").trim().length > 0 || hasToolCalls);
     const hasReasoning = Boolean((aMsg.reasoning || "").trim().length > 0);
     if (!turnFailed && !turnAborted && sawDone && sawFinishReason &&
-        (hasFinalOutput || (finishReason !== "length" && finishReason !== "error" && finishReason !== "content_filter" && hasReasoning))){
+        finishReason !== "error" && finishReason !== "content_filter" && hasFinalOutput){
       turnOk = true;
     } else if (!turnAborted && !turnErrMsg){
-      if (!hasFinalOutput && hasReasoning && finishReason === "length"){
-        turnErrMsg = "[Error: Token limit reached during reasoning; previous answer preserved]";
-      } else if (!hasFinalOutput && !hasReasoning){
+      if (!hasFinalOutput && hasReasoning){
+        turnErrMsg = "[Error: No final answer produced after reasoning; previous answer preserved]";
+      } else if (!hasFinalOutput){
         turnErrMsg = "[Error: Empty response]";
       } else {
         turnErrMsg = "[Error: Incomplete SSE stream]";
@@ -1380,7 +1462,7 @@ function authHeaders(){
     if (activeTurnToken === myToken){
       abortCtrl = null;
       activeTurnState = null;
-      sendingPending = false;
+      releaseOwnedSend();
       sendBtn.textContent = t("send");
       sendBtn.className = "";
     }
@@ -1436,22 +1518,44 @@ function authHeaders(){
     showEditConflictBanner(Boolean(editingState.orphaned));
     return;
   }
-  // R4 P1-4 + R5 P1-2: Pin target chat, edit state, draft snapshot/epoch, and user message ID BEFORE any await!
+  // R4 P1-4 + R5 P1-2 + R6 P1-1/P1-2: Pin target chat, edit state, and transfer draft/image ownership
+  // synchronously BEFORE any await so switched chats never inherit submitted images or lose new drafts!
   const initChat = activeChat();
   if (!initChat || !initChat.id) return;
   ensureMessageIds(initChat);
   const targetChatId = initChat.id;
   const pendingEdit = (editingState && editingState.chatId === targetChatId) ? { ...editingState } : null;
-  const capturedChatId = activeChatId;
-  const capturedDraftEpoch = draftEpoch;
   const capturedPromptRaw = promptEl.value;
   const imgsCopy = pendingImages.slice();
-  const capturedImagesKey = JSON.stringify(imgsCopy);
   const uMsgId = makeMsgId();
   const localBaseRev = (initChat._dirty && typeof initChat._baseRev === "number") ? initChat._baseRev : (initChat.rev || 0);
 
+  const mySendToken = ++sendTokenSeq;
+  activeSendToken = mySendToken;
   sendingPending = true;
-  let handedOff = false;
+
+  // Transfer ownership of submitted text & images synchronously before awaiting storage lock!
+  promptEl.value = "";
+  promptEl.style.height = "auto";
+  pendingImages = [];
+  chatDrafts.delete(targetChatId);
+  bumpDraftEpoch();
+  renderImageStrip();
+
+  const restoreSubmittedDraft = (forceActive = false) => {
+    if (forceActive || activeChatId === targetChatId){
+      if (!promptEl.value && !pendingImages.length){
+        promptEl.value = capturedPromptRaw;
+        promptEl.style.height = "auto";
+        pendingImages = imgsCopy.slice();
+        bumpDraftEpoch();
+        renderImageStrip();
+        return;
+      }
+    }
+    if (!forceActive) chatDrafts.set(targetChatId, { text: capturedPromptRaw, images: imgsCopy.slice() });
+  };
+
   try {
     const commitRes = await withStorageLock(() => {
       migrateLegacyIfNeededSync();
@@ -1470,10 +1574,13 @@ function authHeaders(){
       if (pendingEdit){
         const editIdx = baseChat.messages.findIndex(m => m && m.id === pendingEdit.msgId);
         const diskRev = disk ? (disk.rev || 1) : (memChat.rev || 1);
-        const remoteChanged = (memChat && memChat._dirty)
-          ? Boolean(disk && (disk.rev || 1) > (typeof memChat._baseRev === "number" ? memChat._baseRev : 0))
-          : (diskRev !== pendingEdit.baseRev);
-        // R4 P0-2: Re-verify target message ID & revision inside the lock; abort on conflict without truncating!
+        // R6 P0-1: Always compare disk.rev against immutable pinned baseDiskRev captured at edit-start
+        // (NEVER mutable memChat._baseRev!), and also reject if unseen remote messages appeared in tail!
+        const pinnedDiskRev = (typeof pendingEdit.baseDiskRev === "number") ? pendingEdit.baseDiskRev : pendingEdit.baseRev;
+        const knownSet = Array.isArray(pendingEdit.knownMsgIds) ? new Set(pendingEdit.knownMsgIds) : null;
+        const hasUnseenTail = Boolean(knownSet && editIdx >= 0 &&
+          baseChat.messages.slice(editIdx).some(m => m && m.id && !knownSet.has(m.id)));
+        const remoteChanged = Boolean(disk && diskRev !== pinnedDiskRev) || hasUnseenTail;
         if (editIdx < 0 || remoteChanged){
           syncFromStorageSync();
           return { ok: false, reason: "edit_conflict" };
@@ -1505,8 +1612,8 @@ function authHeaders(){
       const nextRec = mergeTwoChats(disk, baseChat, baseChat._baseRev, uMsgId);
 
       // R5 P1-4: On localStorage QuotaExceededError (e.g., large image attachment > 5 MiB browser storage),
-      // keep existing disk history untouched, keep the full turn in memory with _dirty=true, show warning,
-      // and STILL proceed to runAssistantTurn() so inference succeeds!
+      // keep existing disk history untouched, keep the full turn in memory with _dirty=true, show persistent
+      // warning banner, and STILL proceed to runAssistantTurn() so inference succeeds!
       let storageFull = false;
       try {
         localStorage.setItem(CHAT_KEY_PFX + targetChatId, JSON.stringify(nextRec));
@@ -1541,6 +1648,7 @@ function authHeaders(){
         storageFull = true;
       }
       if (storageFull) showStorageFullWarning();
+      else clearStorageWarningIfClean();
       return {
         ok: true,
         storageFull,
@@ -1553,12 +1661,14 @@ function authHeaders(){
     if (!commitRes || !commitRes.ok){
       if (commitRes && commitRes.reason === "edit_conflict"){
         clearEditMode(false);
+        restoreSubmittedDraft(false);
         renderSidebar(); renderChat();
         $("loadBanner").textContent = lang === "ko"
           ? "편집 취소: 다른 탭에서 대화가 갱신되었습니다. 작성 중인 초안은 유지되었습니다."
           : "Edit canceled: this chat changed in another tab. Your draft was preserved.";
         $("loadBanner").classList.add("show");
       } else if (commitRes && commitRes.reason === "deleted_edited"){
+        restoreSubmittedDraft(true);
         renderSidebar(); renderChat();
         showEditConflictBanner(true);
       } else if (commitRes && commitRes.reason === "deleted"){
@@ -1568,28 +1678,20 @@ function authHeaders(){
     }
 
     if (pendingEdit && editingState && editingState.chatId === targetChatId) clearEditMode(false);
-    // R5 P1-2: Clear composer draft/images ONLY if user has not switched chats or edited the composer while awaiting lock!
-    const draftUnchanged = (activeChatId === capturedChatId &&
-      draftEpoch === capturedDraftEpoch &&
-      promptEl.value === capturedPromptRaw &&
-      JSON.stringify(pendingImages) === capturedImagesKey);
-    if (draftUnchanged){
-      promptEl.value = "";
-      promptEl.style.height = "auto";
-      pendingImages = [];
-      bumpDraftEpoch();
-      renderImageStrip();
-    }
     renderSidebar(); renderChat();
-    handedOff = true;
     await runAssistantTurn({
       chatId: commitRes.chatId,
       userMsgId: commitRes.userMsgId,
       baseRev: commitRes.baseRev,
-      storageWarn: Boolean(commitRes.storageFull)
+      storageWarn: Boolean(commitRes.storageFull),
+      sendToken: mySendToken
     });
   } finally {
-    if (!handedOff || !abortCtrl) sendingPending = false;
+    // R6 P1-1: ONLY clear sendingPending if this submission still owns activeSendToken!
+    if (activeSendToken === mySendToken){
+      sendingPending = false;
+      activeSendToken = 0;
+    }
   }
 }
 
@@ -1623,7 +1725,8 @@ $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
   clearEditMode(Boolean(editingState));
   const nc = makeChat();
-  chats.unshift(nc); activeChatId = nc.id;
+  chats.unshift(nc);
+  switchActiveChat(nc.id);
   saveChats(nc); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };

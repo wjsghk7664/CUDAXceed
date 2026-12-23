@@ -3493,6 +3493,10 @@ void test_v040_usability_suite() {
                        html.find("hasFinalOutput") != std::string::npos &&
                        html.find("buildEffectiveChat") != std::string::npos &&
                        html.find("sendingPending") != std::string::npos &&
+                       html.find("activeSendToken") != std::string::npos &&
+                       html.find("baseDiskRev") != std::string::npos &&
+                       html.find("chatDrafts") != std::string::npos &&
+                       html.find("storageWarnBanner") != std::string::npos &&
                        html.find("draftEpoch") != std::string::npos &&
                        html.find("showEditConflictBanner") != std::string::npos &&
                        html.find("edit_conflict") != std::string::npos &&
