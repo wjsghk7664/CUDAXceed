@@ -3489,12 +3489,17 @@ void test_v040_usability_suite() {
                        html.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
                        html.find("parsedMaxTok >= 1") != std::string::npos &&
                        html.find("replaceMsgId") != std::string::npos &&
-                       html.find("sawDone && sawFinishReason && hasContent") != std::string::npos &&
+                       html.find("sawDone && sawFinishReason") != std::string::npos &&
+                       html.find("hasFinalOutput") != std::string::npos &&
+                       html.find("buildEffectiveChat") != std::string::npos &&
+                       html.find("sendingPending") != std::string::npos &&
+                       html.find("draftEpoch") != std::string::npos &&
+                       html.find("showEditConflictBanner") != std::string::npos &&
                        html.find("edit_conflict") != std::string::npos &&
                        html.find("pinnedChatId") != std::string::npos &&
                        html.find("cm.text.length > ex.text.length") == std::string::npos &&
                        html.find("chosenModel !== \"default\"") == std::string::npos,
-                   "R3/R4 + BX WebUI: Dense WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen completion proof, edit conflict guard, and pinned chat sends");
+                   "R3/R4/R5 + BX WebUI: Dense WebUI includes Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, and quota fallback");
       }
 
       fs::remove_all(p0dir, ec);

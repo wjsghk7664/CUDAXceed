@@ -7182,12 +7182,17 @@ void test_v040_usability_suite() {
               r_ui->body.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
               r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
               r_ui->body.find("replaceMsgId") != std::string::npos &&
-              r_ui->body.find("sawDone && sawFinishReason && hasContent") != std::string::npos &&
+              r_ui->body.find("sawDone && sawFinishReason") != std::string::npos &&
+              r_ui->body.find("hasFinalOutput") != std::string::npos &&
+              r_ui->body.find("buildEffectiveChat") != std::string::npos &&
+              r_ui->body.find("sendingPending") != std::string::npos &&
+              r_ui->body.find("draftEpoch") != std::string::npos &&
+              r_ui->body.find("showEditConflictBanner") != std::string::npos &&
               r_ui->body.find("edit_conflict") != std::string::npos &&
               r_ui->body.find("pinnedChatId") != std::string::npos &&
               r_ui->body.find("cm.text.length > ex.text.length") == std::string::npos &&
               r_ui->body.find("chosenModel !== \"default\"") == std::string::npos,
-          "R3/R4 + BX WebUI(serve): Unified WebUI includes Web Lock serialization, tombstones, positive max_tokens guard, non-destructive Regen completion proof, edit conflict guard, and pinned chat sends");
+          "R3/R4/R5 + BX WebUI(serve): Unified WebUI includes Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, and quota fallback");
 
     // R2 Hygiene #9 + R3 P1-4: Default HttpConfig CORS is disabled (""), SAME-ORIGIN browser POSTs SUCCEED (200)
     // without emitting ACAO, while CROSS-ORIGIN browser POSTs are BLOCKED (403 forbidden_origin)!
