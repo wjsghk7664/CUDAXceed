@@ -525,19 +525,23 @@ function bumpDraftEpoch(){ draftEpoch++; }
 function activeChat(){ return chats.find(c => c.id === activeChatId) || chats[0]; }
 function saveComposerDraft(chatId){
   if (!chatId) return;
-  chatDrafts.set(chatId, { text: promptEl.value || "", images: pendingImages.slice() });
+  const txt = promptEl.value || "";
+  const imgs = pendingImages.slice();
+  if (txt || imgs.length) chatDrafts.set(chatId, { text: txt, images: imgs });
+  else chatDrafts.delete(chatId);
 }
 function loadComposerDraft(chatId){
   const d = (chatId && chatDrafts.get(chatId)) || { text: "", images: [] };
+  if (chatId) chatDrafts.delete(chatId);
   promptEl.value = d.text || "";
   promptEl.style.height = "auto";
   pendingImages = (d.images || []).slice();
   bumpDraftEpoch();
   renderImageStrip();
 }
-function switchActiveChat(nextChatId){
+function switchActiveChat(nextChatId, skipSavePrev = false){
   if (!nextChatId) return;
-  if (activeChatId && activeChatId !== nextChatId){
+  if (!skipSavePrev && activeChatId && activeChatId !== nextChatId){
     saveComposerDraft(activeChatId);
   }
   activeChatId = nextChatId;
@@ -607,6 +611,9 @@ function restoreRecoveredDraftToActive(id = null){
     : (recoveredDrafts.length - 1);
   if (idx < 0) return;
   const rd = recoveredDrafts.splice(idx, 1)[0];
+  // R9 P1-2: Capture edit owner BEFORE exiting edit mode; if an orphaned edit from another chat
+  // occupied the composer while activeChatId points to Z, also preserve Z's stored chatDrafts[Z]!
+  const editOwnerId = editingState ? editingState.chatId : null;
   // R8 P1-4: ALWAYS exit edit mode before restoring so restored text never inherits edit truncation!
   if (editingState) clearEditMode(false);
   // Preserve any displaced current composer text/images into recoveredDrafts instead of overwriting!
@@ -615,9 +622,22 @@ function restoreRecoveredDraftToActive(id = null){
       id: ++recoveredDraftSeq,
       text: promptEl.value || "",
       images: pendingImages.slice(),
-      fromChatId: activeChatId || "",
+      fromChatId: editOwnerId || activeChatId || "",
       reason: "displaced"
     });
+  }
+  if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
+    const storedActive = chatDrafts.get(activeChatId);
+    if (storedActive && ((storedActive.text && storedActive.text.trim()) || (storedActive.images && storedActive.images.length))){
+      recoveredDrafts.push({
+        id: ++recoveredDraftSeq,
+        text: storedActive.text || "",
+        images: (storedActive.images || []).slice(),
+        fromChatId: activeChatId,
+        reason: "displaced"
+      });
+    }
+    chatDrafts.delete(activeChatId);
   }
   promptEl.value = rd.text || "";
   promptEl.style.height = "auto";
@@ -767,7 +787,17 @@ function deleteChatById(chatId){
     const keepBtn = document.createElement("button");
     keepBtn.className = "msg-act";
     keepBtn.textContent = lang === "ko" ? "초안 유지·편집 종료" : "Keep Draft & Close";
-    keepBtn.onclick = () => { clearEditMode(false); };
+    keepBtn.onclick = () => {
+      const editOwnerId = editingState ? editingState.chatId : null;
+      clearEditMode(false);
+      if (editOwnerId && activeChatId && editOwnerId !== activeChatId){
+        const storedActive = chatDrafts.get(activeChatId);
+        if (storedActive && ((storedActive.text && storedActive.text.trim()) || (storedActive.images && storedActive.images.length))){
+          preserveRecoveredDraft(storedActive.text || "", storedActive.images || [], activeChatId, "displaced");
+        }
+        chatDrafts.delete(activeChatId);
+      }
+    };
     const discBtn = document.createElement("button");
     discBtn.className = "msg-act";
     discBtn.textContent = lang === "ko" ? "초안 삭제" : "Discard Draft";
@@ -784,8 +814,18 @@ function deleteChatById(chatId){
 function syncFromStorageSync(){
   let storageFailed = false;
   try {
+    const prevActiveId = activeChatId;
+    const composerOwnerId = (editingState && editingState.chatId) ? editingState.chatId : prevActiveId;
     const deleted = readJsonKey(CHAT_DEL_KEY, {});
+    // R9 P1-1: Preserve any remotely-deleted chat's saved chatDrafts[delId] into recoveredDrafts
+    // BEFORE deleting its key (skipping composerOwnerId, handled below without dupes)!
     for (const delId of Object.keys(deleted || {})){
+      if (delId !== composerOwnerId){
+        const d = chatDrafts.get(delId);
+        if (d && ((d.text && d.text.trim()) || (d.images && d.images.length))){
+          preserveRecoveredDraft(d.text || "", d.images || [], delId, "deleted");
+        }
+      }
       chatDrafts.delete(delId);
     }
     const remote = loadChatsFromStorage();
@@ -808,19 +848,20 @@ function syncFromStorageSync(){
       try { localStorage.setItem(CHAT_ORDER_KEY, JSON.stringify(chats.map(x => x.id))); } catch (we) { storageFailed = true; }
     }
     if (!chats.length) chats = [makeChat()];
-    const prevActiveId = activeChatId;
     const activeWasDeleted = !chats.some(c => c.id === prevActiveId);
+    const isForeignEdit = Boolean(editingState && editingState.chatId !== prevActiveId);
     const isEditingDeletedActive = Boolean(activeWasDeleted && editingState && editingState.chatId === prevActiveId);
+    const preserveComposer = isEditingDeletedActive || isForeignEdit;
     if (activeWasDeleted){
       // R7 P1-1: Never leave deleted Chat X's unsent text/images inside Chat Z's composer!
-      // Preserve X's unsent draft into recoveredDraft and load Z's own per-chat draft cleanly
-      // (unless active edit mode on X is actively guarding the composer via editingState.orphaned).
-      if (!isEditingDeletedActive && (promptEl.value || pendingImages.length)){
+      // Preserve X's unsent draft into recoveredDrafts and load Z's own per-chat draft cleanly
+      // (unless active/orphaned edit mode is guarding the composer via editingState).
+      if (!preserveComposer && (promptEl.value || pendingImages.length)){
         preserveRecoveredDraft(promptEl.value, pendingImages, prevActiveId, "deleted");
       }
       chatDrafts.delete(prevActiveId);
       activeChatId = chats[0].id;
-      if (!isEditingDeletedActive){
+      if (!preserveComposer){
         loadComposerDraft(activeChatId);
       }
     }
@@ -1020,8 +1061,12 @@ function wireCopyButtons(container, blocks){
     del.onclick = e => {
       e.stopPropagation();
       const deletingEdited = Boolean(editingState && editingState.chatId === c.id);
+      const hadForeignOrphan = Boolean(editingState && editingState.chatId !== c.id && c.id === activeChatId);
+      if (hadForeignOrphan && (promptEl.value || pendingImages.length)){
+        preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+      }
       if (deletingEdited || c.id === activeChatId) {
-        clearEditMode(deletingEdited);
+        clearEditMode(deletingEdited || hadForeignOrphan);
       }
       chatDrafts.delete(c.id);
       chats = chats.filter(x => x.id !== c.id);
@@ -1035,9 +1080,13 @@ function wireCopyButtons(container, blocks){
     };
     item.onclick = () => {
       if (c.id === activeChatId){ $("sidebar").classList.remove("open"); return; }
+      const hadForeignOrphan = Boolean(editingState && editingState.chatId !== activeChatId);
+      if (hadForeignOrphan && (promptEl.value || pendingImages.length)){
+        preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+      }
       if (editingState && editingState.chatId !== c.id) clearEditMode(true);
       else if (editingState) clearEditMode(false);
-      switchActiveChat(c.id);
+      switchActiveChat(c.id, hadForeignOrphan);
       $("sidebar").classList.remove("open");
       renderSidebar(); renderChat();
     };
@@ -1075,6 +1124,9 @@ function buildMsgNode(msg, idx){
       ensureMessageIds(c);
       const targetMsg = c.messages[idx];
       if (!targetMsg || !targetMsg.id) return;
+      if (editingState && editingState.orphaned && editingState.chatId !== c.id && (promptEl.value || pendingImages.length)){
+        preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+      }
       promptEl.value = targetMsg.text || "";
       pendingImages = (targetMsg.images || []).slice();
       bumpDraftEpoch();
@@ -1844,10 +1896,14 @@ $("attachBtn").onclick = () => $("imgFile").click();
 $("imgFile").onchange = e => { addImageFiles(e.target.files || []); e.target.value = ""; };
 $("maxTok").onchange = () => { $("maxTok").dataset.touched = "1"; };
 $("newChatBtn").onclick = () => {
+  const hadForeignOrphan = Boolean(editingState && editingState.chatId !== activeChatId);
+  if (hadForeignOrphan && (promptEl.value || pendingImages.length)){
+    preserveRecoveredDraft(promptEl.value, pendingImages, editingState.chatId, "deleted_edited");
+  }
   clearEditMode(Boolean(editingState));
   const nc = makeChat();
   chats.unshift(nc);
-  switchActiveChat(nc.id);
+  switchActiveChat(nc.id, hadForeignOrphan);
   saveChats(nc); renderSidebar(); renderChat();
   $("sidebar").classList.remove("open");
 };
