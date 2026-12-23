@@ -3498,6 +3498,7 @@ void test_v040_usability_suite() {
                        html.find("chatDrafts") != std::string::npos &&
                        html.find("storageWarnBanner") != std::string::npos &&
                        html.find("recoveredDraftBanner") != std::string::npos &&
+                       html.find("recoveredDrafts") != std::string::npos &&
                        html.find("_saveFailed") != std::string::npos &&
                        html.find("draftEpoch") != std::string::npos &&
                        html.find("showEditConflictBanner") != std::string::npos &&

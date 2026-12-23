@@ -7191,6 +7191,7 @@ void test_v040_usability_suite() {
               r_ui->body.find("chatDrafts") != std::string::npos &&
               r_ui->body.find("storageWarnBanner") != std::string::npos &&
               r_ui->body.find("recoveredDraftBanner") != std::string::npos &&
+              r_ui->body.find("recoveredDrafts") != std::string::npos &&
               r_ui->body.find("_saveFailed") != std::string::npos &&
               r_ui->body.find("draftEpoch") != std::string::npos &&
               r_ui->body.find("showEditConflictBanner") != std::string::npos &&

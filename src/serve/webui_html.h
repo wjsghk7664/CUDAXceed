@@ -350,7 +350,7 @@ function mergeTwoChats(disk, local, baseRev, activeTurnMsgId = null){
   };
 }
 function makeChat(){
-  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], deletedMsgIds: {}, rev: 1, updatedAt: Date.now(), _baseRev: 0, _dirty: false, _saveFailed: false };
+  return { id: "c_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7), title: "", messages: [], deletedMsgIds: {}, rev: 1, updatedAt: Date.now(), _baseRev: 0, _dirty: true, _saveFailed: false };
 }
 function touchChat(c){
   if (!c) return;
@@ -513,7 +513,8 @@ if (!chats.length) chats = [makeChat()];
 let activeChatId = chats[0].id;
 let pendingImages = [];
 const chatDrafts = new Map();  // chatId -> { text, images }
-let recoveredDraft = null;  // { text, images, fromChatId, reason }
+let recoveredDrafts = [];  // [{ id, text, images, fromChatId, reason }]
+let recoveredDraftSeq = 0;
 let editingState = null;  // { chatId, msgId, baseRev, baseDiskRev, knownMsgIds, displayIdx, origText, orphaned? }
 let abortCtrl = null;
 let sendingPending = false;
@@ -555,51 +556,79 @@ function switchActiveChat(nextChatId){
 function renderRecoveredDraftBanner(){
   const b = $("recoveredDraftBanner");
   if (!b) return;
-  if (!recoveredDraft || (!recoveredDraft.text && !(recoveredDraft.images && recoveredDraft.images.length))){
+  if (!recoveredDrafts.length){
     b.innerHTML = "";
     b.classList.remove("show");
     return;
   }
-  const reasonMsg = recoveredDraft.reason === "deleted" || recoveredDraft.reason === "deleted_edited"
-    ? (lang === "ko" ? "삭제된 대화의 미전송 초안이 보관되었습니다." : "Unsent draft from deleted chat preserved.")
-    : (lang === "ko" ? "충돌로 취소된 제출 초안이 보관되었습니다." : "Canceled submission draft preserved.");
-  const preview = (recoveredDraft.text || "").trim().slice(0, 60);
-  const imgCnt = (recoveredDraft.images && recoveredDraft.images.length) || 0;
-  const detail = [preview ? `"${preview}"` : "", imgCnt ? (lang === "ko" ? `이미지 ${imgCnt}개` : `${imgCnt} image(s)`) : ""].filter(Boolean).join(" · ");
   b.innerHTML = "";
-  const row = document.createElement("div");
-  row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
-  const lbl = document.createElement("span");
-  lbl.textContent = reasonMsg + (detail ? ` (${detail})` : "");
-  const acts = document.createElement("span");
-  acts.style.cssText = "display:inline-flex;gap:6px;flex-shrink:0;";
-  const rb = document.createElement("button");
-  rb.className = "msg-act";
-  rb.textContent = lang === "ko" ? "현재 대화로 복구" : "Restore to Current Chat";
-  rb.onclick = () => { restoreRecoveredDraftToActive(); };
-  const db = document.createElement("button");
-  db.className = "msg-act";
-  db.textContent = lang === "ko" ? "버리기" : "Discard";
-  db.onclick = () => { recoveredDraft = null; renderRecoveredDraftBanner(); };
-  acts.appendChild(rb);
-  acts.appendChild(db);
-  row.appendChild(lbl);
-  row.appendChild(acts);
-  b.appendChild(row);
+  const list = document.createElement("div");
+  list.style.cssText = "display:flex;flex-direction:column;gap:6px;";
+  for (const item of recoveredDrafts){
+    if (!item || (!item.text && !(item.images && item.images.length))) continue;
+    const reasonMsg = (item.reason === "deleted" || item.reason === "deleted_edited")
+      ? (lang === "ko" ? "삭제된 대화의 미전송 초안이 보관되었습니다." : "Unsent draft from deleted chat preserved.")
+      : (item.reason === "displaced"
+          ? (lang === "ko" ? "교체된 기존 입력 초안이 보관되었습니다." : "Previous composer draft preserved.")
+          : (lang === "ko" ? "충돌로 취소된 제출 초안이 보관되었습니다." : "Canceled submission draft preserved."));
+    const preview = (item.text || "").trim().slice(0, 60);
+    const imgCnt = (item.images && item.images.length) || 0;
+    const detail = [preview ? `"${preview}"` : "", imgCnt ? (lang === "ko" ? `이미지 ${imgCnt}개` : `${imgCnt} image(s)`) : ""].filter(Boolean).join(" · ");
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+    const lbl = document.createElement("span");
+    lbl.textContent = reasonMsg + (detail ? ` (${detail})` : "");
+    const acts = document.createElement("span");
+    acts.style.cssText = "display:inline-flex;gap:6px;flex-shrink:0;";
+    const rb = document.createElement("button");
+    rb.className = "msg-act";
+    rb.textContent = lang === "ko" ? "현재 대화로 복구" : "Restore to Current Chat";
+    rb.onclick = () => { restoreRecoveredDraftToActive(item.id); };
+    const db = document.createElement("button");
+    db.className = "msg-act";
+    db.textContent = lang === "ko" ? "버리기" : "Discard";
+    db.onclick = () => { discardRecoveredDraft(item.id); };
+    acts.appendChild(rb);
+    acts.appendChild(db);
+    row.appendChild(lbl);
+    row.appendChild(acts);
+    list.appendChild(row);
+  }
+  b.appendChild(list);
   b.classList.add("show");
 }
 function preserveRecoveredDraft(text, images, fromChatId, reason){
   const tStr = String(text || "");
   const imgs = Array.isArray(images) ? images.slice() : [];
-  if (!tStr && !imgs.length) return;
-  recoveredDraft = { text: tStr, images: imgs, fromChatId: fromChatId || "", reason: reason || "conflict" };
+  if (!tStr && !imgs.length) return null;
+  const item = { id: ++recoveredDraftSeq, text: tStr, images: imgs, fromChatId: fromChatId || "", reason: reason || "conflict" };
+  recoveredDrafts.push(item);
+  renderRecoveredDraftBanner();
+  return item;
+}
+function discardRecoveredDraft(id){
+  recoveredDrafts = recoveredDrafts.filter(x => x && x.id !== id);
   renderRecoveredDraftBanner();
 }
-function restoreRecoveredDraftToActive(){
-  if (!recoveredDraft) return;
-  const rd = recoveredDraft;
-  recoveredDraft = null;
-  if (editingState && editingState.orphaned) clearEditMode(false);
+function restoreRecoveredDraftToActive(id = null){
+  if (!recoveredDrafts.length) return;
+  const idx = (id !== null && id !== undefined)
+    ? recoveredDrafts.findIndex(x => x && x.id === id)
+    : (recoveredDrafts.length - 1);
+  if (idx < 0) return;
+  const rd = recoveredDrafts.splice(idx, 1)[0];
+  // R8 P1-4: ALWAYS exit edit mode before restoring so restored text never inherits edit truncation!
+  if (editingState) clearEditMode(false);
+  // Preserve any displaced current composer text/images into recoveredDrafts instead of overwriting!
+  if (promptEl.value || pendingImages.length){
+    recoveredDrafts.push({
+      id: ++recoveredDraftSeq,
+      text: promptEl.value || "",
+      images: pendingImages.slice(),
+      fromChatId: activeChatId || "",
+      reason: "displaced"
+    });
+  }
   promptEl.value = rd.text || "";
   promptEl.style.height = "auto";
   pendingImages = (rd.images || []).slice();
@@ -752,7 +781,11 @@ function deleteChatById(chatId){
     const discBtn = document.createElement("button");
     discBtn.className = "msg-act";
     discBtn.textContent = lang === "ko" ? "초안 삭제" : "Discard Draft";
-    discBtn.onclick = () => { clearEditMode(true); };
+    discBtn.onclick = () => {
+      const wasOrphaned = Boolean(editingState && editingState.orphaned);
+      clearEditMode(true);
+      if (wasOrphaned) loadComposerDraft(activeChatId);
+    };
     acts.appendChild(keepBtn);
     acts.appendChild(discBtn);
     eb.appendChild(acts);
@@ -1622,7 +1655,8 @@ function authHeaders(){
   activeSendToken = mySendToken;
   sendingPending = true;
 
-  // Transfer ownership of submitted text & images synchronously before awaiting storage lock!
+  // Transfer ownership of submitted text, images & pending edit state synchronously before awaiting storage lock!
+  if (pendingEdit) clearEditMode(false);
   promptEl.value = "";
   promptEl.style.height = "auto";
   pendingImages = [];
@@ -1760,7 +1794,13 @@ function authHeaders(){
           : "Edit canceled: this chat changed in another tab. Your draft was preserved.";
         $("loadBanner").classList.add("show");
       } else if (commitRes && commitRes.reason === "deleted_edited"){
-        if (editingState && editingState.chatId === targetChatId) clearEditMode(false);
+        if (editingState && editingState.chatId === targetChatId){
+          if (promptEl.value || pendingImages.length){
+            preserveRecoveredDraft(promptEl.value, pendingImages, targetChatId, "deleted");
+          }
+          clearEditMode(false);
+          loadComposerDraft(activeChatId);
+        }
         restoreSubmittedDraft("deleted_edited");
         renderSidebar(); renderChat();
       } else if (commitRes && commitRes.reason === "deleted"){
