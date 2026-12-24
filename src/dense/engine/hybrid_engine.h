@@ -134,6 +134,7 @@ struct SharedHeadView {
   // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
   bool is_fitq1 = false;
   bool fitq1_is_plain8 = false;
+  bool fitq1_force_a16 = false;
   uint8_t fitq1_code = 0;
   const uint16_t* d_fitq1_s_row = nullptr;
   const uint32_t* d_fitq1_sign_in = nullptr;

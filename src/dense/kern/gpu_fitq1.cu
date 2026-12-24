@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -452,6 +453,19 @@ inline int fitq1_device_sm_count() {
     cached[static_cast<size_t>(dev)] = v;
   }
   return v;
+}
+
+inline bool fitq1_device_sm80_ok() {
+  static std::array<std::atomic<int8_t>, 16> cached{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev >= 16) return vx::gpu::device_arch_traits(dev).cc >= 80;
+  int8_t v = cached[static_cast<size_t>(dev)].load(std::memory_order_relaxed);
+  if (v == 0) {
+    v = (vx::gpu::device_arch_traits(dev).cc >= 80) ? 2 : 1;
+    cached[static_cast<size_t>(dev)].store(v, std::memory_order_relaxed);
+  }
+  return v == 2;
 }
 
 inline int fitq1_device_max_optin_smem() {
@@ -1421,6 +1435,26 @@ __global__ void __launch_bounds__(512, 2) m5_fitq1_rot512_a8_512t_kernel(
     } else {
 #pragma unroll
       for (int j = 0; j < 16; ++j) r[j] = __ldg(xrow + base + j);
+    }
+    if (grow) {
+      if (g_align16) {
+        const float4* g4 = reinterpret_cast<const float4*>(grow + base);
+        const float4 gv0 = __ldg(g4 + 0);
+        const float4 gv1 = __ldg(g4 + 1);
+        const float4 gv2 = __ldg(g4 + 2);
+        const float4 gv3 = __ldg(g4 + 3);
+        r[0] *= 1.0f / (1.0f + expf(-gv0.x)); r[1] *= 1.0f / (1.0f + expf(-gv0.y));
+        r[2] *= 1.0f / (1.0f + expf(-gv0.z)); r[3] *= 1.0f / (1.0f + expf(-gv0.w));
+        r[4] *= 1.0f / (1.0f + expf(-gv1.x)); r[5] *= 1.0f / (1.0f + expf(-gv1.y));
+        r[6] *= 1.0f / (1.0f + expf(-gv1.z)); r[7] *= 1.0f / (1.0f + expf(-gv1.w));
+        r[8] *= 1.0f / (1.0f + expf(-gv2.x)); r[9] *= 1.0f / (1.0f + expf(-gv2.y));
+        r[10] *= 1.0f / (1.0f + expf(-gv2.z)); r[11] *= 1.0f / (1.0f + expf(-gv2.w));
+        r[12] *= 1.0f / (1.0f + expf(-gv3.x)); r[13] *= 1.0f / (1.0f + expf(-gv3.y));
+        r[14] *= 1.0f / (1.0f + expf(-gv3.z)); r[15] *= 1.0f / (1.0f + expf(-gv3.w));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) r[j] *= 1.0f / (1.0f + expf(-__ldg(grow + base + j)));
+      }
     }
     const uint32_t sw = sign_in ? __ldg(sign_in + (base >> 5)) : 0u;
     const int sh = (lane & 1) << 4;
@@ -2553,7 +2587,7 @@ __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
       v2 = hi ? (p2 - v2) : (v2 + p2);
       v3 = hi ? (p3 - v3) : (v3 + p3);
     }
-    const float inv_s = rsqrtf(static_cast<float>(rot_out));
+    const float inv_s = __fdiv_rn(1.0f, sqrtf(static_cast<float>(rot_out)));
     v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
   }
 
@@ -6708,7 +6742,8 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
                                         bool add_to_y, bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0 || segs.nseg <= 0) return;
   const int sms = fitq1_device_sm_count();
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
+  const bool sm80_ok = fitq1_device_sm80_ok();
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   bool all_128 = ((M & 127) == 0);
@@ -6724,7 +6759,7 @@ void launch_m5_fitq1_packed_linear_segs(uint8_t code, const uint32_t* streams, c
   const bool use_imma_128x16 = can_fuse_128 && (R <= 32) && (m_blks128 >= 16);
   const bool use_imma_ks = use_imma && !use_imma_128x128 && !use_imma_128x64 && !use_imma_128x16 &&
                            (R <= 32) && ((M & 15) == 0);
-  const bool use_dp4a_128 = !exact_mode && !det_mode && !use_imma && all_128 &&
+  const bool use_dp4a_128 = sm80_ok && !exact_mode && !det_mode && !use_imma && all_128 &&
                             (rot_out == 1 || rot_out == 128) && ((K & 63) == 0) &&
                             align16_x && align16_w && all_y16 && (m_blks128 >= 2);
   const bool fused_inv_rot = use_imma_128x128 || use_imma_128x64 || use_imma_128x16 || use_dp4a_128;
@@ -6974,18 +7009,22 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
                                    float* y_out, float* y_tmp, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
-  const int sms = fitq1_device_sm_count();
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
+  const bool sm80_ok = fitq1_device_sm80_ok();
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   const bool align16_y = (reinterpret_cast<uintptr_t>(y_out) & 15u) == 0u && ((ld_y & 3) == 0);
-  const bool can_fuse_128 = use_imma && ((M & 127) == 0) && (rot_out == 1 || rot_out == 128) && align16_x && align16_y;
-  const bool use_dp4a_128 = !exact_mode && !det_mode && !use_imma && ((M & 127) == 0) &&
+  const bool can_fuse_128 = use_imma && ((M & 127) == 0) && (rot_out == 1 || rot_out == 128) &&
+                            align16_x && align16_w && align16_y;
+  const bool use_dp4a_128 = sm80_ok && !exact_mode && !det_mode && !use_imma && ((M & 127) == 0) &&
                             (rot_out == 1 || rot_out == 128) && ((K & 63) == 0) &&
                             align16_x && align16_w && align16_y && ((M >> 7) >= 2);
-  const bool will_fuse_inv_rot = (can_fuse_128 && ((R >= 33) || ((M >> 7) >= (sms + 1) / 2))) || use_dp4a_128;
+  const bool will_fuse_inv_rot = (can_fuse_128 && ((R >= 33) || ((M >> 7) >= 16))) || use_dp4a_128;
 
   if (need_rot_out && add_to_y && !will_fuse_inv_rot) {
+    if (!y_tmp) {
+      fail("fitq1 packed_linear: non-null y_tmp required when add_to_y && rot_out > 1 without fused inv_rot");
+    }
     // Non-fused path with add_to_y + rot_out > 1: stage raw y~ in y_tmp, then inv_rot_out adds into y_out.
     Fitq1OutSeg4 tmp_seg{};
     tmp_seg.y[0] = y_tmp;
@@ -7022,7 +7061,7 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   const int raw_ld = (need_rot_out && add_to_y) ? M : ld_y;
   const bool raw_add = (!need_rot_out) && add_to_y;
 
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -7079,7 +7118,7 @@ void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
-  const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -7189,7 +7228,7 @@ bool launch_m5_fitq1_plain8_imma_lm_argmax(const uint8_t* u8_w, const uint16_t* 
                                            int R, int V_local, int v0, int K,
                                            float* blk_val_scratch, int32_t* blk_idx_scratch,
                                            float* max_val_out, int32_t* argmax_out, cudaStream_t s) {
-  if (R < 33 || V_local < 128 || (K & 63) != 0) return false;
+  if (!fitq1_device_sm80_ok() || R < 33 || V_local < 128 || (K & 63) != 0) return false;
   const bool align16 = ((reinterpret_cast<uintptr_t>(u8_w) | reinterpret_cast<uintptr_t>(x_i8)) & 15u) == 0u;
   if (!align16) return false;
   const int grid_m = (V_local + 127) >> 7;
@@ -7228,7 +7267,7 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             float* h_out, cudaStream_t s, const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
-  const bool use_imma = !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(z_i8) & 15u) == 0u)) {
     const int base_ctas = (M >> 7) * ng_max;
     const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
@@ -7270,7 +7309,7 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
-  const bool use_imma = !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(h_i8) & 15u) == 0u)) {
     const int base_ctas = (M >> 7) * ng_max;
     const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
@@ -8293,7 +8332,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
                                         dy_ref, dy_add_tmp, nullptr);
           launch_m5_fitq1_packed_linear(ci, dst, dsr, dos, 0.02f, cs->c256, 128,
                                         dxi, dxs, dxu, nullptr, rt, M_big, K_big, M_big, /*add=*/true, false, /*det=*/false,
-                                        dy_add_fast, nullptr, nullptr);
+                                        dy_add_fast, dy_add_tmp, nullptr);
           VX_CK(cudaDeviceSynchronize());
           std::vector<float> h_ref_a(h_init.size()), h_fast_a(h_init.size());
           VX_CK(cudaMemcpy(h_ref_a.data(), dy_ref, h_init.size() * 4, cudaMemcpyDeviceToHost));

@@ -210,6 +210,7 @@ struct DenseModelSpec {
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
   bool is_fitq1_container = false; // true when loaded from a Morrowmake FITQ 1.0 (`.fitq`) container
+  bool fitq1_force_a16 = false;    // true when `meta.activation_route == "a16"` (FORMAT.md §9.2)
   std::string fitq1_recipe_summary; // e.g. "Attn=t3p5/t4/t5 | FFN=t2p5/t3/t3p5 | Head=plain8"
   int ple_dim = 0;
 

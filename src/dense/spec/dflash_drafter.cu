@@ -2608,24 +2608,37 @@ void DFlashDrafter::propose_block(int32_t root_token,
                              impl_->d_x_norm, head_tr || sel_tr, head_tr ? head_vtq : sel_vtq);
 
     if (head.is_fitq1) {
-      vx::dense_fitq1::launch_m5_fitq1_rot_a8(
-          impl_->d_x_norm, head.d_fitq1_sign_in, n_draft, s.n_embd, head.fitq1_rot_in,
-          false, 0.0f, impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum,
-          impl_->d_fitq1_rot_tmp, impl_->stream);
+      const bool head_a16 = head.fitq1_force_a16 || (head.fitq1_rot_in <= 1);
+      const float* head_x_f32 = nullptr;
+      if (head_a16) {
+        if (head.fitq1_rot_in > 1 || head.d_fitq1_sign_in != nullptr) {
+          vx::dense_fitq1::launch_m5_fitq1_rot_f32(
+              impl_->d_x_norm, head.d_fitq1_sign_in, n_draft, s.n_embd, head.fitq1_rot_in,
+              false, 0.0f, impl_->d_fitq1_rot_tmp, impl_->stream);
+          head_x_f32 = impl_->d_fitq1_rot_tmp;
+        } else {
+          head_x_f32 = impl_->d_x_norm;
+        }
+      } else {
+        vx::dense_fitq1::launch_m5_fitq1_rot_a8(
+            impl_->d_x_norm, head.d_fitq1_sign_in, n_draft, s.n_embd, head.fitq1_rot_in,
+            false, 0.0f, impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum,
+            impl_->d_fitq1_rot_tmp, impl_->stream);
+      }
       if (head.fitq1_is_plain8) {
         vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
             head.d_weight, head.d_fitq1_s_row, head.d_fitq1_out_signs, head.fitq1_rot_out,
-            impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, nullptr,
+            impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, head_x_f32,
             n_draft, head.n_vocab, s.n_embd, head.n_vocab, /*add_to_y=*/false,
-            /*exact_mode=*/false, /*det_mode=*/false, impl_->d_logits, nullptr, impl_->stream);
+            /*exact_mode=*/head_a16, /*det_mode=*/false, impl_->d_logits, nullptr, impl_->stream);
       } else {
         vx::dense_fitq1::launch_m5_fitq1_packed_linear(
             head.fitq1_code, reinterpret_cast<const uint32_t*>(head.d_weight),
             head.d_fitq1_s_row, head.d_fitq1_out_signs, head.fitq1_unit, head.fitq1_c256,
             head.fitq1_rot_out,
-            impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, nullptr,
+            impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, head_x_f32,
             n_draft, head.n_vocab, s.n_embd, head.n_vocab, /*add_to_y=*/false,
-            /*exact_mode=*/false, /*det_mode=*/false, impl_->d_logits, nullptr, impl_->stream);
+            /*exact_mode=*/head_a16, /*det_mode=*/false, impl_->d_logits, nullptr, impl_->stream);
       }
     } else {
       kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
@@ -3097,21 +3110,34 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
       const float* d_in_chunk = impl_->d_x_norm + static_cast<size_t>(off) * s.n_embd;
       prof_begin();
       if (head.is_fitq1) {
-        vx::dense_fitq1::launch_m5_fitq1_rot_a8(
-            d_in_chunk, head.d_fitq1_sign_in, cur, s.n_embd, head.fitq1_rot_in,
-            false, 0.0f, impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum,
-            impl_->d_fitq1_rot_tmp, impl_->stream);
+        const bool head_a16 = head.fitq1_force_a16 || (head.fitq1_rot_in <= 1);
+        const float* head_x_f32 = nullptr;
+        if (head_a16) {
+          if (head.fitq1_rot_in > 1 || head.d_fitq1_sign_in != nullptr) {
+            vx::dense_fitq1::launch_m5_fitq1_rot_f32(
+                d_in_chunk, head.d_fitq1_sign_in, cur, s.n_embd, head.fitq1_rot_in,
+                false, 0.0f, impl_->d_fitq1_rot_tmp, impl_->stream);
+            head_x_f32 = impl_->d_fitq1_rot_tmp;
+          } else {
+            head_x_f32 = d_in_chunk;
+          }
+        } else {
+          vx::dense_fitq1::launch_m5_fitq1_rot_a8(
+              d_in_chunk, head.d_fitq1_sign_in, cur, s.n_embd, head.fitq1_rot_in,
+              false, 0.0f, impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum,
+              impl_->d_fitq1_rot_tmp, impl_->stream);
+        }
         if (head.fitq1_is_plain8) {
           vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
               head.d_weight, head.d_fitq1_s_row, head.d_fitq1_out_signs, head.fitq1_rot_out,
-              impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, nullptr,
-              cur, head.n_vocab, s.n_embd, head.n_vocab, false, false, false, impl_->d_logits, nullptr, impl_->stream);
+              impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, head_x_f32,
+              cur, head.n_vocab, s.n_embd, head.n_vocab, false, head_a16, false, impl_->d_logits, nullptr, impl_->stream);
         } else {
           vx::dense_fitq1::launch_m5_fitq1_packed_linear(
               head.fitq1_code, reinterpret_cast<const uint32_t*>(head.d_weight),
               head.d_fitq1_s_row, head.d_fitq1_out_signs, head.fitq1_unit, head.fitq1_c256, head.fitq1_rot_out,
-              impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, nullptr,
-              cur, head.n_vocab, s.n_embd, head.n_vocab, false, false, false, impl_->d_logits, nullptr, impl_->stream);
+              impl_->d_fitq1_i8, impl_->d_fitq1_scale, impl_->d_fitq1_sum, head_x_f32,
+              cur, head.n_vocab, s.n_embd, head.n_vocab, false, head_a16, false, impl_->d_logits, nullptr, impl_->stream);
         }
       } else {
         if (head_tr) impl_->quant_act(d_in_chunk, s.n_embd, cur, head_vtq);
