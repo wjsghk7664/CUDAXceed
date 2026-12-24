@@ -1051,7 +1051,8 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     }
     dflash2_sess = spec::dflash2::create_session(
         *mf, ranks[0].dev, D, V, cfg.max_requests, cfg.max_context, hp.n_layer,
-        /*target_offload=*/false, d2_peers, /*model_hint_override=*/{}, static_cast<int>(d2_peers.size()));
+        /*model_hint_override=*/{}, static_cast<int>(d2_peers.size()),
+        /*draft_plan=*/{}, d2_peers);
     if (dflash2_sess) {
       d2_tap_cfg = spec::dflash2::session_tap_config(dflash2_sess);
       d2_active = d2_want_live;
