@@ -5071,7 +5071,6 @@ bool OpenAIServer::run_canonical_chat(
   const auto& fmt_opts = prep.fmt_opts;
   const bool is_muse = prep.is_muse;
   const bool tools_active = prep.tools_active;
-  const bool forced_tool = prep.forced_tool;
   const bool enable_thinking = prep.enable_thinking;
   const MuseInitialChannel muse_init_chan = prep.muse_init_chan;
   const auto& prompt_ids = prep.prompt_ids;

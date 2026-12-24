@@ -716,22 +716,23 @@ inline void launch_flash_spec_combine_and_fitq_act(
     int M, int n_head, int head_dim, int n_splits,
     const float* d_gate, int ld_gate,
     FitqAct128* d_xq, float* d_x_rot_fp32, float* d_x_sum_fp32,
-    __half* d_x_rot_f16, bool vtq_r64 = false, bool vtq_adapair = false) {
+    __half* d_x_rot_f16, bool vtq_r64 = false, bool allow_adapair = false) {
   if (M <= 0 || n_head <= 0 || n_splits <= 0) return;
   const int total_blks = M * ((n_head * head_dim) >> 7);
   const int grid = std::min(4096, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (head_dim == 128) {
     k_flash_spec_combine_and_rot128<128><<<grid, 256, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_gate, ld_gate,
-        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, vtq_adapair);
+        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, use_ada);
   } else if (head_dim == 256) {
     k_flash_spec_combine_and_rot128<256><<<grid, 256, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_gate, ld_gate,
-        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, vtq_adapair);
+        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, use_ada);
   } else if (head_dim == 512) {
     k_flash_spec_combine_and_rot128<512><<<grid, 256, 0, stream>>>(
         d_part_o, d_part_m, d_part_l, M, n_head, n_splits, d_gate, ld_gate,
-        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, vtq_adapair);
+        d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, use_ada);
   }
 }
 
@@ -6839,7 +6840,8 @@ inline bool launch_fitq_sp8_imma4_64x256_sm86_typed(cudaStream_t stream, const u
           const double eff = wave_eff(g);
           const double split_pen = (base_ctas >= wave_sz) ? (0.03 * (g - 1)) : (0.015 * (g - 1));
           const double score = eff - split_pen;
-          if (score > best_score + 0.05) {
+          const double min_gain = (base_ctas < wave_sz) ? std::min(0.05, 0.25 * best_score) : 0.05;
+          if (score > best_score + min_gain) {
             best_score = score;
             best_s = g;
             if (c >= 2 * wave_sz && eff >= 0.90) break;

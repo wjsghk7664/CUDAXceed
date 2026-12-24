@@ -1148,8 +1148,9 @@ static __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_2st_sm89(
       if (tid < tile_rows) {
         const int r = tile * 64 + tid;
         float sum = 0.0f;
+#pragma unroll 1
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + static_cast<size_t>(ks) * N + r;
+          const float* p_ws = split_ws + static_cast<size_t>(ks) * static_cast<size_t>(N) + static_cast<size_t>(r);
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
@@ -1314,8 +1315,9 @@ static __global__ void __launch_bounds__(64, 12) k_nvfp4_sp_m1_16r_sm89(
       if (tid < tile_rows) {
         const int r = tile * 16 + tid;
         float sum = 0.0f;
+#pragma unroll 1
         for (int ks = 0; ks < S; ++ks) {
-          const float* p_ws = split_ws + static_cast<size_t>(ks) * N + r;
+          const float* p_ws = split_ws + static_cast<size_t>(ks) * static_cast<size_t>(N) + static_cast<size_t>(r);
 #if defined(__CUDA_ARCH__)
           float val;
           asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_ws));
