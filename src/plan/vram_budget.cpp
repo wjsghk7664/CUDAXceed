@@ -438,7 +438,14 @@ bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
     try {
       const gguf::ModelFiles opened = gguf::ModelFiles::open(p);
       const auto* ma = opened.kv("general.architecture");
-      return ma && ma->as_string() == "mistral5_mtp";
+      if (!ma) return false;
+      const std::string& arch = ma->as_string();
+      if (arch == "mistral5_mtp") return true;
+      if (arch == "nemochonk") {
+        const auto* npl = opened.kv("nemochonk.nextn_predict_layers");
+        return npl && npl->is_int() && npl->as_int() >= 1;
+      }
+      return false;
     } catch (const std::exception&) {
       return false;
     }

@@ -179,11 +179,62 @@ bool s7_opt_env() {
   return on;
 }
 
+#if defined(__linux__)
+bool host_should_use_madv_hugepage(size_t bytes) {
+  const char* env = std::getenv("VX_THP");
+  if (env && *env) {
+    if (*env == '0') return false;
+    if (*env == '1') return true;
+  }
+  {
+    std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string line;
+    if (std::getline(thp, line)) {
+      if (line.find("[always]") != std::string::npos || line.find("[never]") != std::string::npos) return false;
+    }
+  }
+  bool sync_defrag = false;
+  {
+    std::ifstream df("/sys/kernel/mm/transparent_hugepage/defrag");
+    std::string line;
+    if (std::getline(df, line)) {
+      sync_defrag = (line.find("[madvise]") != std::string::npos || line.find("[always]") != std::string::npos);
+    }
+  }
+  if (sync_defrag && bytes > (256ull << 20)) return false;
+  {
+    std::ifstream bi("/proc/buddyinfo");
+    std::string line;
+    uint64_t free_huge_bytes = 0;
+    bool parsed_any = false;
+    while (std::getline(bi, line)) {
+      const size_t pos = line.find("zone");
+      if (pos == std::string::npos) continue;
+      std::istringstream ss(line.substr(pos + 4));
+      std::string zone_name;
+      if (!(ss >> zone_name)) continue;
+      uint64_t count = 0;
+      for (int order = 0; ss >> count; ++order) {
+        parsed_any = true;
+        if (order >= 9) free_huge_bytes += count * (4096ull << order);
+      }
+    }
+    const uint64_t need = sync_defrag ? static_cast<uint64_t>(bytes) : (static_cast<uint64_t>(bytes) / 2ull);
+    if (parsed_any && free_huge_bytes < need) return false;
+  }
+  return true;
+}
+#endif
+
 void* host_pool_alloc(size_t bytes) {
 #if defined(__linux__)
   void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) fail("pinned pool: mmap of {} bytes failed", bytes);
-  madvise(p, bytes, MADV_HUGEPAGE);  // THP + cudaHostRegister (cudaHostAlloc is 15x slower to set up)
+  if (host_should_use_madv_hugepage(bytes)) {
+    madvise(p, bytes, MADV_HUGEPAGE);  // THP + cudaHostRegister only when buddyinfo avoids sync compaction stalls
+  } else {
+    madvise(p, bytes, MADV_NOHUGEPAGE);
+  }
   return p;
 #else
   void* p = _aligned_malloc(bytes, 2 * 1024 * 1024);

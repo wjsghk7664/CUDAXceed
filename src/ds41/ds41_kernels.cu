@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "gpu/launch_bounds.cuh"
 #include "quant/nvfp4.h"
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_ds41_sm120.h"
@@ -5291,7 +5292,7 @@ k_dspark_markov_add_fp8_k256(const int32_t* __restrict__ d_prev_tok,
 }
 
 // Fused 160-CTA grid-stride FP8 Markov bias add + Stage-1 argmax for K=256 (0 logits writeback, 0-SMEM register FP8!)
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_argmax_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                        const __half* __restrict__ markov_embed,
                                        const uint8_t* __restrict__ W,
@@ -10124,7 +10125,7 @@ __device__ __forceinline__ void top2_push(float& v1, int32_t& i1, float& v2, int
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top2_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                      const __half* __restrict__ markov_embed,
                                      const uint8_t* __restrict__ W,
@@ -10205,7 +10206,7 @@ k_dspark_markov_top2_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top2_f16_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                      const __half* __restrict__ markov_embed,
                                      const __half* __restrict__ W,
@@ -11793,7 +11794,7 @@ k_treespark_step(GpuTreeSparkState* __restrict__ st, const Top4ZOut* __restrict_
                  const __half* __restrict__ x_norm_all, const __half* __restrict__ markov_embed,
                  const float* __restrict__ conf_w,
                  int B, int M_budget, int dim, int markov_rank, float inv_temp, int32_t eos_id,
-                 float min_log_prob) {
+                 float min_log_prob, int min_m) {
   const int exp_depth = st->exp_depth;
   const int exp_tok = st->exp_tok;
   const int exp_node = st->exp_node_idx;
@@ -11863,7 +11864,7 @@ k_treespark_step(GpuTreeSparkState* __restrict__ st, const Top4ZOut* __restrict_
       if (st->cand_score[j] > st->cand_score[best_j]) best_j = j;
     }
     const float csc = st->cand_score[best_j];
-    if (st->M >= 3 && csc < min_log_prob) break;
+    if (st->M >= min_m && csc < min_log_prob) break;
     const int32_t ctok = st->cand_tok[best_j];
     const int8_t cpar = st->cand_parent[best_j];
     const int8_t cdep = st->cand_depth[best_j];
@@ -11890,7 +11891,7 @@ k_treespark_step(GpuTreeSparkState* __restrict__ st, const Top4ZOut* __restrict_
 
 __global__ void k_treespark_finalize(GpuTreeSparkState* __restrict__ st,
                                      GpuTreeSparkResult* __restrict__ out_res,
-                                     int M_budget, float min_log_prob) {
+                                     int M_budget, float min_log_prob, int min_m) {
   if (threadIdx.x != 0 || blockIdx.x != 0) return;
   while (st->M < M_budget && st->n_cand > 0) {
     int best_j = 0;
@@ -11898,7 +11899,7 @@ __global__ void k_treespark_finalize(GpuTreeSparkState* __restrict__ st,
       if (st->cand_score[j] > st->cand_score[best_j]) best_j = j;
     }
     const float csc = st->cand_score[best_j];
-    if (st->M >= 3 && csc < min_log_prob) break;
+    if (st->M >= min_m && csc < min_log_prob) break;
     const int u = st->M++;
     st->tok[u] = st->cand_tok[best_j];
     st->parent[u] = st->cand_parent[best_j];
@@ -11918,6 +11919,7 @@ __global__ void k_treespark_finalize(GpuTreeSparkState* __restrict__ st,
       out_res->tok[i] = st->tok[i];
       out_res->parent[i] = st->parent[i];
       out_res->conf[i] = st->conf[i];
+      out_res->log_prob[i] = st->log_prob[i];
     }
   }
 }
@@ -12322,16 +12324,18 @@ void launch_ll8_merge_top4z_4_devflag(int my_rank, const Top4ZOut* local_top4z,
 void launch_treespark_step(GpuTreeSparkState* st, const Top4ZOut* top4z,
                            const __half* x_norm_all, const __half* markov_embed, const float* conf_w,
                            int B, int M_budget, int dim, int markov_rank, float inv_temp,
-                           int32_t eos_id, float min_log_prob, cudaStream_t stream) {
+                           int32_t eos_id, float min_log_prob, cudaStream_t stream, int min_m) {
   if (!st || !top4z) return;
+  const int eff_min_m = std::clamp(min_m, 1, std::max(1, M_budget));
   k_treespark_step<<<1, 256, 0, stream>>>(st, top4z, x_norm_all, markov_embed, conf_w,
-                                          B, M_budget, dim, markov_rank, inv_temp, eos_id, min_log_prob);
+                                          B, M_budget, dim, markov_rank, inv_temp, eos_id, min_log_prob, eff_min_m);
 }
 
 void launch_treespark_finalize(GpuTreeSparkState* st, GpuTreeSparkResult* out_res,
-                               int M_budget, float min_log_prob, cudaStream_t stream) {
+                               int M_budget, float min_log_prob, cudaStream_t stream, int min_m) {
   if (!st) return;
-  k_treespark_finalize<<<1, 1, 0, stream>>>(st, out_res, M_budget, min_log_prob);
+  const int eff_min_m = std::clamp(min_m, 1, std::max(1, M_budget));
+  k_treespark_finalize<<<1, 1, 0, stream>>>(st, out_res, M_budget, min_log_prob, eff_min_m);
 }
 
 bool launch_dspark_markov_top32_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,

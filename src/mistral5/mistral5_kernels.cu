@@ -368,9 +368,11 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_dp4a_argmax_stage1_kernel
     const uint8_t* __restrict__ W, const M5Q8Act32* __restrict__ Xq,
     int R, int V_local, int v0, int K,
     const uint32_t* __restrict__ mask_words, int mask_stride_words,
-    float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
+    float* __restrict__ blk_val, int32_t* __restrict__ blk_idx,
+    float* __restrict__ blk_lse) {
   __shared__ float sm_v[8][R_BLK];
   __shared__ int32_t sm_i[8][R_BLK];
+  __shared__ float sm_se[8][R_BLK];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -383,10 +385,12 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_dp4a_argmax_stage1_kernel
 
   float best_v[R_BLK];
   int32_t best_i[R_BLK];
+  float best_se[R_BLK];
 #pragma unroll
   for (int j = 0; j < R_BLK; ++j) {
     best_v[j] = -FLT_MAX;
     best_i[j] = V_local;
+    best_se[j] = 0.0f;
   }
 
   const int stride_rows = static_cast<int>(gridDim.x) * 8;
@@ -430,9 +434,24 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_dp4a_argmax_stage1_kernel
     for (int j = 0; j < R_BLK; ++j) {
       if (j < nr && (!HAS_MASK || ((row_mask >> j) & 1u))) {
         const float sum = m5_warp_sum(acc[j]);
-        if (lane == 0 && isfinite(sum) && (best_i[j] >= V_local || sum > best_v[j] || (sum == best_v[j] && row_m < best_i[j]))) {
-          best_v[j] = sum;
-          best_i[j] = row_m;
+        if (lane == 0 && isfinite(sum)) {
+          if (blk_lse) {
+            if (best_i[j] >= V_local) {
+              best_v[j] = sum;
+              best_i[j] = row_m;
+              best_se[j] = 1.0f;
+            } else if (sum > best_v[j]) {
+              best_se[j] = best_se[j] * __expf(best_v[j] - sum) + 1.0f;
+              best_v[j] = sum;
+              best_i[j] = row_m;
+            } else {
+              best_se[j] += __expf(sum - best_v[j]);
+              if (sum == best_v[j] && row_m < best_i[j]) best_i[j] = row_m;
+            }
+          } else if (best_i[j] >= V_local || sum > best_v[j] || (sum == best_v[j] && row_m < best_i[j])) {
+            best_v[j] = sum;
+            best_i[j] = row_m;
+          }
         }
       }
     }
@@ -443,6 +462,7 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_dp4a_argmax_stage1_kernel
     for (int j = 0; j < R_BLK; ++j) {
       sm_v[warp][j] = best_v[j];
       sm_i[warp][j] = best_i[j];
+      if (blk_lse) sm_se[warp][j] = best_se[j];
     }
   }
   __syncthreads();
@@ -451,16 +471,37 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_dp4a_argmax_stage1_kernel
     const int j = tid;
     float fv = -FLT_MAX;
     int32_t fi = V_local;
+    float fse = 0.0f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
-      if (sm_i[w][j] < V_local && (fi >= V_local || sm_v[w][j] > fv || (sm_v[w][j] == fv && sm_i[w][j] < fi))) {
-        fv = sm_v[w][j];
-        fi = sm_i[w][j];
+      if (sm_i[w][j] < V_local) {
+        const float v = sm_v[w][j];
+        const int32_t id = sm_i[w][j];
+        if (blk_lse) {
+          const float se = sm_se[w][j];
+          if (fi >= V_local) {
+            fv = v;
+            fi = id;
+            fse = se;
+          } else if (v > fv) {
+            fse = fse * __expf(fv - v) + se;
+            fv = v;
+            fi = id;
+          } else {
+            fse += se * __expf(v - fv);
+            if (v == fv && id < fi) fi = id;
+          }
+        } else if (fi >= V_local || v > fv || (v == fv && id < fi)) {
+          fv = v;
+          fi = id;
+        }
       }
     }
     const int n_ctas = static_cast<int>(gridDim.x);
-    blk_val[static_cast<int64_t>(r0 + j) * n_ctas + static_cast<int>(blockIdx.x)] = fv;
-    blk_idx[static_cast<int64_t>(r0 + j) * n_ctas + static_cast<int>(blockIdx.x)] = (fi < V_local) ? (v0 + fi) : -1;
+    const int64_t out_off = static_cast<int64_t>(r0 + j) * n_ctas + static_cast<int>(blockIdx.x);
+    blk_val[out_off] = fv;
+    blk_idx[out_off] = (fi < V_local) ? (v0 + fi) : -1;
+    if (blk_lse) blk_lse[out_off] = fse;
   }
 }
 
@@ -470,9 +511,11 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_f32_argmax_stage1_kernel(
     const uint8_t* __restrict__ W, const float* __restrict__ X,
     int R, int V_local, int v0, int K,
     const uint32_t* __restrict__ mask_words, int mask_stride_words,
-    float* __restrict__ blk_val, int32_t* __restrict__ blk_idx) {
+    float* __restrict__ blk_val, int32_t* __restrict__ blk_idx,
+    float* __restrict__ blk_lse) {
   __shared__ float sm_v[8][R_BLK];
   __shared__ int32_t sm_i[8][R_BLK];
+  __shared__ float sm_se[8][R_BLK];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -485,10 +528,12 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_f32_argmax_stage1_kernel(
 
   float best_v[R_BLK];
   int32_t best_i[R_BLK];
+  float best_se[R_BLK];
 #pragma unroll
   for (int j = 0; j < R_BLK; ++j) {
     best_v[j] = -FLT_MAX;
     best_i[j] = V_local;
+    best_se[j] = 0.0f;
   }
 
   const int stride_rows = static_cast<int>(gridDim.x) * 8;
@@ -538,9 +583,24 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_f32_argmax_stage1_kernel(
     for (int j = 0; j < R_BLK; ++j) {
       if (j < nr && (!HAS_MASK || ((row_mask >> j) & 1u))) {
         const float sum = m5_warp_sum(acc[j]);
-        if (lane == 0 && isfinite(sum) && (best_i[j] >= V_local || sum > best_v[j] || (sum == best_v[j] && row_m < best_i[j]))) {
-          best_v[j] = sum;
-          best_i[j] = row_m;
+        if (lane == 0 && isfinite(sum)) {
+          if (blk_lse) {
+            if (best_i[j] >= V_local) {
+              best_v[j] = sum;
+              best_i[j] = row_m;
+              best_se[j] = 1.0f;
+            } else if (sum > best_v[j]) {
+              best_se[j] = best_se[j] * __expf(best_v[j] - sum) + 1.0f;
+              best_v[j] = sum;
+              best_i[j] = row_m;
+            } else {
+              best_se[j] += __expf(sum - best_v[j]);
+              if (sum == best_v[j] && row_m < best_i[j]) best_i[j] = row_m;
+            }
+          } else if (best_i[j] >= V_local || sum > best_v[j] || (sum == best_v[j] && row_m < best_i[j])) {
+            best_v[j] = sum;
+            best_i[j] = row_m;
+          }
         }
       }
     }
@@ -551,6 +611,7 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_f32_argmax_stage1_kernel(
     for (int j = 0; j < R_BLK; ++j) {
       sm_v[warp][j] = best_v[j];
       sm_i[warp][j] = best_i[j];
+      if (blk_lse) sm_se[warp][j] = best_se[j];
     }
   }
   __syncthreads();
@@ -559,67 +620,147 @@ __global__ void __launch_bounds__(256) m5_lm_head_q8_0_f32_argmax_stage1_kernel(
     const int j = tid;
     float fv = -FLT_MAX;
     int32_t fi = V_local;
+    float fse = 0.0f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
-      if (sm_i[w][j] < V_local && (fi >= V_local || sm_v[w][j] > fv || (sm_v[w][j] == fv && sm_i[w][j] < fi))) {
-        fv = sm_v[w][j];
-        fi = sm_i[w][j];
+      if (sm_i[w][j] < V_local) {
+        const float v = sm_v[w][j];
+        const int32_t id = sm_i[w][j];
+        if (blk_lse) {
+          const float se = sm_se[w][j];
+          if (fi >= V_local) {
+            fv = v;
+            fi = id;
+            fse = se;
+          } else if (v > fv) {
+            fse = fse * __expf(fv - v) + se;
+            fv = v;
+            fi = id;
+          } else {
+            fse += se * __expf(v - fv);
+            if (v == fv && id < fi) fi = id;
+          }
+        } else if (fi >= V_local || v > fv || (v == fv && id < fi)) {
+          fv = v;
+          fi = id;
+        }
       }
     }
     const int n_ctas = static_cast<int>(gridDim.x);
-    blk_val[static_cast<int64_t>(r0 + j) * n_ctas + static_cast<int>(blockIdx.x)] = fv;
-    blk_idx[static_cast<int64_t>(r0 + j) * n_ctas + static_cast<int>(blockIdx.x)] = (fi < V_local) ? (v0 + fi) : -1;
+    const int64_t out_off = static_cast<int64_t>(r0 + j) * n_ctas + static_cast<int>(blockIdx.x);
+    blk_val[out_off] = fv;
+    blk_idx[out_off] = (fi < V_local) ? (v0 + fi) : -1;
+    if (blk_lse) blk_lse[out_off] = fse;
   }
 }
 
 __global__ void __launch_bounds__(256) m5_argmax_pairs_stage2_kernel(
     const float* __restrict__ blk_val, const int32_t* __restrict__ blk_idx,
-    int R, int n_ctas, float* __restrict__ max_val_out, int32_t* __restrict__ argmax_out) {
+    const float* __restrict__ blk_lse,
+    int R, int n_ctas, float* __restrict__ max_val_out, int32_t* __restrict__ argmax_out,
+    float* __restrict__ sum_exp_out) {
   __shared__ float sv[8];
   __shared__ int32_t si[8];
+  __shared__ float sse[8];
   const int r = static_cast<int>(blockIdx.x);
   if (r >= R) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const bool want_se = (blk_lse != nullptr && sum_exp_out != nullptr);
   const float* vr = blk_val + static_cast<int64_t>(r) * n_ctas;
   const int32_t* ir = blk_idx + static_cast<int64_t>(r) * n_ctas;
+  const float* ser = want_se ? (blk_lse + static_cast<int64_t>(r) * n_ctas) : nullptr;
 
   float bv = -FLT_MAX;
   int32_t bi = INT_MAX;
+  float bse = 0.0f;
   for (int i = tid; i < n_ctas; i += 256) {
     const float v = vr[i];
     const int32_t id = ir[i];
-    if (id >= 0 && isfinite(v) && (bi == INT_MAX || v > bv || (v == bv && id < bi))) {
-      bv = v;
-      bi = id;
+    if (id >= 0 && isfinite(v)) {
+      if (want_se) {
+        const float se = ser[i];
+        if (bi == INT_MAX) {
+          bv = v;
+          bi = id;
+          bse = se;
+        } else if (v > bv) {
+          bse = bse * __expf(bv - v) + se;
+          bv = v;
+          bi = id;
+        } else {
+          bse += se * __expf(v - bv);
+          if (v == bv && id < bi) bi = id;
+        }
+      } else if (bi == INT_MAX || v > bv || (v == bv && id < bi)) {
+        bv = v;
+        bi = id;
+      }
     }
   }
 #pragma unroll
   for (int m = 16; m > 0; m >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
     const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
-    if (oi < INT_MAX && (bi == INT_MAX || ov > bv || (ov == bv && oi < bi))) {
-      bv = ov;
-      bi = oi;
+    const float ose = want_se ? __shfl_xor_sync(0xffffffffu, bse, m) : 0.0f;
+    if (oi < INT_MAX) {
+      if (want_se) {
+        if (bi == INT_MAX) {
+          bv = ov;
+          bi = oi;
+          bse = ose;
+        } else if (ov > bv) {
+          bse = bse * __expf(bv - ov) + ose;
+          bv = ov;
+          bi = oi;
+        } else {
+          bse += ose * __expf(ov - bv);
+          if (ov == bv && oi < bi) bi = oi;
+        }
+      } else if (bi == INT_MAX || ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
     }
   }
   if (lane == 0) {
     sv[warp] = bv;
     si[warp] = bi;
+    if (want_se) sse[warp] = bse;
   }
   __syncthreads();
   if (tid == 0) {
     float fv = -FLT_MAX;
     int32_t fi = INT_MAX;
+    float fse = 0.0f;
     for (int w = 0; w < 8; ++w) {
-      if (si[w] < INT_MAX && (fi == INT_MAX || sv[w] > fv || (sv[w] == fv && si[w] < fi))) {
-        fv = sv[w];
-        fi = si[w];
+      if (si[w] < INT_MAX) {
+        const float v = sv[w];
+        const int32_t id = si[w];
+        if (want_se) {
+          const float se = sse[w];
+          if (fi == INT_MAX) {
+            fv = v;
+            fi = id;
+            fse = se;
+          } else if (v > fv) {
+            fse = fse * __expf(fv - v) + se;
+            fv = v;
+            fi = id;
+          } else {
+            fse += se * __expf(v - fv);
+            if (v == fv && id < fi) fi = id;
+          }
+        } else if (fi == INT_MAX || v > fv || (v == fv && id < fi)) {
+          fv = v;
+          fi = id;
+        }
       }
     }
     max_val_out[r] = fv;
     argmax_out[r] = (fi == INT_MAX) ? -1 : fi;
+    if (sum_exp_out) sum_exp_out[r] = (fi == INT_MAX) ? 0.0f : fse;
   }
 }
 
@@ -1198,6 +1339,7 @@ __global__ void __launch_bounds__(256, 4) m5_q8_imma_quant_x_kernel(
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void stage_m5_q8_row_4blks_async(
     const uint8_t* src, int nbytes, int wi, uint32_t* dst, uint8_t* odd_out) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
@@ -1234,6 +1376,7 @@ __device__ __forceinline__ int32_t m5_smem_q8_blk_qs(const uint32_t* sm_row, int
   if (!qodd) return static_cast<int32_t>(sm_row[bw]);
   return static_cast<int32_t>(__byte_perm(sm_row[bw], sm_row[bw + 1], 0x5432u));
 }
+#endif
 
 template <bool AddToY>
 __global__ void __launch_bounds__(128, 3) m5_gemm_q8_0_imma_kernel(
@@ -4124,6 +4267,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
   }
 }
 
+
 __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
     const int32_t* __restrict__ pos_ids, int R, int max_ctx, int topk,
     const float* __restrict__ scores_scratch, int32_t* __restrict__ idx_out) {
@@ -4412,43 +4556,27 @@ __global__ void __launch_bounds__(256) m5_mqa_decode_reduce_kernel(
 //   - Q_sm[16][256] (8 KB) + KV_sm[64][256] (32 KB, shared for K then V with 32/32 conflict-free XOR swizzle)
 //   - S_sm[16][64] (4 KB) + P_sm[16][64] (2 KB) -> 46.5 KB static SMEM (2 CTAs/SM on sm_86, 3 on sm_80)
 //   - Overlaps cp.async.cg.16B V-tile DMA with 256-thread parallel online softmax; ldmatrix.x2.trans on row-major V!
-__device__ __forceinline__ void m5_tc_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void m5_tc_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
-#else
-  if (src_bytes == 16) *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-  else *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
-#endif
 }
 
 __device__ __forceinline__ void m5_tc_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                   const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = r2 = r3 = 0u;
-#endif
 }
 
 __device__ __forceinline__ void m5_tc_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = 0u;
-#endif
 }
 
 __device__ __forceinline__ void m5_tc_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = 0u;
-#endif
 }
 
 // Exact branchless int8x4 -> half2x2: |x| in [0..128] fits exactly in FP16 [1024..1152] (0x6400 | |x| - 1024.0h).
@@ -4492,6 +4620,7 @@ __device__ __forceinline__ uint4 m5_kv_load_half8_fast(
   return make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
                     *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
 }
+#endif
 
 // Split-KV Ampere Tensor Core MQA FlashDecoding kernel (all 6 non-F32 KV modes, Q_l=8..32):
 // - 16 query heads share each gathered K/V row via mma.m16n8k16.f32.f16 (0 warp shuffles in Q*K^T & P*V!)
@@ -7025,52 +7154,108 @@ __global__ void __launch_bounds__(64) m5_apply_logit_penalties_kernel(
 __global__ void __launch_bounds__(256) m5_argmax_kernel(
     const float* __restrict__ logits, int R, int V_local, int v0,
     const uint32_t* __restrict__ mask_words, int mask_stride_words,
-    float* __restrict__ max_val_out, int32_t* __restrict__ argmax_out) {
+    float* __restrict__ max_val_out, int32_t* __restrict__ argmax_out,
+    float* __restrict__ sum_exp_out) {
   __shared__ float sv[8];
   __shared__ int32_t si[8];
+  __shared__ float sse[8];
   const int r = static_cast<int>(blockIdx.x);
   if (r >= R) return;
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+  const bool want_se = (sum_exp_out != nullptr);
   const float* row = logits + static_cast<int64_t>(r) * V_local;
   const uint32_t* mrow = mask_words ? (mask_words + static_cast<int64_t>(r) * mask_stride_words) : nullptr;
 
   float bv = -FLT_MAX;
   int32_t bi = V_local;
+  float bse = 0.0f;
   for (int i = tid; i < V_local; i += 256) {
     if (!m5_tok_allowed(mrow, v0 + i)) continue;
     const float v = __ldg(row + i);
-    if (isfinite(v) && (bi >= V_local || v > bv || (v == bv && i < bi))) {
-      bv = v;
-      bi = i;
+    if (isfinite(v)) {
+      if (want_se) {
+        if (bi >= V_local) {
+          bv = v;
+          bi = i;
+          bse = 1.0f;
+        } else if (v > bv) {
+          bse = bse * __expf(bv - v) + 1.0f;
+          bv = v;
+          bi = i;
+        } else {
+          bse += __expf(v - bv);
+          if (v == bv && i < bi) bi = i;
+        }
+      } else if (bi >= V_local || v > bv || (v == bv && i < bi)) {
+        bv = v;
+        bi = i;
+      }
     }
   }
 #pragma unroll
   for (int m = 16; m > 0; m >>= 1) {
     const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
     const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, m);
-    if (oi < V_local && (bi >= V_local || ov > bv || (ov == bv && oi < bi))) {
-      bv = ov;
-      bi = oi;
+    const float ose = want_se ? __shfl_xor_sync(0xffffffffu, bse, m) : 0.0f;
+    if (oi < V_local) {
+      if (want_se) {
+        if (bi >= V_local) {
+          bv = ov;
+          bi = oi;
+          bse = ose;
+        } else if (ov > bv) {
+          bse = bse * __expf(bv - ov) + ose;
+          bv = ov;
+          bi = oi;
+        } else {
+          bse += ose * __expf(ov - bv);
+          if (ov == bv && oi < bi) bi = oi;
+        }
+      } else if (bi >= V_local || ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
     }
   }
   if (lane == 0) {
     sv[warp] = bv;
     si[warp] = bi;
+    if (want_se) sse[warp] = bse;
   }
   __syncthreads();
   if (tid == 0) {
     float fv = -FLT_MAX;
     int32_t fi = V_local;
+    float fse = 0.0f;
     for (int w = 0; w < 8; ++w) {
-      if (si[w] < V_local && (fi >= V_local || sv[w] > fv || (sv[w] == fv && si[w] < fi))) {
-        fv = sv[w];
-        fi = si[w];
+      if (si[w] < V_local) {
+        const float v = sv[w];
+        const int32_t id = si[w];
+        if (want_se) {
+          const float se = sse[w];
+          if (fi >= V_local) {
+            fv = v;
+            fi = id;
+            fse = se;
+          } else if (v > fv) {
+            fse = fse * __expf(fv - v) + se;
+            fv = v;
+            fi = id;
+          } else {
+            fse += se * __expf(v - fv);
+            if (v == fv && id < fi) fi = id;
+          }
+        } else if (fi >= V_local || v > fv || (v == fv && id < fi)) {
+          fv = v;
+          fi = id;
+        }
       }
     }
     max_val_out[r] = fv;
     argmax_out[r] = (fi < V_local) ? (v0 + fi) : -1;
+    if (sum_exp_out) sum_exp_out[r] = (fi < V_local) ? fse : 0.0f;
   }
 }
 
@@ -7897,7 +8082,8 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
   const int m2 = M - split_m;
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_m5_fp4_native_active(w_type) ||
-      w_type == static_cast<uint32_t>(GgmlType::MXFP8)) {
+      w_type == static_cast<uint32_t>(GgmlType::MXFP8) ||
+      vx::arch::blackwell::bw_m5_q8_mxfp8_prefill_active(w_type, R, K, det)) {
     const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
     if (split_m > 0) launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
     if (m2 > 0) launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
@@ -7962,11 +8148,14 @@ bool launch_m5_lm_head_q8_0_argmax(const void* W, const float* X, int R, int V_l
                                    bool exact_mode, void* q8_x_scratch,
                                    float* blk_val_scratch, int32_t* blk_idx_scratch,
                                    float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                                   const uint32_t* mask_words, int mask_stride_words) {
+                                   const uint32_t* mask_words, int mask_stride_words,
+                                   float* blk_lse_scratch, float* sum_exp_out) {
   if (R <= 0 || R > 16 || V_local <= 0 || (K & 31) != 0) return false;
   const int n_ctas = std::min((V_local + 7) >> 3, 1024);
   const uint8_t* W8 = static_cast<const uint8_t*>(W);
   const bool has_mask = (mask_words != nullptr && mask_stride_words > 0);
+  float* lse_s1 = (blk_lse_scratch != nullptr && sum_exp_out != nullptr) ? blk_lse_scratch : nullptr;
+  float* se_out = (lse_s1 != nullptr) ? sum_exp_out : nullptr;
   if (!exact_mode && q8_x_scratch != nullptr) {
     M5Q8Act32* xq = static_cast<M5Q8Act32*>(q8_x_scratch);
     const int total_blks = R * (K >> 5);
@@ -7974,58 +8163,58 @@ bool launch_m5_lm_head_q8_0_argmax(const void* W, const float* X, int R, int V_l
     if (R == 1) {
       if (has_mask) {
         m5_lm_head_q8_0_dp4a_argmax_stage1_kernel<1, true><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, xq, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch);
+            W8, xq, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch, lse_s1);
       } else {
         m5_lm_head_q8_0_dp4a_argmax_stage1_kernel<1, false><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, xq, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch);
+            W8, xq, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch, lse_s1);
       }
     } else if (R == 2) {
       if (has_mask) {
         m5_lm_head_q8_0_dp4a_argmax_stage1_kernel<2, true><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, xq, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch);
+            W8, xq, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch, lse_s1);
       } else {
         m5_lm_head_q8_0_dp4a_argmax_stage1_kernel<2, false><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, xq, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch);
+            W8, xq, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch, lse_s1);
       }
     } else {
       const int gy = (R + 3) >> 2;
       if (has_mask) {
         m5_lm_head_q8_0_dp4a_argmax_stage1_kernel<4, true><<<dim3(static_cast<unsigned>(n_ctas), static_cast<unsigned>(gy)), 256, 0, s>>>(
-            W8, xq, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch);
+            W8, xq, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch, lse_s1);
       } else {
         m5_lm_head_q8_0_dp4a_argmax_stage1_kernel<4, false><<<dim3(static_cast<unsigned>(n_ctas), static_cast<unsigned>(gy)), 256, 0, s>>>(
-            W8, xq, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch);
+            W8, xq, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch, lse_s1);
       }
     }
   } else {
     if (R == 1) {
       if (has_mask) {
         m5_lm_head_q8_0_f32_argmax_stage1_kernel<1, true><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, X, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch);
+            W8, X, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch, lse_s1);
       } else {
         m5_lm_head_q8_0_f32_argmax_stage1_kernel<1, false><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, X, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch);
+            W8, X, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch, lse_s1);
       }
     } else if (R == 2) {
       if (has_mask) {
         m5_lm_head_q8_0_f32_argmax_stage1_kernel<2, true><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, X, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch);
+            W8, X, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch, lse_s1);
       } else {
         m5_lm_head_q8_0_f32_argmax_stage1_kernel<2, false><<<dim3(static_cast<unsigned>(n_ctas), 1), 256, 0, s>>>(
-            W8, X, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch);
+            W8, X, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch, lse_s1);
       }
     } else {
       const int gy = (R + 3) >> 2;
       if (has_mask) {
         m5_lm_head_q8_0_f32_argmax_stage1_kernel<4, true><<<dim3(static_cast<unsigned>(n_ctas), static_cast<unsigned>(gy)), 256, 0, s>>>(
-            W8, X, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch);
+            W8, X, R, V_local, v0, K, mask_words, mask_stride_words, blk_val_scratch, blk_idx_scratch, lse_s1);
       } else {
         m5_lm_head_q8_0_f32_argmax_stage1_kernel<4, false><<<dim3(static_cast<unsigned>(n_ctas), static_cast<unsigned>(gy)), 256, 0, s>>>(
-            W8, X, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch);
+            W8, X, R, V_local, v0, K, nullptr, 0, blk_val_scratch, blk_idx_scratch, lse_s1);
       }
     }
   }
-  m5_argmax_pairs_stage2_kernel<<<R, 256, 0, s>>>(blk_val_scratch, blk_idx_scratch, R, n_ctas, max_val_out, argmax_out);
+  m5_argmax_pairs_stage2_kernel<<<R, 256, 0, s>>>(blk_val_scratch, blk_idx_scratch, lse_s1, R, n_ctas, max_val_out, argmax_out, se_out);
   return true;
 }
 
@@ -8606,12 +8795,12 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
                           const int* d_counts,
-                          const int* exp_ff_opt, int h_stride, int R_hint) {
+                          const int* exp_ff_opt, int h_stride, int R_hint, int n_cells_hint) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_m5_try_moe_up(w_type, ng_max, K, M, exact_mode,
                                             ptr_up, starts, cell_row, exp_ff_opt,
                                             x_f32, h_out, h_stride > 0 ? h_stride : M,
-                                            s, d_counts, R_hint)) {
+                                            s, d_counts, R_hint, n_cells_hint)) {
     return;
   }
 #endif
@@ -8628,12 +8817,12 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
                             const int* cell_row, const float* cell_w,
                             const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
                             const int* d_counts,
-                            const int* exp_ff_opt, int h_stride, int R_hint) {
+                            const int* exp_ff_opt, int h_stride, int R_hint, int n_cells_hint) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_m5_try_moe_down(w_type, ng_max, K, M, exact_mode, atomic_out,
                                               ptr_down, starts, cell_row, cell_w, exp_ff_opt,
                                               h_f32, h_stride > 0 ? h_stride : K, z_out,
-                                              s, d_counts, R_hint)) {
+                                              s, d_counts, R_hint, n_cells_hint)) {
     return;
   }
 #endif
@@ -8942,10 +9131,11 @@ void launch_m5_apply_logit_penalties(float* logits, int R, int V_local, int v0,
 
 void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
-                      const uint32_t* mask_words, int mask_stride_words) {
+                      const uint32_t* mask_words, int mask_stride_words,
+                      float* sum_exp_out) {
   if (R <= 0 || V_local <= 0) return;
   const uint32_t* mw = (mask_words != nullptr && mask_stride_words > 0) ? mask_words : nullptr;
-  m5_argmax_kernel<<<R, 256, 0, s>>>(logits, R, V_local, v0, mw, mask_stride_words, max_val_out, argmax_out);
+  m5_argmax_kernel<<<R, 256, 0, s>>>(logits, R, V_local, v0, mw, mask_stride_words, max_val_out, argmax_out, sum_exp_out);
 }
 
 void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,

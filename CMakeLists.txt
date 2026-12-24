@@ -867,6 +867,17 @@ target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
 add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
 set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-m5-mxfp4-cpu-fixture tests/m5_mxfp4_cpu_fixture.cpp)
+target_include_directories(vx-m5-mxfp4-cpu-fixture PRIVATE src)
+target_link_libraries(vx-m5-mxfp4-cpu-fixture PRIVATE vxhost)
+add_test(NAME vx-m5-mxfp4-cpu-fixture COMMAND vx-m5-mxfp4-cpu-fixture)
+set_tests_properties(vx-m5-mxfp4-cpu-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-offload-spec-policy-fixture tests/offload_spec_policy_fixture.cpp)
+target_include_directories(vx-offload-spec-policy-fixture PRIVATE src)
+add_test(NAME vx-offload-spec-policy-fixture COMMAND vx-offload-spec-policy-fixture)
+set_tests_properties(vx-offload-spec-policy-fixture PROPERTIES TIMEOUT 30)
+
 add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
 target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
 target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)

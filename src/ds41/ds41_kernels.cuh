@@ -735,6 +735,7 @@ struct GpuTreeSparkResult {
   int32_t tok[Config::kMaxSpecWindow];
   int8_t parent[Config::kMaxSpecWindow];
   float conf[Config::kMaxSpecWindow];
+  float log_prob[Config::kMaxSpecWindow];
   int32_t M;
 };
 
@@ -924,10 +925,10 @@ void launch_ll8_merge_top4z_4_devflag(int my_rank, const Top4ZOut* local_top4z,
 void launch_treespark_step(GpuTreeSparkState* st, const Top4ZOut* top4z,
                            const __half* x_norm_all, const __half* markov_embed, const float* conf_w,
                            int B, int M_budget, int dim, int markov_rank, float inv_temp,
-                           int32_t eos_id, float min_log_prob, cudaStream_t stream);
+                           int32_t eos_id, float min_log_prob, cudaStream_t stream, int min_m = 3);
 
 void launch_treespark_finalize(GpuTreeSparkState* st, GpuTreeSparkResult* out_res,
-                               int M_budget, float min_log_prob, cudaStream_t stream);
+                               int M_budget, float min_log_prob, cudaStream_t stream, int min_m = 3);
 
 // Zero-Sync GPU T > 0.0f Linear Drafting (Top-32 exact nucleus/top-p sampling on GPU; 0 D2H syncs per step!)
 [[nodiscard]] bool launch_dspark_markov_top32_fp8_sm70(const int32_t* d_prev_tok, const __half* markov_embed,

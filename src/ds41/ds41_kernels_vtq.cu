@@ -24,8 +24,12 @@
 #include <mutex>
 
 #include "gpu/cublas_loader.h"
+#include "gpu/launch_bounds.cuh"
 #include "kern/ops.cuh"
 #include "kern/vtq_direct.cuh"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_ds41_sm120.h"
+#endif
 
 namespace vx::ds41::kern {
 
@@ -126,7 +130,7 @@ __device__ __forceinline__ float dot_s8x4_f32x4(uint32_t w_s8x4, float e0, float
 // ============================================================================================================
 
 template <int WARPS, bool OUT_F32>
-__global__ void __launch_bounds__(WARPS * 32, 8)
+__global__ void __launch_bounds__(WARPS * 32, VX_CLAMP_MIN_BLOCKS(WARPS * 32, 8))
 k_linear_q8p_m1_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
                      const __half* __restrict__ S, void* __restrict__ C_void,
                      int N, int K) {
@@ -825,6 +829,13 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
                               void* C, int M, int N, int K, cudaStream_t stream,
                               bool allow_cublas = true, bool* cublas_failed_out = nullptr) {
   if (M <= 0 || N <= 0 || K <= 0) return;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (M >= 32 && vx::arch::blackwell::bw_ds41_try_linear_q8p(
+          A, W, S, OUT_F32 ? nullptr : reinterpret_cast<__half*>(C),
+          OUT_F32 ? reinterpret_cast<float*>(C) : nullptr, M, N, K, stream)) {
+    return;
+  }
+#endif
   if (allow_cublas && ds41_cublas_available() && M >= 64) {
     if (try_cublas_linear_q8p<OUT_F32>(A, W, S, C, M, N, K, stream)) return;
     if (cublas_failed_out != nullptr) {
@@ -883,7 +894,7 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
 // out: [M, n_groups, o_lora_rank] FP16. Exact 0-spill sm_70 mirror of k_linear_q8p_{m1,tc,tc_splitk}_sm70!
 
 template <int WARPS>
-__global__ void __launch_bounds__(WARPS * 32, 8)
+__global__ void __launch_bounds__(WARPS * 32, VX_CLAMP_MIN_BLOCKS(WARPS * 32, 8))
 k_blockdiag_woa_q8p_m1_sm70(const __half* __restrict__ o,
                             const int8_t* __restrict__ W,
                             const __half* __restrict__ S,
@@ -1482,7 +1493,7 @@ __device__ __forceinline__ void top2_push_q8p(float& v1, int32_t& i1, float& v2,
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_add_q8p_k256(const int32_t* __restrict__ d_prev_tok,
                              const __half* __restrict__ markov_embed,
                              const int8_t* __restrict__ W,
@@ -1537,7 +1548,7 @@ __global__ void k_dspark_markov_add_q8p_generic(const int32_t* __restrict__ d_pr
   if (lane == 0) logits_in_out[n] += acc;
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top2_q8p_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                      const __half* __restrict__ markov_embed,
                                      const int8_t* __restrict__ W,

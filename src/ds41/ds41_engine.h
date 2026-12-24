@@ -363,16 +363,20 @@ struct SpecTree {
   int8_t parent[Config::kMaxSpecWindow] = {};
   int8_t depth[Config::kMaxSpecWindow] = {};
   uint16_t anc_mask[Config::kMaxSpecWindow] = {};
+  float log_prob[Config::kMaxSpecWindow] = {};
+  bool has_log_prob = false;
   bool is_tree = false;
 
   void init_linear(const int32_t* ids, int n) {
     M = (n > Config::kMaxSpecWindow) ? Config::kMaxSpecWindow : ((n < 1) ? 1 : n);
     is_tree = false;
+    has_log_prob = false;
     for (int i = 0; i < M; ++i) {
       tok[i] = ids[i];
       parent[i] = static_cast<int8_t>(i - 1);
       depth[i] = static_cast<int8_t>(i);
       anc_mask[i] = static_cast<uint16_t>((1u << (i + 1)) - 1u);
+      log_prob[i] = 0.0f;
     }
   }
 
@@ -637,6 +641,7 @@ class DsparkEngine {
   bool has_raw_mmap_cold_refs() const;
   void collect_raw_cold_ptrs(std::unordered_set<const uint8_t*>* out) const;
   void set_default_tree_max_m(int m) { default_tree_max_m_ = std::clamp(m, 4, Config::kMaxSpecWindow); }
+  void set_default_tree_min_m(int m) { default_tree_min_m_ = std::clamp(m, 1, Config::kMaxSpecWindow); }
   void set_use_ll128(bool en) {
     use_ll128_ = en;
     if (en) collective_mode_ = Ds41CollectiveMode::Ll128Bf16;
@@ -783,6 +788,7 @@ class DsparkEngine {
   uint32_t top2_ll8_flag_ = 0;
   uint32_t top4z_ll8_flag_ = 0;
   int default_tree_max_m_ = 12;
+  int default_tree_min_m_ = 3;
   bool use_ll128_ = false;
   bool strict_lossless_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
