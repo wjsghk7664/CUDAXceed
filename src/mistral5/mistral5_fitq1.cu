@@ -1867,37 +1867,26 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_imma_tiled_kernel(
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // 2-stage cp.async.cg.16B + ldmatrix + L2-swizzled 128x128x64 Ampere INT8 Tensor Core GEMM for Plain8 prefill.
 // 32/32 bank-conflict-free swizzle (k16 ^ ((row >> 1) & 3)), 32 MMAs per K=64 stage, 100% DMA-compute overlap!
 __device__ __forceinline__ void fitq1_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
-#else
-  if (src_bytes == 16) *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-  else *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
-#endif
 }
 
 __device__ __forceinline__ void fitq1_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                   const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = r2 = r3 = 0u;
-#endif
 }
 
 __device__ __forceinline__ void fitq1_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = 0u;
-#endif
 }
+#endif
 
 __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
     const uint8_t* __restrict__ u8_w, const uint16_t* __restrict__ s_row,

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "gpu/launch_bounds.cuh"
 #include "quant/nvfp4.h"
 
 namespace vx::ds41::kern {
@@ -4879,7 +4880,7 @@ k_dspark_markov_add_fp8_k256(const int32_t* __restrict__ d_prev_tok,
 }
 
 // Fused 160-CTA grid-stride FP8 Markov bias add + Stage-1 argmax for K=256 (0 logits writeback, 0-SMEM register FP8!)
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_argmax_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                        const __half* __restrict__ markov_embed,
                                        const uint8_t* __restrict__ W,
@@ -8308,7 +8309,7 @@ __device__ __forceinline__ void top2_push(float& v1, int32_t& i1, float& v2, int
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top2_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                      const __half* __restrict__ markov_embed,
                                      const uint8_t* __restrict__ W,
@@ -8389,7 +8390,7 @@ k_dspark_markov_top2_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top2_f16_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                      const __half* __restrict__ markov_embed,
                                      const __half* __restrict__ W,
@@ -9336,7 +9337,7 @@ __global__ void k_treespark_init(GpuTreeSparkState* __restrict__ st, int32_t see
   st->prim_count = 0;
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top4z_fp8_k256_stage1(const GpuTreeSparkState* __restrict__ st,
                                       const __half* __restrict__ markov_embed,
                                       const uint8_t* __restrict__ W,
@@ -9472,7 +9473,7 @@ k_dspark_markov_top4z_fp8_k256_stage1(const GpuTreeSparkState* __restrict__ st,
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top4z_f16_k256_stage1(const GpuTreeSparkState* __restrict__ st,
                                       const __half* __restrict__ markov_embed,
                                       const __half* __restrict__ W,
@@ -10004,7 +10005,7 @@ __device__ __forceinline__ int32_t sample_sorted_candidates_dev(const float* sv,
   return si[cutoff - 1];
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top32_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                       const __half* __restrict__ markov_embed,
                                       const uint8_t* __restrict__ W,
@@ -10064,7 +10065,7 @@ k_dspark_markov_top32_fp8_k256_stage1(const int32_t* __restrict__ d_prev_tok,
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top32_f16_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                       const __half* __restrict__ markov_embed,
                                       const __half* __restrict__ W,
