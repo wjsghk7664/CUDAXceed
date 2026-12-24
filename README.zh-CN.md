@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="版本：v1.0.0" /></a>
   <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Pascal..Blackwell%20sm__61..sm__121a-76B900.svg" alt="支持 GPU: sm_61..sm_121a" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-生态系统中心辐射架构"><img src="https://img.shields.io/badge/Scope-MoE%2FHybrid%20%2B%20Universal%20Dense%2FVLM-0D9488.svg" alt="覆盖范围：MoE/混合架构 + 通用 Dense/VLM" /></a>
@@ -33,12 +34,12 @@
 - **单一标准二进制套件（`vx`）**：
   - `vx`、`vx-serve`、`vx-prefill`、`vx-spec` 与 `vx-tier` 统一完成 **MoE/混合架构**（`qwen4exp`、`mistral5`、`gemma4`、`ds41`）的模型检查、显存规划、交互对话、在线服务与基准测试。
   - 同时自动路由 **通用 Dense/VLM** 模型（`Muse-Glimmer`、`Gemma 2/3/4 Dense`、`Llama 3/3.3`、`Qwen 2.5/3`、`Phi-3/4`、`EXAONE`、`Mistral`、`Command-R`）。
-  - 轻量级 `*-Dense` 分支配置会排除所有 MoE 编译单元，并在生成 `vx` 的同时提供 `vxd` / `axd` / `bxd` 兼容别名。
+  - 轻量级 `*-Dense` 分支配置会排除所有 MoE 编译单元，并在生成 `vx` 的同时提供 `vxd` / `axd` / `adx` / `bxd` 兼容别名。
 - **始终可运行的双层执行保障**：
-  - 多架构内核包（`volta`、`ampere`、`blackwell`）可编译进同一胖二进制（fat binary），并在运行时按检测到的 SM 版本动态派发。
+  - 多架构内核包（`volta`、`ampere`、`ada`、`blackwell`）可编译进同一胖二进制（fat binary），并在运行时按检测到的 SM 版本动态派发。
   - 通用 `portable` CUDA 内核包可让尚未特化的模型开箱即用（`✅ 便携兼容`），直至对应分支的专属内核合回上游（`⭐ 原生特化`）。
 - **零外部运行时框架依赖**：
-  - 全自研 C++20/CUDA Tensor Core PTX/SASS 内核（`HMMA.884`、`m16n8k16`/`m16n8k32` `IMMA`、第五代 `mxf4nvf4` `NVFP4`）+ `VRAM ↔ RAM ↔ NVMe SSD` 三级卸载。
+  - 全自研 C++20/CUDA Tensor Core PTX/SASS 内核（`HMMA.884`、`m16n8k16`/`m16n8k32` `IMMA`、Ada 全速 `FP8 E4M3/128` QMMA、第五代 `mxf4nvf4` `NVFP4`）+ `VRAM ↔ RAM ↔ NVMe SSD` 三级卸载。
   - 支持无损投机解码（`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`Suffix 2.0`）以及生产级 OpenAI / Anthropic / Ollama HTTP 服务接口。
 
 > [!NOTE]
@@ -62,14 +63,17 @@ cmake --build build-cuda -j
 cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON
 cmake --build build-native -j
 
-# 构建任意特化分支配置（或输出 vx + axd/bxd/vxd 的轻量级纯 Dense 配置）
+# 构建任意特化分支配置（或输出 vx + vxd/axd/adx/bxd 的轻量级纯 Dense 配置）
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=amperexceed-dense -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=adaxceed-dense -DVX_WERROR=ON
 cmake --build build-dense -j
 
-# 纯主机端构建与完整单元测试套件（19/19 CTest，无需 GPU）
+# 纯主机端构建与完整单元测试套件（27/27 CTest，无需 GPU）
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
+
+# 从 CUDAXceed 单一真相源（SSOT）确定性导出轻量级（~148 文件）*-Dense 或特化 MoE 分支
+python scripts/export_fork.py --target voltaxceed-dense --dest ../VoltaXceed-Dense --sync-existing
 ```
 
 #### NVIDIA DGX Spark（`aarch64` / ARM64，GB10 `sm_121a` 128 GB 统一内存，CUDA 12.9+）

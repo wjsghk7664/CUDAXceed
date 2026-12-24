@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.8.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.0.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -952,6 +952,13 @@ if(Python3_Interpreter_FOUND)
       --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
   )
   set_tests_properties(vx-audit-ptxas-spills PROPERTIES TIMEOUT 30)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_export_fork.py")
+    add_test(
+      NAME vx-export-fork-selftest
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_export_fork.py
+    )
+    set_tests_properties(vx-export-fork-selftest PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)

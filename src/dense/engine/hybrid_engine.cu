@@ -159,54 +159,6 @@ uint8_t* upload_fitq_sp_matrix(uint32_t type, const uint8_t* src, int nrows, siz
   return upload_fitq_sp_concat(type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, ncols, out_is_sp, allow_adapair);
 }
 
-struct DeviceArena {
-  uint8_t* base = nullptr;
-  size_t total = 0;
-  size_t cursor = 0;
-  int dev = -1;
-
-  DeviceArena() = default;
-  ~DeviceArena() { free_all(); }
-  DeviceArena(const DeviceArena&) = delete;
-  DeviceArena& operator=(const DeviceArena&) = delete;
-
-  static inline size_t align256(size_t n) { return (n + 255ull) & ~size_t(255); }
-  void reserve(size_t n) {
-    if (n > 0) total += align256(n);
-  }
-  void alloc(bool zero_all) {
-    if (total == 0) return;
-    (void)cudaGetDevice(&dev);
-    AXD_CU_CK(cudaMalloc(&base, total));
-    if (zero_all) AXD_CU_CK(cudaMemset(base, 0, total));
-    cursor = 0;
-  }
-  uint8_t* take(size_t n) {
-    if (n == 0) return nullptr;
-    const size_t step = align256(n);
-    if (cursor + step > total) {
-      vx::fail("HybridDenseEngine DeviceArena overflow ({} + {} > {})", cursor, step, total);
-    }
-    uint8_t* p = base + cursor;
-    cursor += step;
-    return p;
-  }
-  void free_all() {
-    if (base) {
-      int prev_dev = -1;
-      if (dev >= 0) {
-        (void)cudaGetDevice(&prev_dev);
-        if (prev_dev != dev) (void)cudaSetDevice(dev);
-      }
-      (void)cudaFree(base);
-      if (dev >= 0 && prev_dev >= 0 && prev_dev != dev) (void)cudaSetDevice(prev_dev);
-      base = nullptr;
-    }
-    total = cursor = 0;
-    dev = -1;
-  }
-};
-
 struct alignas(16) DecodeStepMeta {
   int32_t prefix_before;
   int32_t pad[3];
@@ -385,18 +337,6 @@ static __global__ void __launch_bounds__(256) k_commit_kv_batch_all_layers(
         if (vc != kc) vc[static_cast<size_t>(t) * d.kv_dim + idx] = vc[static_cast<size_t>(s) * d.kv_dim + idx];
       }
     }
-  }
-}
-
-static __global__ void __launch_bounds__(256) k_hybrid_gather_rows_f32(
-    const float* __restrict__ src, const int32_t* __restrict__ rows,
-    int n_rows, int D, float* __restrict__ dst) {
-  const size_t total = static_cast<size_t>(n_rows) * static_cast<size_t>(D);
-  const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-  if (idx < total) {
-    const int r = static_cast<int>(idx / static_cast<size_t>(D));
-    const int c = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(D));
-    dst[idx] = src[static_cast<size_t>(rows[r]) * static_cast<size_t>(D) + c];
   }
 }
 

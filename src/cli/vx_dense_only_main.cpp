@@ -4,7 +4,7 @@
 #define CX_BRAND_NAME "CUDAXceed-Dense"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.8.0"
+#define VX_VERSION_STR "1.0.0"
 #endif
 
 #include <cstdio>

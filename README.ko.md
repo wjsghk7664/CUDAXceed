@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" /></a>
   <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/GPUs-Pascal..Blackwell%20sm__61..sm__121a-76B900.svg" alt="GPUs: sm_61..sm_121a" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-생태계-허브-앤-스포크-구조"><img src="https://img.shields.io/badge/Scope-MoE%2FHybrid%20%2B%20Universal%20Dense%2FVLM-0D9488.svg" alt="MoE/Hybrid + Universal Dense/VLM" /></a>
@@ -67,9 +68,12 @@ cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCX_FORK_PROFILE=adaxceed-dense -DVX_WERROR=ON
 cmake --build build-dense -j
 
-# GPU 없는 호스트 단위 테스트 빌드 (20/20 CTest)
+# GPU 없는 호스트 단위 테스트 빌드 (27/27 CTest)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
+
+# CUDAXceed 단일 진실 공급원(SSOT)에서 경량(~148파일) *-Dense 또는 특화 MoE 포크 자동 추출
+python scripts/export_fork.py --target voltaxceed-dense --dest ../VoltaXceed-Dense --sync-existing
 ```
 
 #### NVIDIA DGX Spark (`aarch64` / ARM64, GB10 `sm_121a` 128 GB 통합 메모리, CUDA 12.9+)

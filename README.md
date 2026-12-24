@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" /></a>
   <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Pascal..Blackwell%20sm__61..sm__121a-76B900.svg" alt="GPUs: sm_61..sm_121a" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#the-xceed-ecosystem-hub-and-spoke-architecture"><img src="https://img.shields.io/badge/Scope-MoE%2FHybrid%20%2B%20Universal%20Dense%2FVLM-0D9488.svg" alt="MoE/Hybrid + Universal Dense/VLM" /></a>
@@ -67,9 +68,12 @@ cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCX_FORK_PROFILE=adaxceed-dense -DVX_WERROR=ON
 cmake --build build-dense -j
 
-# Host-only build & full unit test suite (20/20 CTests, no GPU required)
+# Host-only build & full unit test suite (27/27 CTests, no GPU required)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
+
+# Deterministically export a lean (~148-file) standalone *-Dense repo or MoE fork from CUDAXceed SSOT
+python scripts/export_fork.py --target voltaxceed-dense --dest ../VoltaXceed-Dense --sync-existing
 ```
 
 #### NVIDIA DGX Spark (`aarch64` / ARM64, GB10 `sm_121a` 128 GB Unified Memory, CUDA 12.9+)

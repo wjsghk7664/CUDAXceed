@@ -391,7 +391,7 @@ void print_usage() {
 #ifdef VX_VERSION_STR
   const char* ver = VX_VERSION_STR;
 #else
-  const char* ver = "0.7.0";
+  const char* ver = "1.0.0";
 #endif
   std::printf(
       "%s (v%s) - Adaptive Full-VRAM + 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + NVFP4/FP8/VTQ/FITQ + DFlash-2 + Vision + LoRA Engine\n",

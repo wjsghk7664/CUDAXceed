@@ -19,19 +19,6 @@
 #include <vector>
 
 #include "core/error.h"
-#ifndef VX_KV_INVALIDATED_ERROR_DEFINED
-#define VX_KV_INVALIDATED_ERROR_DEFINED 1
-namespace vx {
-struct KvInvalidatedError : Error {
-  using Error::Error;
-};
-
-template <class... A>
-[[noreturn]] inline void fail_kv_invalidated(std::format_string<A...> fmt, A&&... a) {
-  throw KvInvalidatedError(std::format(fmt, std::forward<A>(a)...));
-}
-}  // namespace vx
-#endif
 #include "dense/engine/paged_kv.h"
 #include "dense/model/dense_model.h"
 #include "dense/model/lora.h"

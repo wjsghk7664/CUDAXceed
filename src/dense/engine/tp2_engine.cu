@@ -1582,14 +1582,14 @@ inline void host_reduce_bulk_rows_fp16(
       for (; k + 8 <= D; k += 8) {
         const __m256 v = _mm256_loadu_ps(row_tmp + k);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out_row + k),
-                         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
       }
     } else {
       const __m256 vinv = _mm256_set1_ps(inv_sc);
       for (; k + 8 <= D; k += 8) {
         const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(row_tmp + k), vinv);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out_row + k),
-                         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                         _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT));
       }
     }
 #endif

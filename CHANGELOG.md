@@ -6,6 +6,50 @@ This changelog also tracks its specialized derivative fork profiles (`VoltaXceed
 
 ---
 
+## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (All 9 Engines Unified into SSOT)
+
+### English
+
+**CUDAXceed v1.0.0** unifies all specialized capabilities developed across the 9 Xceed repositories (`VoltaXceed`, `VoltaXceed-Dense`, `AmpereXceed`, `AmpereXceed-Dense`, `AdaXceed`, `AdaXceed-Dense`, `BlackwellXceed`, `BlackwellXceed-Dense`, and `CUDAXceed`), prunes duplicated/over-engineered layers, and establishes deterministic SSOT fan-out via `scripts/export_fork.py`.
+
+- **Unified MoE / Hybrid Core (All 5 Architecture Packs: `volta`, `ampere`, `ada`, `blackwell`, `portable`)**:
+  - **DeepSeek-V4.1 (`src/ds41/`)**: Absorbed Volta Wave 6C.2 `sm_70` engine, RemotePP/RemoteAux RDMA/TCP, Blackwell `sm_120` DS41 hooks, and unified fail-closed `ds41_sidecar_select.h` (verified under both `CX_ENABLE_DS41=ON` and `OFF`).
+  - **Mistral 5 Dual-Engine (`src/mistral5/`)**: Unified Ampere FITQ 1.0 + AVX-VNNI (`mistral5_fitq1_cpu_{tile,vnni}.inl`), Waves 1–6 (Prompt-Seeded LRU + `MissBurstBudget`, zero-copy mapped handoff, WDDM offload tuning, Pixtral Vision, REAP, variable `exp_ff`), Volta Wave 6C-2 modular `VTQ_NM`/`NM_QP`/`NM_HMMA` + 40GbE RemoteAux (`src/mistral5/vtq_mod/*`, `tools/repack_m5_vtq_nm.py`), Ada `sm_89` Phase 3 MoE hooks, Blackwell `sm_120` FP4 hooks, and Heterogeneous Asymmetric EP.
+  - **Gemma 4 MoE & Vision (`src/gemma4/`, `src/vision/`)**: Native SigLIP & Pixtral lazy/Int8/Q4 vision, Q4 FWHT, `scripts/fitq_strip_vision.py`, and `--vision-quant`.
+  - **Hyper-Absorption Waves 1A–2 & Zero-Spill Gate**: Unified `ExecTopologyDesc` / `CommLinkKind`, strict PTX `st.release.sys`/`ld.acquire.sys` + `ld.global.cv` LL8/LL16/`EpDirectPushLL16`, BF16 TC `R=2..16`, Skinny MoE, Split-K RAM KV, non-latching CUDA OOM + DFlash2 eager fallback, Volta #51 topology-aware parallelism advisor (`vx plan`), Volta PR #63 sparse VTQ skip-cuBLAS, and `scripts/audit_ptxas_spills.py` zero-spill CI gate.
+  - **Serving & Real-World Usability Suite (`src/serve/`)**: Hardened `bundle_discovery.cpp` + `ds41_sidecar_select.h`, OpenAI/Ollama/Anthropic multi-protocol & Router mode, token `logprobs` (PR #58), `/v1/embeddings`, `n=1..16`, HTTP keep-alive, LoRA hot-load, SSRF-safe `remote_image`, `think_tracker`, and fixed `benchmarks/prompts/SHA256SUMS.txt`.
+- **Unified Dense / VLM Core (`src/dense/` — All 4 Dense Engines Converged)**:
+  - **Volta `sm_70`**: TP=2/TP=4 Extreme Collectives (`NVLink LL16 RS-AG`, `PCIe CTA-TORQ`, `Cross-DMA`, `Token-Ring D2H`), single-slab `DeviceArena`, lossless DFlash `T>0`, `lora_adapter`, and CUDA-Graph-safe Split-K Flash-Decoding (`CX_DECODE_SPLIT` / `VXD_DECODE_SPLIT`).
+  - **Ampere `sm_80/86`**: Native INT4 TC prefill, 82-SM Split-K, `fitq1_tp2_backend.cu` (3-tier Host-DMA + `DP=2 DFlash-2` + UVA-D2D graphs), auto `max_batch`, WDDM commit guard, and unified `vx::KvInvalidatedError` (`src/core/error.h`).
+  - **Ada `sm_89`**: Preserved 100% of zero-scratch fused `NVFP4->FP8` QMMA, `AdaPair-S8`, `D=512` Tensor Core FlashPrefill (`k_flash_prefill_m16n8k16_d512_sm80`), zero-D2H GPU SpecInfer + masked greedy argmax, RAII `ScopedStreamCapture`, and unified non-uniform SWA KV stride.
+  - **Blackwell `sm_100/120a/121a`**: Native NVFP4 / W4A4 / MXFP8 / VTQ kernels, Pipeline Parallelism (`pp_engine.cu`), `kv_page_pool`, `gguf_writer`, and DGX Spark GB10 ARM64 `sm_121a` support.
+  - **Hyper-W3 & Bloat Pruning**: Unified `exec_topology`, `collective_policy`, `dcp_policy`, `paged_attn_policy`, `dflash_policy`, `ple_host_worker`, two-pass `batch_scheduler`; pruned over-engineered multi-tab WebUI CRDT outage machinery down to a clean, fail-closed, 3-language (EN/KO/ZH-CN) canonical WebUI (`~97.8 KB`, `<16 KB` MSVC chunks).
+- **Deterministic SSOT Fork Exporter (`scripts/export_fork.py`, `tests/test_export_fork.py`)**:
+  - Exports full MoE+Dense specialized repos (`VoltaXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`) with `fork/profile.cmake`, and exports lean standalone Dense repos (`VoltaXceed-Dense`, `AmpereXceed-Dense`, `AdaXceed-Dense`, `BlackwellXceed-Dense`, ~148 files each with unified `CMakeLists.txt` v1.0.0 and GitHub CI) with zero MoE dead weight.
+- **Note on v1.0.0 Benchmarks**: Pre-release multi-tier (low-VRAM & high-VRAM) Vast.ai physical benchmarks across all target architectures are scheduled prior to tagging/publishing `v1.0.0` releases.
+
+### 한국어
+
+**CUDAXceed v1.0.0**은 9개 Xceed 저장소(`VoltaXceed`, `VoltaXceed-Dense`, `AmpereXceed`, `AmpereXceed-Dense`, `AdaXceed`, `AdaXceed-Dense`, `BlackwellXceed`, `BlackwellXceed-Dense`, `CUDAXceed`)가 각자 축적한 핵심 강점을 단일 본체(SSOT)로 완전 통합하고, 중복·과설계 단점을 제거한 뒤 `scripts/export_fork.py`로 결정론적 파생 팬아웃 체계를 확립한 메이저 통합 버전입니다.
+
+- **통합 MoE / 하이브리드 코어 (전 5개 아키텍처 팩: `volta`, `ampere`, `ada`, `blackwell`, `portable`)**:
+  - **DeepSeek-V4.1 (`src/ds41/`)**: Volta Wave 6C.2 `sm_70` 엔진, RemotePP/RemoteAux RDMA/TCP, Blackwell `sm_120` 훅, 통합 fail-closed `ds41_sidecar_select.h` 흡수 (`CX_ENABLE_DS41=ON/OFF` 양쪽 검증).
+  - **Mistral 5 듀얼 엔진 (`src/mistral5/`)**: Ampere FITQ 1.0 + AVX-VNNI, Waves 1–6(Prompt-Seeded LRU + `MissBurstBudget`, 제로카피 매핑 핸드오프, WDDM 튜닝, Pixtral Vision, REAP, 가변 `exp_ff`), Volta Wave 6C-2 모듈러 `VTQ_NM`/`NM_QP`/`NM_HMMA` + 40GbE RemoteAux(`src/mistral5/vtq_mod/*`, `tools/repack_m5_vtq_nm.py`), Ada `sm_89` Phase 3 MoE 훅, Blackwell `sm_120` FP4 훅, 이종 Asymmetric EP를 단일 런타임 디스패치로 통합.
+  - **Gemma 4 MoE & 비전 (`src/gemma4/`, `src/vision/`)**: 네이티브 SigLIP·Pixtral lazy/Int8/Q4 비전, Q4 FWHT, `scripts/fitq_strip_vision.py`, `--vision-quant` 통합.
+  - **Hyper-Absorption Waves 1A–2 & 제로-스필 게이트**: `ExecTopologyDesc`/`CommLinkKind`, 엄격 PTX release/acquire LL8/LL16/`EpDirectPushLL16`, BF16 TC `R=2..16`, Skinny MoE, Split-K RAM KV, 비래칭 CUDA OOM + DFlash2 eager 폴백, Volta #51 토폴로지 병렬화 어드바이저(`vx plan`), Volta PR #63 Sparse VTQ skip-cuBLAS, `scripts/audit_ptxas_spills.py` 자동 제로-스필 게이트 통합.
+  - **서빙 & 실사용성 스위트 (`src/serve/`)**: 하드닝된 `bundle_discovery.cpp` + `ds41_sidecar_select.h`, OpenAI/Ollama/Anthropic 멀티 프로토콜 & 라우터 모드, 토큰 `logprobs`(PR #58), `/v1/embeddings`, `n=1..16`, HTTP keep-alive, LoRA 핫로드, SSRF 방지 `remote_image`, `think_tracker`, `benchmarks/prompts/SHA256SUMS.txt` 정합성 수정.
+- **통합 Dense / VLM 코어 (`src/dense/` — 4개 Dense 엔진 완전 통합)**:
+  - **Volta `sm_70`**: TP=2/TP=4 Extreme Collectives(`NVLink LL16 RS-AG`, `PCIe CTA-TORQ`, `Cross-DMA`, `Token-Ring D2H`), 단일 슬랩 `DeviceArena`, 무손실 DFlash `T>0`, `lora_adapter`, CUDA-Graph 호환 Split-K Flash-Decoding(`CX_DECODE_SPLIT` / `VXD_DECODE_SPLIT`).
+  - **Ampere `sm_80/86`**: 네이티브 INT4 TC 프리필, 82-SM Split-K, `fitq1_tp2_backend.cu`(3-Tier Host-DMA + `DP=2 DFlash-2` + UVA-D2D 그래프), 자동 `max_batch`, WDDM 커밋 가드, 통합 `vx::KvInvalidatedError`(`src/core/error.h`).
+  - **Ada `sm_89`**: Zero-scratch 융합 `NVFP4->FP8` QMMA, `AdaPair-S8`, `D=512` FlashPrefill(`k_flash_prefill_m16n8k16_d512_sm80`), Zero-D2H GPU SpecInfer + 마스킹 greedy argmax, RAII `ScopedStreamCapture`, 비균일 SWA KV 스트라이드 100% 보존.
+  - **Blackwell `sm_100/120a/121a`**: 네이티브 NVFP4/W4A4/MXFP8/VTQ 커널, 파이프라인 병렬(`pp_engine.cu`), `kv_page_pool`, `gguf_writer`, DGX Spark GB10 ARM64 `sm_121a` 지원.
+  - **Hyper-W3 통합 & 비대화 제거**: 전 Dense `hyper-w3` 정책 통합 및 과설계 멀티탭 WebUI CRDT 장애 복구 로직 절단 → 깔끔한 3개국어(EN/KO/ZH-CN) fail-closed 캐노니컬 WebUI(`~97.8 KB`, MSVC `<16 KB` 청크)로 통일.
+- **결정론적 SSOT 포크 내보내기 (`scripts/export_fork.py`, `tests/test_export_fork.py`)**:
+  - MoE+Dense 특화 레포 4곳(`VoltaXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`)은 `fork/profile.cmake` 기반 동기화, 경량 `-Dense` 레포 4곳(`VoltaXceed-Dense`, `AmpereXceed-Dense`, `AdaXceed-Dense`, `BlackwellXceed-Dense`)은 MoE 파일이 전혀 없는 ~148파일 경량 트리와 통일 `CMakeLists.txt` v1.0.0·GitHub CI로 자동 추출.
+- **v1.0.0 실측 벤치마크 안내**: 공식 `v1.0.0` 태그·릴리즈 퍼블리시 전 각 아키텍처별 저용량/고용량 Vast.ai 실장비 재측정을 진행할 예정입니다.
+
+---
+
 ## [0.8.0] - 2026-12-23 — AdaXceed (`sm_89` `Ada-Dual-8`), `head_dim=512` FlashPrefill & GPU Dense SpecInfer
 
 ### Ada Lovelace (`sm_89`) Native Pack (`Ada-Dual-8` — Zero Card-Name Hardcoding)
