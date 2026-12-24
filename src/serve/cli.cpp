@@ -213,7 +213,7 @@ const std::set<std::string> kValueOpts = {
     "keep-alive-timeout-s", "keep-alive-max-count", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold", "vision-max-tokens",
+    "plan-hit-threshold", "vision-max-tokens", "vision-quant",
     "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split"};
 
 std::vector<std::string> all_serve_option_names() {
