@@ -3726,6 +3726,16 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
       return -1;
     }
     out_tree->init_linear(tmp_ids, nb + 1);
+    if (out_conf != nullptr) {
+      float acc_lp = 0.0f;
+      out_tree->log_prob[0] = 0.0f;
+      for (int i = 0; i < nb && i + 1 < Config::kMaxSpecWindow; ++i) {
+        const float p_raw = std::clamp(1.0f / (1.0f + std::exp(-out_conf[i])), 1e-6f, 0.9999f);
+        acc_lp += std::log(p_raw);
+        out_tree->log_prob[i + 1] = acc_lp;
+      }
+      out_tree->has_log_prob = true;
+    }
     return nb;
   }
 
@@ -3937,11 +3947,12 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
                   if (body_ok) {
                     kern::launch_treespark_step(d_ts_state_, d_top4z_, d_x_norm_, markov_embed_dev_, conf_proj_w_,
                                                 B, M_budget, Config::kDim, Config::kDsparkMarkovRank, inv_temp,
-                                                Config::kEosTokenId, tree_min_log_prob, stream);
+                                                Config::kEosTokenId, tree_min_log_prob, stream, default_tree_min_m_);
                   }
                 }
                 if (body_ok) {
-                  kern::launch_treespark_finalize(d_ts_state_, d_ts_res_, M_budget, tree_min_log_prob, stream);
+                  kern::launch_treespark_finalize(d_ts_state_, d_ts_res_, M_budget, tree_min_log_prob, stream,
+                                                  default_tree_min_m_);
                   if (cudaMemcpyAsync(h_ts_res_pin_, d_ts_res_, sizeof(kern::GpuTreeSparkResult),
                                       cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
                     body_ok = false;
@@ -4006,10 +4017,13 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
             if (rce != cudaSuccess) return fail_cuda("single draft_tree graph replay failed", rce);
             const int res_m = std::clamp(h_ts_res_pin_->M, 1, Config::kMaxSpecWindow);
             out_tree->M = res_m;
+            out_tree->log_prob[0] = 0.0f;
             for (int i = 0; i < res_m; ++i) {
               out_tree->tok[i] = h_ts_res_pin_->tok[i];
               out_tree->parent[i] = h_ts_res_pin_->parent[i];
+              out_tree->log_prob[i] = (i == 0) ? 0.0f : h_ts_res_pin_->log_prob[i];
             }
+            out_tree->has_log_prob = true;
             out_tree->finalize_masks();
             if (out_conf) {
               for (int i = 0; i < B; ++i) out_conf[i] = h_ts_res_pin_->conf[i];
@@ -4152,9 +4166,9 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
     }
     kern::launch_treespark_step(d_ts_state_, d_top4z_, d_x_norm_, markov_embed_dev_, conf_proj_w_,
                                 B, M_budget, Config::kDim, Config::kDsparkMarkovRank, inv_temp,
-                                Config::kEosTokenId, tree_min_log_prob, stream);
+                                Config::kEosTokenId, tree_min_log_prob, stream, default_tree_min_m_);
   }
-  kern::launch_treespark_finalize(d_ts_state_, d_ts_res_, M_budget, tree_min_log_prob, stream);
+  kern::launch_treespark_finalize(d_ts_state_, d_ts_res_, M_budget, tree_min_log_prob, stream, default_tree_min_m_);
   ce = cudaMemcpyAsync(h_ts_res_pin_, d_ts_res_, sizeof(kern::GpuTreeSparkResult), cudaMemcpyDeviceToHost, stream);
   if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
   if (ce == cudaSuccess) ce = cudaGetLastError();
@@ -4162,10 +4176,13 @@ int DsparkEngine::draft_tree(int32_t last_token_id, const __half* main_hidden_de
 
   const int res_m = std::clamp(h_ts_res_pin_->M, 1, Config::kMaxSpecWindow);
   out_tree->M = res_m;
+  out_tree->log_prob[0] = 0.0f;
   for (int i = 0; i < res_m; ++i) {
     out_tree->tok[i] = h_ts_res_pin_->tok[i];
     out_tree->parent[i] = h_ts_res_pin_->parent[i];
+    out_tree->log_prob[i] = (i == 0) ? 0.0f : h_ts_res_pin_->log_prob[i];
   }
+  out_tree->has_log_prob = true;
   out_tree->finalize_masks();
   if (out_conf) {
     for (int i = 0; i < B; ++i) out_conf[i] = h_ts_res_pin_->conf[i];
@@ -4821,10 +4838,11 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
           kern::launch_treespark_step(rk.d_ts_state, rk.d_top4z_global, rk.d_x_norm, rk.markov_embed_dev,
                                       (r == 0) ? rk.conf_proj_w : nullptr,
                                       B, M_budget, Config::kDim, Config::kDsparkMarkovRank, inv_temp,
-                                      Config::kEosTokenId, tree_min_log_prob, sm);
+                                      Config::kEosTokenId, tree_min_log_prob, sm, default_tree_min_m_);
         }
         if (r == 0 && rank_ce[0] == cudaSuccess) {
-          kern::launch_treespark_finalize(rk.d_ts_state, rk.d_ts_res, M_budget, tree_min_log_prob, sm);
+          kern::launch_treespark_finalize(rk.d_ts_state, rk.d_ts_res, M_budget, tree_min_log_prob, sm,
+                                          default_tree_min_m_);
           const cudaError_t ce0 = cudaMemcpyAsync(h_ts_res_pin_, rk.d_ts_res, sizeof(kern::GpuTreeSparkResult),
                                                   cudaMemcpyDeviceToHost, sm);
           if (ce0 != cudaSuccess) rank_ce[0] = ce0;
@@ -5455,13 +5473,14 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
             kern::launch_treespark_step(rk.d_ts_state, rk.d_top4z_global, rk.d_x_norm, rk.markov_embed_dev,
                                         (r == 0) ? rk.conf_proj_w : nullptr,
                                         B, M_budget, Config::kDim, Config::kDsparkMarkovRank, inv_temp,
-                                        Config::kEosTokenId, tree_min_log_prob, rk.stream);
+                                        Config::kEosTokenId, tree_min_log_prob, rk.stream, default_tree_min_m_);
             capture_rank_last_err(r);
           });
           if (!check_rank_ce("DSpark eager LL treespark step failed")) return -1;
         }
         cudaSetDevice(tp_ranks_[0].dev);
-        kern::launch_treespark_finalize(tp_ranks_[0].d_ts_state, tp_ranks_[0].d_ts_res, M_budget, tree_min_log_prob, tp_ranks_[0].stream);
+        kern::launch_treespark_finalize(tp_ranks_[0].d_ts_state, tp_ranks_[0].d_ts_res, M_budget, tree_min_log_prob,
+                                        tp_ranks_[0].stream, default_tree_min_m_);
         rec_rank_ce(0, cudaMemcpyAsync(h_ts_res_pin_, tp_ranks_[0].d_ts_res, sizeof(kern::GpuTreeSparkResult),
                                        cudaMemcpyDeviceToHost, tp_ranks_[0].stream));
         capture_rank_last_err(0);
@@ -5912,14 +5931,15 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
             kern::launch_treespark_step(rk.d_ts_state, rk.d_top4z_global, rk.d_x_norm, rk.markov_embed_dev,
                                         (r == 0) ? rk.conf_proj_w : nullptr,
                                         B, M_budget, Config::kDim, Config::kDsparkMarkovRank, inv_temp,
-                                        Config::kEosTokenId, tree_min_log_prob, sm);
+                                        Config::kEosTokenId, tree_min_log_prob, sm, default_tree_min_m_);
           }
           capture_rank_last_err(r);
         });
         if (!check_rank_ce("TP4 TreeSpark step launch failed")) return -1;
       }
       cudaSetDevice(tp_ranks_[0].dev);
-      kern::launch_treespark_finalize(tp_ranks_[0].d_ts_state, tp_ranks_[0].d_ts_res, M_budget, tree_min_log_prob, tp_ranks_[0].stream);
+      kern::launch_treespark_finalize(tp_ranks_[0].d_ts_state, tp_ranks_[0].d_ts_res, M_budget, tree_min_log_prob,
+                                      tp_ranks_[0].stream, default_tree_min_m_);
       const cudaError_t ce0 = cudaMemcpyAsync(h_ts_res_pin_, tp_ranks_[0].d_ts_res, sizeof(kern::GpuTreeSparkResult),
                                               cudaMemcpyDeviceToHost, tp_ranks_[0].stream);
       if (ce0 != cudaSuccess) return fail_cuda("TreeSpark P2P D2H failed", ce0);
@@ -5927,10 +5947,13 @@ int DsparkEngine::draft_tree_tpep4(int32_t last_token_id, const __half* const ma
     if (!sync_all_ranks_and_check("TreeSpark stream sync/rank error")) return -1;
     const int res_m = std::clamp(h_ts_res_pin_->M, 1, Config::kMaxSpecWindow);
     out_tree->M = res_m;
+    out_tree->log_prob[0] = 0.0f;
     for (int i = 0; i < res_m; ++i) {
       out_tree->tok[i] = h_ts_res_pin_->tok[i];
       out_tree->parent[i] = h_ts_res_pin_->parent[i];
+      out_tree->log_prob[i] = (i == 0) ? 0.0f : h_ts_res_pin_->log_prob[i];
     }
+    out_tree->has_log_prob = true;
     out_tree->finalize_masks();
     static const bool ts_dbg = (std::getenv("VXDS_TREE_DEBUG") != nullptr && std::atoi(std::getenv("VXDS_TREE_DEBUG")) != 0);
     if (ts_dbg) {
@@ -7515,8 +7538,16 @@ uint64_t Ds41StagePipeline::compute_stage_reserve_bytes(int dev, bool runtime_pr
     const uint64_t cublas_res = (cfg_.max_chunk >= 64) ? (40ULL << 20) : 0ULL;
     base_res = (128ULL << 20) + scratch_res + cublas_res;
   }
+  uint64_t bw_res = 0ULL;
+  int cc_major = 0;
+  if (dev >= 0 && cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+      cc_major >= 12) {
+    // Pack #DS4: Guarantee headroom for Blackwell MXFP8 TC scratch + ds41_f32_tmp + M=4096 super-chunk (512 MiB)
+    // so 4K/16K/32K prefill runs in full M=4096 super-chunks (2x fewer cold expert passes!) on 32 GB RTX 5090.
+    bw_res = 640ULL << 20;
+  }
   const uint64_t super_res = super_chunk_stage_reserve_bytes();
-  return std::max(base_res, super_res) + vision_runtime_reserve_bytes(dev);
+  return std::max(base_res + bw_res, super_res) + vision_runtime_reserve_bytes(dev);
 }
 
 uint64_t Ds41StagePipeline::compute_stage_vram_budget(const StageGpu& st) const {
@@ -8312,9 +8343,11 @@ bool Ds41StagePipeline::init_impl(const PipelineConfig& cfg, std::string* err) {
     const double pct = 100.0 * static_cast<double>(tot_vram) / static_cast<double>(tot_exp);
     if (dspark_ && dspark_->is_loaded()) {
       dspark_->set_collective_mode(collective_mode_);
-      // Wave D.3: Volta sm_70 HMMA.884 / MoE lookup sweet spot is M=8 (override via VXDS_TREE_MAX_M)
+      // Wave D.3 + Pack #DS5: Keep M=8 tree budget (override via VXDS_TREE_MAX_M) while letting
+      // offloaded GPUs (<50% VRAM residency) stop at min_m=1 instead of forcing low-confidence nodes!
       base_tree_max_m_ = 8;
       dspark_->set_default_tree_max_m(base_tree_max_m_);
+      dspark_->set_default_tree_min_m((pct < 50.0) ? 1 : 3);
     }
     std::ostringstream msg;
     msg << "[ds41] Loaded in " << std::fixed;
@@ -12148,24 +12181,87 @@ bool Ds41StagePipeline::run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int 
           return false;
         }
       }
+      static const bool stage_dec_prof =
+          (std::getenv("VXDS_DEC_PROFILE") != nullptr && std::atoi(std::getenv("VXDS_DEC_PROFILE")) != 0);
+      const bool do_sdp = stage_dec_prof && (seqlen <= Config::kMaxSpecWindow);
+      auto sd_now = []() { return std::chrono::steady_clock::now(); };
+      auto sd_ms = [](auto a, auto b) -> double { return std::chrono::duration<double, std::milli>(b - a).count(); };
+      const auto sd_t0 = do_sdp ? sd_now() : std::chrono::steady_clock::time_point{};
+      double sd_cpu_ms = 0.0, sd_gpu_ms = 0.0;
+      const size_t sd_n_cpu = stage_cpu_cold_ptr->size();
+      const size_t sd_n_gpu = st.expert_pool.deferred_gpu_cold_count();
       bool host_ok = true;
       std::string host_err;
       if (have_cpu_cold && have_gpu_cold) {
+        auto timed_stage_cpu = [&](std::string* werr) -> bool {
+          const auto tc0 = do_sdp ? sd_now() : sd_t0;
+          const bool ok = run_stage_cpu_cold(werr);
+          if (do_sdp) sd_cpu_ms = sd_ms(tc0, sd_now());
+          return ok;
+        };
         if (pp_dec_wave_ != nullptr || in_super_flush_) {
-          std::thread cpu_th([&]() { host_ok = run_stage_cpu_cold(&host_err); });
+          std::thread cpu_th([&]() { host_ok = timed_stage_cpu(&host_err); });
+          const auto tg0 = do_sdp ? sd_now() : sd_t0;
           st.expert_pool.run_deferred_gpu_cold();
+          if (do_sdp) {
+            cudaStreamSynchronize(sm);
+            sd_gpu_ms = sd_ms(tg0, sd_now());
+          }
           cpu_th.join();
         } else {
           if (!cpu_dispatch_) cpu_dispatch_ = std::make_unique<CpuDispatchThread>();
-          cpu_dispatch_->launch(run_stage_cpu_cold);
+          cpu_dispatch_->launch(timed_stage_cpu);
+          const auto tg0 = do_sdp ? sd_now() : sd_t0;
           st.expert_pool.run_deferred_gpu_cold();
+          if (do_sdp) {
+            cudaStreamSynchronize(sm);
+            sd_gpu_ms = sd_ms(tg0, sd_now());
+          }
           host_ok = cpu_dispatch_->wait(&host_err);
         }
       } else if (have_gpu_cold) {
+        const auto tg0 = do_sdp ? sd_now() : sd_t0;
         st.expert_pool.run_deferred_gpu_cold();
+        if (do_sdp) {
+          cudaStreamSynchronize(sm);
+          sd_gpu_ms = sd_ms(tg0, sd_now());
+        }
       } else if (have_cpu_cold) {
         // Still runs concurrently with all GPU hot experts already queued on `sm`!
+        const auto tc0 = do_sdp ? sd_now() : sd_t0;
         host_ok = run_stage_cpu_cold(&host_err);
+        if (do_sdp) sd_cpu_ms = sd_ms(tc0, sd_now());
+      }
+      if (do_sdp) {
+        const double wall_ms = sd_ms(sd_t0, sd_now());
+        static thread_local struct {
+          int calls = 0, last_m = 0;
+          double wall = 0, cpu = 0, gpu = 0;
+          size_t n_cpu = 0, n_gpu = 0;
+        } sdp_acc;
+        if (sdp_acc.calls > 0 && sdp_acc.last_m != seqlen) {
+          std::fprintf(stderr,
+                       "[stage-dec-prof] M=%d (%dL): moe_wall=%.2fms (cpu=%.2fms avg_e=%.1f | gpu=%.2fms avg_e=%.1f)\n",
+                       sdp_acc.last_m, sdp_acc.calls, sdp_acc.wall, sdp_acc.cpu,
+                       static_cast<double>(sdp_acc.n_cpu) / sdp_acc.calls, sdp_acc.gpu,
+                       static_cast<double>(sdp_acc.n_gpu) / sdp_acc.calls);
+          sdp_acc = {};
+        }
+        sdp_acc.last_m = seqlen;
+        ++sdp_acc.calls;
+        sdp_acc.wall += wall_ms;
+        sdp_acc.cpu += sd_cpu_ms;
+        sdp_acc.gpu += sd_gpu_ms;
+        sdp_acc.n_cpu += sd_n_cpu;
+        sdp_acc.n_gpu += sd_n_gpu;
+        if (sdp_acc.calls >= Config::kNumLayers) {
+          std::fprintf(stderr,
+                       "[stage-dec-prof] M=%d (%dL): moe_wall=%.2fms (cpu=%.2fms avg_e=%.1f | gpu=%.2fms avg_e=%.1f)\n",
+                       sdp_acc.last_m, sdp_acc.calls, sdp_acc.wall, sdp_acc.cpu,
+                       static_cast<double>(sdp_acc.n_cpu) / sdp_acc.calls, sdp_acc.gpu,
+                       static_cast<double>(sdp_acc.n_gpu) / sdp_acc.calls);
+          sdp_acc = {};
+        }
       }
       if (st.expert_pool.has_error()) {
         if (err) *err = st.expert_pool.last_error_msg();
@@ -15331,11 +15427,14 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
       }
       const double slab_scale = std::max(
           0.4, static_cast<double>(stp[0]->expert_pool.expert_slab_bytes()) / 13824000.0);
-      // Wave G/G.2 calibrated on Dual-EPYC 64-core DDR4: Vtq2Fast40/Vtq3Fast (~0.10-0.12 ms) vs canonical VTQ (~0.28 ms)
-      // vs ~4.20 ms/expert over contended 4-GPU PCIe H2D.
+      int cc_maj_tp = 0;
+      (void)cudaDeviceGetAttribute(&cc_maj_tp, cudaDevAttrComputeCapabilityMajor, stp[0]->dev);
+      const bool is_bw_tp = (cc_maj_tp >= 12);
+      // Wave G/G.2 + Pack #DS3: Dual-EPYC Vtq2Fast40/Vtq3Fast (~0.11 ms) vs canonical VTQ (~0.14 ms BW / 0.28 ms V100)
+      // vs Blackwell PCIe Gen5 x16 (~0.30 ms H2D) / 4x V100 PCIe 3.0 (~4.20 ms H2D).
       const bool has_vtq_fast = stp[0]->expert_pool.has_vtq2_fast() || stp[0]->expert_pool.has_vtq3_fast();
-      const double cpu_base_ms = (has_vtq_fast ? 0.11 : 0.28) * slab_scale;
-      const double gpu_h2d_ms = 4.20 * slab_scale;
+      const double cpu_base_ms = (has_vtq_fast ? 0.11 : (is_bw_tp ? 0.14 : 0.28)) * slab_scale;
+      const double gpu_h2d_ms = (is_bw_tp ? 0.30 : 4.20) * slab_scale;
       double cpu_bin[66] = {};
       double gpu_bin[TP_N][66] = {};
       int hot_cnt[TP_N] = {};

@@ -119,9 +119,9 @@ ModelBinding bind_model(const gguf::ModelFiles& mf) {
   if (!arch) fail("no general.architecture in the model files");
   const std::string& a = arch->as_string();
   if (a == "qwen4exp") return bind_qwen4exp(mf);
-  if (a == "mistral5") return bind_mistral5(mf);
+  if (a == "mistral5" || a == "nemochonk") return bind_mistral5(mf);
   if (a == "gemma4" || a == "gemma4_text") return bind_gemma4(mf);
-  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5, gemma4)", a);
+  fail("unsupported model architecture '{}' (supported: qwen4exp, mistral5, nemochonk, gemma4)", a);
 }
 
 const char* category_name(Category c) {

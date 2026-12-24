@@ -1258,7 +1258,14 @@ std::string StreamDecoder::flush() {
 // ---------------------------------------------------------------- loading
 namespace {
 
+VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const fs::path& folder_dir,
+                                            const fitq::FitqFile* fitq_verify);
+
 VocabData load_vocab_dir_impl(const fs::path& dir, const fitq::FitqFile* fitq_verify) {
+  std::error_code ec;
+  if (!fs::is_regular_file(dir / "vocab.json", ec) && fs::is_regular_file(dir / "tokenizer.json", ec)) {
+    return load_vocab_hf_tokenizer_json_impl(dir / "tokenizer.json", dir, fitq_verify);
+  }
   using nlohmann::json;
   auto verify_if_fitq = [&](std::string_view fname) {
     if (fitq_verify) fitq_verify->verify_used_source_file(fname);

@@ -168,6 +168,7 @@ class GpuExpertPool {
   // Stream & execute GPU cold experts deferred by `dispatch_layer_moe(..., defer_gpu_cold=true)`
   // concurrently while EPYC CPU executes `all_cpu_cold` on host DDR4!
   bool has_deferred_gpu_cold() const { return !deferred_gpu_cold_.empty(); }
+  size_t deferred_gpu_cold_count() const { return deferred_gpu_cold_.size(); }
   void run_deferred_gpu_cold();
 
   const ExpertCacheStats& stats() const { return stats_; }
@@ -366,6 +367,7 @@ class GpuExpertPool {
                         int* out_slot, bool* out_to_ghost);
 
   int dev_ = 0;
+  int cc_major_ = 0;
   int l_begin_ = 0;
   int l_end_ = 0;
   int ep_rank_ = 0;
@@ -467,6 +469,9 @@ class GpuExpertPool {
   cudaEvent_t stage_ready_[2] = {nullptr, nullptr};
   cudaEvent_t stage_done_[2] = {nullptr, nullptr};
   cudaEvent_t stage_h2d_done_[2] = {nullptr, nullptr};
+  bool stage_h2d_inflight_[2] = {false, false};
+  bool stage_dev_inflight_[2] = {false, false};
+  int stage_next_slot_ = 0;
   cudaEvent_t x_d2h_done_ = nullptr;
   cudaEvent_t y_h2d_done_ = nullptr;
   bool y_h2d_pending_ = false;

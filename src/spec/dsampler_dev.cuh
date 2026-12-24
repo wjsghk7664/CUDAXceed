@@ -86,7 +86,7 @@ struct DevExec {
     for (int o = 16; o; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
     return a;
   }
-  template <class F> __device__ double sum_d(int n, const F& f) {
+  template <class F> __device__ __noinline__ double sum_d(int n, const F& f) {
     int lo, hi;
     seg(n, warp(), &lo, &hi);
     const double a = seg_sum(lo, hi, f);
@@ -133,7 +133,7 @@ struct DevExec {
     __syncthreads();
     return r;
   }
-  template <class F> __device__ int first_cum(int n, const F& f, double target, double* before, bool ge = false) {
+  template <class F> __device__ __noinline__ int first_cum(int n, const F& f, double target, double* before, bool ge = false) {
     int lo, hi;
     seg(n, warp(), &lo, &hi);
     const double a = seg_sum(lo, hi, f);
@@ -321,21 +321,36 @@ struct DeviceWalkOut {
   exec::VerifyOut verify;
   int32_t relaxed;
 };
+// Separate __noinline__ entry points for relaxed vs probabilistic walk so CUDA 12.8 ptxas on Blackwell
+// (sm_120a/sm_121a) never merges the two unbounded for(;;) barrier CFGs inside ds_walk (which otherwise
+// triggers a ptxas -O1..-O3 miscompilation causing wrong bonus tokens and infinite CTA hangs).
+__device__ __noinline__ void ds_walk_relaxed_body(DevExec<kBlock>& x, const WNode* nd, const int32_t* cand,
+                                                  const Params& p, const RowSet& tgt, WalkOut& w) {
+  walk_relaxed(x, tgt.V, nd, cand, [&](int r) { return tgt.view(r); }, p.relax_r, w,
+               p.mtp3_runner_up != 0, p.special_start);
+}
+__device__ __noinline__ void ds_walk_plain_body(DevExec<kBlock>& x, const WNode* nd, const int32_t* cand,
+                                                const RowSet& tgt, const RowSet& qs, int32_t root_pos,
+                                                const PhiloxRng& rng, Cur& cur, WalkOut& w) {
+  walk(x, tgt.V, nd, cand, [&](int r) { return tgt.view(r); }, [&](int r) { return qs.view(r); },
+       root_pos, rng, cur, w);
+}
+
 // WNode.row = target RowSet slot (= window row), WNode.qrow = drafter RowSet slot.
 __global__ void __launch_bounds__(kBlock) ds_walk(const WalkJob* jobs, const WNode* nodes, const int32_t* cand, const Params* params, RowSet tgt,
                                                   RowSet qs, DeviceWalkOut* out) {
   __shared__ DevExec<kBlock>::Smem sm;
   DevExec<kBlock> x(sm);
   const WalkJob j = jobs[blockIdx.x];
-  const PhiloxRng rng{params[j.param].seed};
+  const Params p = params[j.param];
+  const PhiloxRng rng{p.seed};
   const WNode* nd = nodes + j.node0;
   Cur cur;
   WalkOut w;
-  if (params[j.param].relax_r >= 0.f)
-    walk_relaxed(x, tgt.V, nd, cand + j.cand0, [&](int r) { return tgt.view(r); }, params[j.param].relax_r, w,
-                 params[j.param].mtp3_runner_up != 0, params[j.param].special_start);
+  if (p.relax_r >= 0.f)
+    ds_walk_relaxed_body(x, nd, cand + j.cand0, p, tgt, w);
   else
-    walk(x, tgt.V, nd, cand + j.cand0, [&](int r) { return tgt.view(r); }, [&](int r) { return qs.view(r); }, j.root_pos, rng, cur, w);
+    ds_walk_plain_body(x, nd, cand + j.cand0, tgt, qs, j.root_pos, rng, cur, w);
   if (threadIdx.x == 0) {
     exec::VerifyOut o{};
     o.req = j.req;

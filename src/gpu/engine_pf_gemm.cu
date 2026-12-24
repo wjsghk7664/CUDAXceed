@@ -536,6 +536,24 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
 
 template <int T, bool HILO, bool L4 = false>
 void pf_launch_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  // Pack #6A: Blackwell 838 TFLOPS MXFP8 dense prefill MUST precede 419-TFLOPS Ampere HMMA/IMMA & 209-TFLOPS cuBLAS!
+  if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
+    if (cc >= 120 && !a.tiles && a.mode == PF_OUT_STORE && a.w && a.raw_x && a.y && a.M >= 64 && a.n_tok >= 64) {
+      cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+      const bool capturing = (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
+      int dev = 0;
+      if (!capturing && cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+          !pf_tpep_device_shared(dev) && pf_tpep_cublas_is_tpep_active(dev)) {
+        const __half* ext_f16 = pf_tpep_cublas_get_ext_f16(dev, a.raw_x, a.raw_ldx, a.n_tok, a.K, s);
+        if (vx::arch::blackwell::bw_try_launch_pf_dense_mxfp8(T, a, ext_f16, s, cc)) {
+          pf_tpep_cublas_sync_after_bw(dev, a.raw_x, a.y);
+          return;
+        }
+      }
+    }
+  }
+#endif
   if constexpr (!L4 && !HILO && (T == T_Q8_0 || T == T_BF16 || T == T_F16)) {
     if (cc >= 80 && pf_ampere_dense_imma_try(T, a, s, cc)) return;
   }

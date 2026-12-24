@@ -58,6 +58,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 
 namespace vx::offload {
 #include "offload/moe_stage_numa.cuh"
