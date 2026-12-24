@@ -3552,6 +3552,7 @@ int cmd_bench_serve(int argc, char** argv) {
     }
     else if (a == "--temp") temperature = std::stof(std::string(next()));
     else if (a == "--no-relax") {}  // ContinuousBatchScheduler is always 100% strict lossless
+    else if (a == "--no-vision") {}  // Text-only serve bench never loads vision mmproj
     else if (a == "--verify-parity") verify_parity = true;
     else if (a == "--chat") use_chat = true;
     else if (a == "--no-chat") use_chat = false;

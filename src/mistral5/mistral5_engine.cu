@@ -5633,7 +5633,9 @@ struct Mistral5Engine::Impl {
           const int vtq_bb = do_asym ? quant::vtq::block_bytes(pack5j_asym_up_type) : 0;
           const size_t vtq_row_b = do_asym ? (static_cast<size_t>(D_lat >> 7) * static_cast<size_t>(vtq_bb)) : 0ULL;
           const size_t q2_row_b  = do_asym ? (static_cast<size_t>(D_lat >> 7) * 34ULL) : 0ULL;
+#if defined(CX_ARCH_PACK_BLACKWELL)
           const size_t mxfp4_up_rb = static_cast<size_t>(D_lat >> 5) * 17ULL;
+#endif
 
           size_t ub_dst = ub;
           size_t ub_q2 = 0;

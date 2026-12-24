@@ -4637,7 +4637,9 @@ struct Engine::Impl {
 #endif
     const bool pre_normed = s1_hc_prenormed;
     const int bank = s1_hc_ss4_bank;
+#if defined(CX_ARCH_PACK_AMPERE)
     const bool r5_pre = r5_hc_rv_ready;
+#endif
     r5_hc_rv_ready = false;
     s1_hc_prenormed = false;
     s1_hc_ss4_bank = 0;

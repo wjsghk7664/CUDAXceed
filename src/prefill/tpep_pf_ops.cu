@@ -89,15 +89,12 @@ static bool pf_tpep_cublas_api_ok() {
   return ok;
 }
 
-static bool pf_tpep_imma_dense_active(int dev) {
 #if defined(CX_ARCH_PACK_AMPERE)
+static bool pf_tpep_imma_dense_active(int dev) {
   if (dev < 0 || dev >= 64 || pf_tpep_device_shared(dev)) return false;
   return vx::arch::ampere_pf_imma_dense::is_active(dev, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok());
-#else
-  (void)dev;
-  return false;
-#endif
 }
+#endif
 
 __global__ void __launch_bounds__(256) pf_tpep_x_to_f16_kernel(
     const float* __restrict__ raw_x, int64_t ldx, int n_tok, int K,
@@ -3759,7 +3756,9 @@ const __half* pf_tpep_cublas_get_ext_f16(int dev, const float* raw_x, int64_t ra
 
 void pf_tpep_cublas_sync_after_bw(int dev, const float* raw_x, const void* y_dst) {
   if (dev < 0 || dev >= 64) return;
+#if defined(CX_ARCH_PACK_AMPERE)
   bool clear_ampere = false;
+#endif
   {
     auto& D = g_cublas_dev[dev];
     std::lock_guard<std::mutex> lk(D.op_mu);
@@ -3771,7 +3770,9 @@ void pf_tpep_cublas_sync_after_bw(int dev, const float* raw_x, const void* y_dst
     }
     // Blackwell dense prefill reuses ext_q8_ws; invalidate Ampere's internal cache unless an external
     // FP16 buffer (e.g. normed_f16 outside ext_q8_ws, or guarded at ext_base[0..ext_f16_bytes)) is still active.
+#if defined(CX_ARCH_PACK_AMPERE)
     clear_ampere = !keep_ext;
+#endif
   }
 #if defined(CX_ARCH_PACK_AMPERE)
   if (clear_ampere) vx::arch::ampere_pf_imma_dense::invalidate_x_cache(dev);
@@ -5977,6 +5978,7 @@ static vx::arch::ampere_pf_imma::PfFitqImmaDev g_fitq_imma_dev[64];
 static std::atomic<bool> g_fitq_moe_used_imma[64]{};
 #endif
 
+#if defined(CX_ARCH_PACK_AMPERE)
 static bool pf_moe_zerosync_env_on() {
   static const int on = [] {
     const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
@@ -5984,6 +5986,7 @@ static bool pf_moe_zerosync_env_on() {
   }();
   return on != 0;
 }
+#endif
 
 }  // namespace
 
