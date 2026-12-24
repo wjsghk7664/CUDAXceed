@@ -52,6 +52,7 @@ struct RawDenseWeights {
   RawTensor ple_table;             // [n_vocab, n_layer * ple_dim]
   RawTensor ple_model_proj;        // [n_layer * ple_dim, n_embd]
   std::vector<float> ple_proj_norm; // [ple_dim]
+  std::vector<float> rope_freqs;    // Optional per-frequency-pair divisors from standard GGUF `rope_freqs.weight`
   std::vector<RawLayerWeights> layers;
 };
 

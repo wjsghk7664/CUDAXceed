@@ -142,13 +142,14 @@ void ref_norm(model::NormKind nk, const float* x, const std::vector<float>& w, c
   }
 }
 
-void ref_rope_inplace(float* vec, const model::LayerSpec& ls, int pos, bool neox, int seq_len) {
+void ref_rope_inplace(float* vec, const model::LayerSpec& ls, int pos, bool neox, int seq_len,
+                      std::span<const float> rope_freqs = {}) {
   if (ls.rope_dim <= 0 || ls.rope_base <= 0.0f) return;
   const int half = ls.rope_dim / 2;
   const int neox_stride = ls.rope_proportional ? (ls.head_dim / 2) : half;
   std::vector<float> inv_freq;
   float mscale = 1.0f;
-  model::compute_rope_inv_freq(ls, seq_len, inv_freq, mscale);
+  model::compute_rope_inv_freq(ls, seq_len, inv_freq, mscale, rope_freqs);
   for (int p = 0; p < half; ++p) {
     const float ang = static_cast<float>(pos) * inv_freq[static_cast<size_t>(p)];
     const float c = std::cos(ang) * mscale;
@@ -193,6 +194,7 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
   if (bm.ple_table) rw.ple_table = bind_raw_tensor(mf, bm.ple_table);
   if (bm.ple_model_proj) rw.ple_model_proj = bind_raw_tensor(mf, bm.ple_model_proj);
   if (bm.ple_proj_norm) rw.ple_proj_norm = read_norm_fp32(mf, bm.ple_proj_norm);
+  if (bm.rope_freqs) rw.rope_freqs = read_norm_fp32(mf, bm.rope_freqs);
 
   rw.layers.resize(bm.spec.n_layer);
   for (int l = 0; l < bm.spec.n_layer; ++l) {
@@ -597,12 +599,16 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     if (!lw.bk.empty()) for (int i = 0; i < ls.kv_dim(); ++i) k_raw[i] += lw.bk[i];
     if (!ls.k_eq_v && !lw.bv.empty()) for (int i = 0; i < ls.kv_dim(); ++i) v_raw[i] += lw.bv[i];
 
+    const std::span<const float> layer_rf =
+        (model::layer_uses_rope_freqs(s, ls) && !w_.rope_freqs.empty())
+            ? std::span<const float>(w_.rope_freqs)
+            : std::span<const float>{};
     for (int h = 0; h < ls.n_head; ++h) {
       float* qh = q.data() + h * ls.head_dim;
       if (!lw.q_norm.empty()) {
         ref_rmsnorm(qh, lw.q_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, qh);
       }
-      ref_rope_inplace(qh, ls, pos, s.rope_neox, pos + 1);
+      ref_rope_inplace(qh, ls, pos, s.rope_neox, pos + 1, layer_rf);
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -623,7 +629,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       } else {
         std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
       }
-      ref_rope_inplace(kh_out, ls, pos, s.rope_neox, pos + 1);
+      ref_rope_inplace(kh_out, ls, pos, s.rope_neox, pos + 1, layer_rf);
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;

@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "engine/hybrid_engine.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/dflash_drafter.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
 
@@ -179,6 +181,7 @@ class ContinuousBatchScheduler {
   // Live observability snapshots for `GET /slots` and `GET /metrics`.
   std::vector<SlotSnapshot> snapshot_slots() const;
   SchedulerMetrics snapshot_metrics() const;
+  const std::vector<int>& vram_graph_buckets() const noexcept { return vram_graph_buckets_; }
 
   // Fatal worker error propagation so `/health` immediately reports 503 after an unrecoverable worker crash.
   bool has_fatal_error() const;
@@ -237,6 +240,7 @@ class ContinuousBatchScheduler {
   void ensure_dflash_ingest_synced();
   void maybe_print_batch_profile();
   void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "");
+  void handle_kv_invalidated(const std::string& error_msg);
   void publish_snapshots();
 
   bool is_stop_token(const BatchRequest& req, int32_t tok) const;
@@ -252,6 +256,9 @@ class ContinuousBatchScheduler {
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
   bool use_dflash_batched_ = false;
+  dflash2::AdaptiveDraftKController adaptive_k_{};
+  bool mixed_k_cohorts_enabled_ = true;
+  std::vector<int> vram_graph_buckets_;
 
   // Worker-owned per-slot state & persistent prefix history
   std::vector<ActiveSlot> slots_;

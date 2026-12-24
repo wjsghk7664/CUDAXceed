@@ -12,6 +12,7 @@
 //      - 5 Local SWA + 1 Global Unified `K == V` (`p-RoPE p=0.25`), `v_norm`, 4-Norm, `layer_scalar`, GeGLU.
 //   3. Qwen 2.5 / 3 / 3.5 Dense, Llama 3 / 4 Dense, Mistral Dense.
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -96,6 +97,7 @@ struct LayerSpec {
   float rope_attn_factor = 0.0f;       // > 0 overrides YaRN/LongRoPE mscale directly
   std::vector<float> rope_short_factor;
   std::vector<float> rope_long_factor;
+  bool uses_rope_freqs = false;
   float attn_scale = 0.0f;
   float attn_softcap = 0.0f;
   float qk_scale_factor = 1.0f;  // 3.87f on Muse Glimmer weightless Q-Norm
@@ -145,7 +147,8 @@ struct LayerSpec {
   }
   bool needs_custom_rope_table() const {
     return rope_dim > 0 && rope_base > 0.0f &&
-           (rope_scaling_kind == RopeScalingKind::Linear ||
+           (uses_rope_freqs ||
+            rope_scaling_kind == RopeScalingKind::Linear ||
             rope_scaling_kind == RopeScalingKind::YaRN ||
             rope_scaling_kind == RopeScalingKind::LongRoPE ||
             (rope_freq_scale > 0.0f && rope_freq_scale != 1.0f));
@@ -209,6 +212,7 @@ struct DenseModelSpec {
   float output_multiplier = 1.0f;  // 0.196116135f on Muse Glimmer (applied before final_logit_softcap = 20.0f)
   float final_logit_softcap = 0.0f;
   bool tied_lm_head = false;
+  bool has_rope_freqs = false;     // True when standard GGUF supplies `rope_freqs.weight` frequency divisors
   bool is_fitq1_container = false; // true when loaded from a Morrowmake FITQ 1.0 (`.fitq`) container
   std::string fitq1_recipe_summary; // e.g. "Attn=t3p5/t4/t5 | FFN=t2p5/t3/t3p5 | Head=plain8"
   int ple_dim = 0;
@@ -244,6 +248,14 @@ struct DenseModelSpec {
   int count_k_eq_v_layers() const;
 };
 
+// Returns true when model-level `rope_freqs.weight` applies to layer `ls`.
+// Standard llama.cpp Gemma 3/4 GGUFs store global-attention-only `rope_freqs.weight` (never applied to local SWA layers).
+inline bool layer_uses_rope_freqs(const DenseModelSpec& spec, const LayerSpec& ls) {
+  if (!spec.has_rope_freqs) return false;
+  if ((spec.family == Family::Gemma4 || spec.family == Family::Gemma3) && ls.is_sliding) return false;
+  return true;
+}
+
 // Exact Gemma 4 Local-SWA / Vision Blockwise Attention Mask (`AND(sliding_window, OR(causal, blockwise))`,
 // matching Google DeepMind `gemma4/_modules.py:_create_sliding_mask` & HF `modeling_gemma4.py`):
 #if defined(__CUDACC__)
@@ -265,6 +277,7 @@ struct BoundDenseModel {
   const vx::gguf::TensorInfo* ple_table = nullptr;
   const vx::gguf::TensorInfo* ple_model_proj = nullptr;
   const vx::gguf::TensorInfo* ple_proj_norm = nullptr;
+  const vx::gguf::TensorInfo* rope_freqs = nullptr;  // Optional standard GGUF `rope_freqs.weight` (Llama 3.x / Gemma 3/4)
   std::vector<LayerTensors> layers;
   std::vector<std::string> notes;
 };
@@ -279,7 +292,8 @@ ChatTemplateKind detect_chat_template_from_jinja(std::string_view tpl);
 void compute_rope_inv_freq(const LayerSpec& ls,
                            int effective_max_ctx,
                            std::vector<float>& out_inv_freq,
-                           float& out_mscale);
+                           float& out_mscale,
+                           std::span<const float> rope_freqs = {});
 
 BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf);
 

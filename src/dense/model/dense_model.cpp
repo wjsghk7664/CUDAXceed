@@ -9,6 +9,11 @@
 
 namespace axd::model {
 
+inline bool can_dense_gpu_linear_type(uint32_t type) {
+  return vx::quant::can_dequant_type(type);
+}
+
+
 namespace {
 
 Family detect_family(std::string_view arch) {
@@ -21,7 +26,10 @@ Family detect_family(std::string_view arch) {
   if (arch == "gemma2" || arch == "gemma") return Family::Gemma2;
   if (arch == "llama" || arch == "llama4") return Family::Llama;
   if (arch.starts_with("qwen")) return Family::Qwen;
-  if (arch.starts_with("mistral") || arch.starts_with("ministral")) return Family::Mistral;
+  if (arch.starts_with("mistral") || arch.starts_with("ministral") ||
+      arch.starts_with("devstral") || arch.starts_with("codestral")) {
+    return Family::Mistral;
+  }
   if (arch.starts_with("phi")) return Family::Phi;
   if (arch.starts_with("deepseek")) return Family::DeepSeek;
   return Family::GenericDense;
@@ -198,7 +206,8 @@ ChatTemplateKind detect_chat_template_from_jinja(std::string_view tpl) {
 void compute_rope_inv_freq(const LayerSpec& ls,
                            int effective_max_ctx,
                            std::vector<float>& out_inv_freq,
-                           float& out_mscale) {
+                           float& out_mscale,
+                           std::span<const float> rope_freqs) {
   out_inv_freq.clear();
   out_mscale = 1.0f;
   if (ls.rope_dim <= 0 || ls.rope_base <= 0.0f) return;
@@ -212,6 +221,17 @@ void compute_rope_inv_freq(const LayerSpec& ls,
   std::vector<double> base_freq(static_cast<size_t>(half));
   for (int p = 0; p < half; ++p) {
     base_freq[static_cast<size_t>(p)] = std::pow(base, -static_cast<double>(2 * p) / denom);
+  }
+
+  if (!rope_freqs.empty()) {
+    for (int p = 0; p < half; ++p) {
+      double f = base_freq[static_cast<size_t>(p)];
+      if (static_cast<size_t>(p) < rope_freqs.size() && rope_freqs[static_cast<size_t>(p)] > 0.0f) {
+        f /= static_cast<double>(rope_freqs[static_cast<size_t>(p)]);
+      }
+      out_inv_freq[static_cast<size_t>(p)] = static_cast<float>(f);
+    }
+    return;
   }
 
   const RopeScalingKind kind = ls.rope_scaling_kind;
@@ -345,6 +365,13 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   if (const auto* n_exp = find_arch_kv(mf, s.arch_str, "expert_count"); n_exp && n_exp->is_int() && n_exp->as_int() > 1) {
     vx::fail("bind_dense_gguf: GGUF declares expert_count={} (MoE); AmpereXceed-Dense targets Dense transformers", n_exp->as_int());
   }
+  if (s.arch_str.starts_with("mamba") || s.arch_str.starts_with("rwkv") ||
+      find_arch_kv(mf, s.arch_str, "ssm.state_size") != nullptr) {
+    vx::fail("bind_dense_gguf: '{}' uses recurrent/SSM layers; AmpereXceed-Dense targets Dense Transformer models", s.arch_str);
+  }
+  if (s.arch_str.starts_with("command") || s.arch_str.starts_with("cohere")) {
+    vx::fail("bind_dense_gguf: '{}' uses parallel attention+FFN without separate ffn_norm; not supported by AmpereXceed-Dense", s.arch_str);
+  }
 
   s.family = detect_family(s.arch_str);
   const bool is_gemma = (s.family == Family::Gemma4 || s.family == Family::Gemma3 || s.family == Family::Gemma2);
@@ -391,9 +418,14 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   if (const auto* es = find_arch_kv(mf, s.arch_str, "embedding_scale")) {
     s.embd_scale = static_cast<float>(es->as_float());
   }
-  s.rope_neox = (s.family != Family::Llama && s.family != Family::Mistral);
+  const bool is_non_neox_arch = (s.family == Family::Llama || s.family == Family::Mistral ||
+                                 s.arch_str == "falcon" || s.arch_str == "internlm2");
+  s.rope_neox = !is_non_neox_arch;
   if (const auto* rn = find_arch_kv(mf, s.arch_str, "rope.is_neox")) {
     s.rope_neox = (rn->as_int() != 0);
+  }
+  if (const auto* nau = find_arch_kv(mf, s.arch_str, "norm_add_unit_offset")) {
+    s.norm_add_unit_offset = (nau->as_int() != 0);
   }
 
   bm.token_embd = mf.tensor("token_embd.weight");
@@ -403,6 +435,17 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   bm.ple_table = mf.tensor("per_layer_token_embd.weight");
   bm.ple_model_proj = mf.tensor("per_layer_model_proj.weight");
   bm.ple_proj_norm = mf.tensor("per_layer_proj_norm.weight");
+  bm.rope_freqs = mf.tensor("rope_freqs.weight");
+  if (bm.rope_freqs) {
+    if (bm.rope_freqs->shape.size() != 1 || bm.rope_freqs->n_elems == 0) {
+      vx::fail("bind_dense_gguf: rope_freqs.weight must be a non-empty 1D tensor");
+    }
+    if (!vx::quant::can_dequant_type(bm.rope_freqs->type)) {
+      vx::fail("bind_dense_gguf: rope_freqs.weight uses unsupported quantization type {} ({})",
+               vx::ggml_type_name(bm.rope_freqs->type), bm.rope_freqs->type);
+    }
+    s.has_rope_freqs = true;
+  }
   if (bm.output_norm_bias != nullptr) {
     s.norm_kind = NormKind::LayerNorm;
   }
@@ -435,6 +478,18 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   }
   s.embd_type = bm.token_embd->type;
   s.head_type = bm.output_head->type;
+  if (!vx::quant::can_dequant_type(s.embd_type)) {
+    vx::fail("bind_dense_gguf: token_embd.weight uses unsupported GGUF quant type {}",
+             vx::ggml_type_name(s.embd_type));
+  }
+  if (!can_dense_gpu_linear_type(s.head_type)) {
+    vx::fail("bind_dense_gguf: output.weight uses unsupported GPU GGUF quant type {}",
+             vx::ggml_type_name(s.head_type));
+  }
+  if (bm.ple_model_proj && !can_dense_gpu_linear_type(bm.ple_model_proj->type)) {
+    vx::fail("bind_dense_gguf: per_layer_model_proj.weight uses unsupported GPU GGUF quant type {}",
+             vx::ggml_type_name(bm.ple_model_proj->type));
+  }
   if (bm.ple_table) {
     s.bytes_ple_ram = bm.ple_table->nbytes;
     if (s.n_layer > 0 && s.n_vocab > 0) {
@@ -449,11 +504,13 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
   s.layer_ffn_bytes.assign(s.n_layer, 0);
   s.bytes_embd = s.tied_lm_head ? 0 : bm.token_embd->nbytes;
   s.bytes_head = bm.output_head->nbytes;
-  s.bytes_norms = bm.output_norm->nbytes;
+  s.bytes_norms = bm.output_norm->nbytes + (bm.rope_freqs ? bm.rope_freqs->nbytes : 0ull);
 
   const int default_swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window", is_muse ? 2048 : 0));
   const double default_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base", is_muse ? 500000.0 : 10000.0);
-  const double local_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base_swa", default_rope_base);
+  const double default_local_rope =
+      (s.family == Family::Gemma3 || s.family == Family::Gemma4) ? 10000.0 : default_rope_base;
+  const double local_rope_base = kv_float_or(mf, s.arch_str, "rope.freq_base_swa", default_local_rope);
   const float default_attn_softcap = static_cast<float>(kv_float_or(mf, s.arch_str, "attn_logit_softcapping", 0.0));
   const float default_qk_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.qk_scale_factor", is_muse ? 3.87 : 1.0));
   std::string rope_scaling_type;
@@ -539,8 +596,8 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       if (ti->shape.size() != 2) {
         vx::fail("bind_dense_gguf: layer {} {} must be 2D (got {}D)", l, role, ti->shape.size());
       }
-      if (!vx::quant::can_dequant_type(ti->type)) {
-        vx::fail("bind_dense_gguf: layer {} {} uses unsupported GGUF quant type {}",
+      if (!can_dense_gpu_linear_type(ti->type)) {
+        vx::fail("bind_dense_gguf: layer {} {} uses unsupported GPU GGUF quant type {}",
                  l, role, vx::ggml_type_name(ti->type));
       }
     };
@@ -653,7 +710,22 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       vx::fail("bind_dense_gguf: layer {} invalid head counts n_head={} n_head_kv={}", l, ls.n_head, ls.n_head_kv);
     }
 
-    int swa = static_cast<int>(kv_int_or(mf, s.arch_str, "attention.sliding_window_pattern", -1, l));
+    int swa = -1;
+    if (const auto* swp = find_arch_kv(mf, s.arch_str, "attention.sliding_window_pattern")) {
+      if (swp->type == vx::gguf::ValueType::ARRAY && !swp->ints.empty()) {
+        const size_t idx = (static_cast<size_t>(l) < swp->ints.size()) ? static_cast<size_t>(l) : 0;
+        if (swp->elem == vx::gguf::ValueType::BOOL) {
+          // Standard llama.cpp GGUF (e.g. Gemma 4): `BOOL[]` where `true` = local SWA (`default_swa`), `false` = global (`0`).
+          swa = (swp->ints[idx] != 0) ? default_swa : 0;
+        } else {
+          swa = static_cast<int>(swp->ints[idx]);
+        }
+      } else if (swp->type == vx::gguf::ValueType::BOOL) {
+        swa = (swp->as_int() != 0) ? default_swa : 0;
+      } else if (swp->is_int()) {
+        swa = static_cast<int>(swp->as_int());
+      }
+    }
     if (swa < 0 && default_swa > 0) {
       if (s.family == Family::MuseGlimmer) {
         swa = ((l % 4) == 3) ? 0 : default_swa;
@@ -690,17 +762,29 @@ BoundDenseModel bind_dense_gguf(const vx::gguf::ModelFiles& mf) {
       ls.rope_dim = std::clamp(meta_rope_dim, 0, ls.head_dim);
     }
     ls.rope_proportional = (s.family == Family::Gemma4) && (ls.rope_dim > 0 && ls.rope_dim < ls.head_dim);
-    ls.rope_scaling_kind = rope_scaling_kind;
-    ls.rope_freq_scale = (rope_freq_scale > 0.0f && rope_freq_scale != 1.0f) ? (1.0f / rope_freq_scale) : 1.0f;
-    ls.rope_llama3_factor = rope_scale_factor;
+    // Gemma 3 / Gemma 4 local SWA layers use unscaled local RoPE (`freq_base_swa`); global RoPE scaling
+    // (e.g. Gemma 3 8x linear scaling) applies exclusively to full-attention global layers.
+    const bool apply_rope_scaling_layer = !((s.family == Family::Gemma3 || s.family == Family::Gemma4) && ls.is_sliding);
+    ls.rope_scaling_kind = apply_rope_scaling_layer ? rope_scaling_kind : RopeScalingKind::None;
+    ls.rope_freq_scale =
+        (apply_rope_scaling_layer && rope_freq_scale > 0.0f && rope_freq_scale != 1.0f) ? (1.0f / rope_freq_scale) : 1.0f;
+    ls.rope_llama3_factor = apply_rope_scaling_layer ? rope_scale_factor : 1.0f;
     ls.rope_llama3_low_freq = llama3_rope_low;
     ls.rope_llama3_high_freq = llama3_rope_high;
     ls.rope_llama3_orig_ctx = rope_orig_ctx;
     ls.rope_yarn_beta_fast = rope_yarn_beta_fast;
     ls.rope_yarn_beta_slow = rope_yarn_beta_slow;
-    ls.rope_attn_factor = rope_attn_factor;
+    ls.rope_attn_factor = apply_rope_scaling_layer ? rope_attn_factor : 0.0f;
+    ls.uses_rope_freqs = layer_uses_rope_freqs(s, ls);
 
-    const double default_scale = (s.family == Family::Gemma4) ? 1.0 : (1.0 / std::sqrt(static_cast<double>(ls.head_dim)));
+    double default_scale = (s.family == Family::Gemma4) ? 1.0 : (1.0 / std::sqrt(static_cast<double>(ls.head_dim)));
+    if ((s.family == Family::Gemma2 || s.family == Family::Gemma3) &&
+        ls.head_dim == 128 && ls.n_head == 32 && (s.n_embd == 4608 || s.n_embd == 5376)) {
+      default_scale = 1.0 / std::sqrt(static_cast<double>(s.n_embd) / static_cast<double>(ls.n_head));
+    }
+    if (const auto* qpas = find_arch_kv(mf, s.arch_str, "attention.query_pre_attn_scalar"); qpas && qpas->as_float() > 0.0) {
+      default_scale = 1.0 / std::sqrt(qpas->as_float());
+    }
     ls.attn_scale = static_cast<float>(kv_float_or(mf, s.arch_str, "attention.scale", default_scale, l));
     ls.attn_softcap = default_attn_softcap;
     ls.has_qkv_bias = (lt.bq != nullptr || lt.bqkv != nullptr);

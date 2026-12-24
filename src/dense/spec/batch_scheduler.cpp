@@ -356,6 +356,29 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
     batch_prof_enabled_ = (e[0] == '1');
   }
+  {
+    dflash2::AdaptiveDraftKConfig ak{};
+    ak.enabled = dflash2::resolve_adaptive_draft_k_enabled(
+        /*preset_default_or_lossless=*/true,
+        /*require_batch_invariance=*/false,
+        /*verify_mode=*/false,
+        /*draft_explicitly_pinned=*/false,
+        /*block_env_explicit=*/false,
+        std::getenv("AXD_ADAPTIVE_DRAFT_K"));
+    ak.allow_b5 = true;
+    ak.max_block_size = dflash_drafter_ ? std::clamp(dflash_drafter_->block_size(), 2, 16) : 16;
+    ak.weight_vram_residency = std::clamp(target_.split_plan().ffn_vram_ratio, 0.0, 1.0);
+    adaptive_k_.configure(ak);
+    if (const char* mc = std::getenv("AXD_MIXED_K_COHORTS")) {
+      mixed_k_cohorts_enabled_ = (mc[0] != '0');
+    }
+    const uint64_t free_headroom =
+        (target_.split_plan().usable_vram_budget > target_.split_plan().total_vram_used_bytes)
+            ? (target_.split_plan().usable_vram_budget - target_.split_plan().total_vram_used_bytes)
+            : 0ull;
+    vram_graph_buckets_ = build_vram_aware_graph_buckets(
+        engine::kMaxBatchTokens, max_slots_, free_headroom, false, false, true);
+  }
 
   slots_.resize(static_cast<size_t>(max_slots_));
   slot_last_tokens_.resize(static_cast<size_t>(max_slots_));
@@ -691,7 +714,11 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     if (allow_lcp) {
       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
       if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
-      if (lcp > 0 && dflash_drafter_ && !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
+      if (lcp > 0 && dflash_drafter_ &&
+          !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp),
+                                                     static_cast<int>(job.req.prompt_tokens.size()))) {
+        lcp = 0;
+      }
     }
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
@@ -748,6 +775,11 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
       metrics_.spec_rounds_total += out.spec.rounds;
       metrics_.spec_accepted_total += out.spec.total_accepted;
     }
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    out.error = e.what();
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    metrics_.requests_failed += 1;
   } catch (const std::exception& e) {
     slot_last_tokens_[0].clear();
     out.error = e.what();
@@ -795,6 +827,12 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       std::lock_guard<std::mutex> lk(snap_mu_);
       metrics_.embeddings_total += 1;
+    } catch (const vx::KvInvalidatedError& e) {
+      res.embedding.clear();
+      res.error = e.what();
+      handle_kv_invalidated(e.what());
+      emb.handle->finish(std::move(res));
+      return;
     } catch (const std::exception& e) {
       res.embedding.clear();
       res.error = e.what();
@@ -903,14 +941,18 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
           int best_df_shared = 0;
           if (allow_cache && shareable_span.size() >= static_cast<size_t>(engine::kKvBlockSize)) {
             for (int j = 0; j < max_slots_; ++j) {
+              const bool j_active = (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle);
+              const bool j_has_mm = j_active ? !slots_[static_cast<size_t>(j)].req.cfg.mm_spans.empty()
+                                             : slot_last_had_mm_[static_cast<size_t>(j)];
+              if (j_has_mm) continue;
               const std::vector<int32_t>& donor_toks =
-                  (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle)
-                      ? slots_[static_cast<size_t>(j)].committed_tokens
-                      : slot_last_tokens_[static_cast<size_t>(j)];
+                  j_active ? slots_[static_cast<size_t>(j)].committed_tokens
+                           : slot_last_tokens_[static_cast<size_t>(j)];
               if (donor_toks.empty()) continue;
               const size_t raw_lcp = compute_lcp(donor_toks, shareable_span, shareable_span.size());
               const int aligned = static_cast<int>(raw_lcp / engine::kKvBlockSize) * engine::kKvBlockSize;
-              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned)) {
+              const int first_draft_pos = static_cast<int>(prompt_span.size());
+              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
                 best_df_shared = aligned;
                 best_donor = j;
               }
@@ -920,7 +962,8 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               static_cast<size_t>(best_df_shared) < prompt_span.size()) {
             shared = target_.prepare_slot_prefix(
                 chosen_sid, prompt_span.subspan(0, static_cast<size_t>(best_df_shared) + 1), true);
-            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared)) {
+            const int first_draft_pos = static_cast<int>(prompt_span.size());
+            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos)) {
               // Synchronized Target zero-copy Radix + DFlash D2D prefix reuse!
             } else {
               shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
@@ -935,8 +978,9 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
         // Contiguous multi-slot KV: same-slot LCP reuse
         if (allow_cache && best_lcp > 0) {
           const int cand_lcp = static_cast<int>(best_lcp);
+          const int first_draft_pos = static_cast<int>(prompt_span.size());
           const bool ok_t = target_.can_reuse_slot_kv_prefix(chosen_sid, cand_lcp);
-          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp));
+          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos));
           if (ok_t && ok_d) {
             target_.truncate_slot_kv(chosen_sid, cand_lcp);
             if (use_dflash_batched_) dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
@@ -955,6 +999,10 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
       slot.committed_tokens.assign(slot.req.prompt_tokens.begin(),
                                    slot.req.prompt_tokens.begin() + shared);
       slot.phase = SlotPhase::Prefilling;
+    } catch (const vx::KvInvalidatedError& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what());
+      handle_kv_invalidated(e.what());
+      return;
     } catch (const std::exception& e) {
       finish_slot(slot, /*cancelled=*/false, e.what());
     }
@@ -984,7 +1032,28 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
 
   ActiveSlot& slot = slots_[static_cast<size_t>(chosen)];
   const int total_prompt = static_cast<int>(slot.req.prompt_tokens.size());
-  const int chunk_len = std::min(prefill_chunk_size_, total_prompt - slot.prefill_cursor);
+  const int engine_max_batch = std::max(1, target_.max_batch_tokens());
+  if (!slot.req.cfg.mm_spans.empty()) {
+    try {
+      engine::validate_prefill_mm_spans(target_.spec().family, target_.spec().n_embd,
+                                        static_cast<size_t>(total_prompt),
+                                        static_cast<size_t>(engine_max_batch),
+                                        slot.req.cfg.mm_spans);
+    } catch (const std::exception& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what());
+      return true;
+    }
+  }
+  const int pref_chunk = std::min(prefill_chunk_size_, engine_max_batch);
+  const int chunk_len = static_cast<int>(engine::plan_prefill_chunk_size(
+      target_.spec().family,
+      static_cast<size_t>(slot.prefill_cursor),
+      static_cast<size_t>(total_prompt),
+      target_.slot_seq_len(chosen),
+      static_cast<size_t>(pref_chunk),
+      /*l2_adaptive_pf_chunk=*/false,
+      slot.req.cfg.mm_spans,
+      static_cast<size_t>(engine_max_batch)));
   const bool is_last_chunk = (slot.prefill_cursor + chunk_len == total_prompt);
 
   // Slice multimodal spans overlapping [slot.prefill_cursor, slot.prefill_cursor + chunk_len)
@@ -1093,6 +1162,9 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
     slot.pending_root = first_tok;
     slot.gen_started = false;  // Stamp gen_t0 at first actual decode round (excludes queued prefill bursts)
     slot.phase = SlotPhase::Decoding;
+    return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
     return true;
   } catch (const std::exception& e) {
     finish_slot(slot, /*cancelled=*/false, e.what());
@@ -1272,6 +1344,9 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
       slot.phase = SlotPhase::Decoding;
     }
     return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    return true;
   } catch (const std::exception& e) {
     for (const auto& sl : slices) {
       finish_slot(slots_[static_cast<size_t>(sl.slot_id)], /*cancelled=*/false, e.what());
@@ -1324,9 +1399,12 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     }
   }
 
-  const int total_row_budget = any_needs_logits
-                                   ? std::min(engine::kMaxBatchTokens, logit_cap)
-                                   : engine::kMaxBatchTokens;
+  const int vram_row_cap =
+      vram_graph_buckets_.empty() ? engine::kMaxBatchTokens : std::max(1, vram_graph_buckets_.back());
+  const int raw_row_budget = any_needs_logits
+                                 ? std::min(engine::kMaxBatchTokens, logit_cap)
+                                 : engine::kMaxBatchTokens;
+  const int total_row_budget = std::max(1, std::min(raw_row_budget, vram_row_cap));
 
   // If C exceeds total_row_budget (e.g., C > logit_cap when logits are needed), process a slice per step
   if (C > total_row_budget) {
@@ -1346,27 +1424,55 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     if (run_dflash) {
       const int df_block_cap = dflash_drafter_->block_size();
       df_reqs.reserve(static_cast<size_t>(eff_C));
+      std::vector<SlotDraftBudget> budgets;
+      budgets.reserve(static_cast<size_t>(eff_C));
       for (int i = 0; i < eff_C; ++i) {
         auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
         const int rem_gen = s.req.max_new_tokens - s.generated_count;
         const int rem_ctx = max_ctx - target_.slot_seq_len(s.slot_id) - 1;
+        const int adaptive_b = adaptive_k_.target_B(s.slot_id, /*prose_now=*/false, s.has_grammar);
         const int w_cap = std::min({s.req.cfg.window_size, df_block_cap, max_b_per_slot,
-                                    std::max(1, rem_gen), std::max(1, rem_ctx)});
+                                    adaptive_b, std::max(1, rem_gen), std::max(1, rem_ctx)});
         if (w_cap >= 2) {
-          slot_df_idx[static_cast<size_t>(i)] = static_cast<int>(df_reqs.size());
-          BatchDraftRequest dr{};
-          dr.slot_id = s.slot_id;
-          dr.root_token = s.pending_root;
-          dr.verify_size = w_cap;
-          dr.temperature = (s.req.cfg.temperature > 0.0f) ? s.req.cfg.temperature : 0.0f;
-          dr.rng_seed = s.rng();
-          dr.max_draft_out = w_cap - 1;
-          df_reqs.push_back(dr);
+          budgets.push_back(SlotDraftBudget{i, w_cap});
+        }
+      }
+      // Partition heterogeneous prose (low-B) and code/structured (high-B) slots into <= 2 micro-cohorts
+      // so prose slots never drag code slots down and code slots never waste verify rows on prose.
+      const auto cohorts = partition_mixed_k_cohorts(budgets, mixed_k_cohorts_enabled_, 4);
+      const auto td0 = std::chrono::steady_clock::now();
+      for (const auto& cohort : cohorts) {
+        std::vector<BatchDraftRequest> c_reqs;
+        std::vector<BatchDraftResult> c_outs;
+        c_reqs.reserve(cohort.slot_indices.size());
+        for (int idx_i : cohort.slot_indices) {
+          auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(idx_i)])];
+          const int rem_gen = s.req.max_new_tokens - s.generated_count;
+          const int rem_ctx = max_ctx - target_.slot_seq_len(s.slot_id) - 1;
+          const int w_cap = std::min({cohort.block_b, s.req.cfg.window_size, df_block_cap,
+                                      max_b_per_slot, std::max(1, rem_gen), std::max(1, rem_ctx)});
+          if (w_cap >= 2) {
+            slot_df_idx[static_cast<size_t>(idx_i)] = static_cast<int>(df_reqs.size());
+            BatchDraftRequest dr{};
+            dr.slot_id = s.slot_id;
+            dr.root_token = s.pending_root;
+            dr.verify_size = w_cap;
+            dr.temperature = (s.req.cfg.temperature > 0.0f) ? s.req.cfg.temperature : 0.0f;
+            dr.rng_seed = s.rng();
+            dr.max_draft_out = w_cap - 1;
+            adaptive_k_.note_draft_emitted(s.slot_id, dr.max_draft_out, w_cap);
+            df_reqs.push_back(dr);
+            c_reqs.push_back(dr);
+          }
+        }
+        if (!c_reqs.empty()) {
+          dflash_drafter_->propose_batch(c_reqs, c_outs, /*want_proposals=*/false);
+          df_outs.insert(df_outs.end(),
+                         std::make_move_iterator(c_outs.begin()),
+                         std::make_move_iterator(c_outs.end()));
         }
       }
       if (!df_reqs.empty()) {
-        const auto td0 = std::chrono::steady_clock::now();
-        dflash_drafter_->propose_batch(df_reqs, df_outs, /*want_proposals=*/false);
         dflash_ingest_pending_ = false;  // `propose_batch` runs in FIFO order after async tap ingest & syncs!
         const auto td1 = std::chrono::steady_clock::now();
         draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -1783,6 +1889,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       s.res.spec.total_accepted += static_cast<uint64_t>(em.accepted_count);
       s.res.spec.draft_ms += (eff_C > 0) ? (draft_ms / static_cast<double>(eff_C)) : 0.0;
       step_accepted_total += static_cast<uint64_t>(em.accepted_count);
+      if (run_dflash && slot_df_idx[static_cast<size_t>(i)] >= 0) {
+        (void)adaptive_k_.observe_commit(s.slot_id, em.accepted_count, std::nullopt, s.has_grammar);
+      }
 
       bool slot_done = false;
       bool slot_cancelled = false;
@@ -1841,6 +1950,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       metrics_.spec_accepted_total += step_accepted_total;
     }
     return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    return true;
   } catch (const std::exception& e) {
     const std::string emsg = e.what();
     for (int sid : dec_sids) {
@@ -1898,11 +2010,41 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
 
   auto handle = std::move(slot.handle);
   auto result = std::move(slot.res);
+  adaptive_k_.reset_slot(sid);
   slot = ActiveSlot{};
   slot.slot_id = sid;
   slot.phase = SlotPhase::Idle;
 
   if (handle) handle->finish(std::move(result));
+}
+
+void ContinuousBatchScheduler::handle_kv_invalidated(const std::string& error_msg) {
+  try {
+    ensure_dflash_ingest_synced();
+  } catch (...) {
+    dflash_ingest_pending_ = false;
+  }
+  for (int sid = 0; sid < max_slots_; ++sid) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (s.phase != SlotPhase::Idle) {
+      finish_slot(s, /*cancelled=*/false, error_msg);
+    }
+    slot_last_tokens_[static_cast<size_t>(sid)].clear();
+    slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+    if (dflash_drafter_) {
+      try {
+        dflash_drafter_->reset_slot_kv(sid);
+      } catch (...) {
+      }
+    }
+  }
+  if (companion_drafter_) {
+    try {
+      companion_drafter_->reset_kv();
+    } catch (...) {
+    }
+  }
+  publish_snapshots();
 }
 
 void ContinuousBatchScheduler::publish_snapshots() {
