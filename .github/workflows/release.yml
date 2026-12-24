@@ -86,9 +86,19 @@ jobs:
             cudaxceed-*-linux-x86_64-host.sha256
 
   build-cuda:
-    name: Build Unified Multi-Arch CUDA 12.9 Tarball (sm_70..sm_120a, Linux x86_64, glibc 2.35+)
+    name: Build CUDA 12.9 Tarball (${{ matrix.label }}, Linux x86_64, glibc 2.35+)
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suffix: cuda12.9-sm70-sm86
+            label: "Volta..Ampere sm_70..86"
+            archs: "70-real;75-real;80-real;86-real"
+          - suffix: cuda12.9-sm89-sm120a
+            label: "Ada..Blackwell sm_89..120a"
+            archs: "89-real;90a-real;120a-real"
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
@@ -107,17 +117,16 @@ jobs:
           apt-get install -y --no-install-recommends g++-13
           pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
-      - name: Configure & Build (Unified Multi-Arch sm_70..sm_120a, WERROR, Portable glibc 2.35)
+      - name: Configure & Build (${{ matrix.label }}, WERROR, Portable glibc 2.35)
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           cmake -S . -B build-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
-            -DCMAKE_CUDA_FLAGS="--compress-mode=size" \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
-            -DVX_CUDA_ARCH="70-real;75-real;80-real;86-real;89-real;90a-real;120a-real" \
+            -DVX_CUDA_ARCH="${{ matrix.archs }}" \
             -DVX_NVCC_THREADS=1 \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
@@ -126,7 +135,7 @@ jobs:
 
       - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
         run: |
-          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill; do
+          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill build-cuda/vx-tier; do
             test -x "$bin" || continue
             echo "=== Dynamic deps of $bin ==="
             ldd "$bin"
@@ -141,12 +150,12 @@ jobs:
             fi
           done
 
-      - name: Package Unified CUDA Tarball
+      - name: Package CUDA Tarball (${{ matrix.suffix }})
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
-          PKG="cudaxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-allarch"
+          PKG="cudaxceed-${SAFE_TAG}-linux-x86_64-${{ matrix.suffix }}"
           cmake --install build-cuda --prefix "${PWD}/dist/${PKG}"
           rm -rf build-cuda
           tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
@@ -159,13 +168,13 @@ jobs:
           fi
           sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
 
-      - name: Upload Unified CUDA Artifact
+      - name: Upload CUDA Artifact (${{ matrix.suffix }})
         uses: actions/upload-artifact@v4
         with:
-          name: release-cuda
+          name: release-${{ matrix.suffix }}
           path: |
-            cudaxceed-*-linux-x86_64-cuda12.9-allarch.tar.gz
-            cudaxceed-*-linux-x86_64-cuda12.9-allarch.sha256
+            cudaxceed-*-linux-x86_64-${{ matrix.suffix }}.tar.gz
+            cudaxceed-*-linux-x86_64-${{ matrix.suffix }}.sha256
 
   publish-release:
     name: Publish GitHub Release Assets
