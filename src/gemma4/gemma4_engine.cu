@@ -511,6 +511,7 @@ struct Gemma4Engine::Impl {
   bool cpu_hybrid = true;
   int cpu_threads = 1;
   bool det_mode = false;
+  bool fitq1_force_a16 = false;
   float embd_scale = 1.0f;
 
   std::vector<RankCtx> ranks;
@@ -557,19 +558,25 @@ struct Gemma4Engine::Impl {
                              R, m.nrows, m.ncols, ld_x, ld_y, add_to_y, cfg.exact_mode, det_mode, rc.stream);
       return;
     }
-    if (cfg.exact_mode) {
-      mistral5::fitq1::launch_m5_fitq1_rot_f32(
-          X, m.d_sign_in, R, m.ncols, m.fitq1_rot_in, false, 0.0f, rc.fitq1_scratch.x_rot_f32, rc.stream);
+    // FORMAT.md §9.2: matrices with rot_in == 1 (or meta.activation_route == "a16") MUST use A16 (FP32).
+    const bool use_a16 = cfg.exact_mode || fitq1_force_a16 || (m.fitq1_rot_in <= 1);
+    if (use_a16) {
+      const float* x_f32 = X;
+      if (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr) {
+        mistral5::fitq1::launch_m5_fitq1_rot_f32(
+            X, m.d_sign_in, R, m.ncols, m.fitq1_rot_in, false, 0.0f, rc.fitq1_scratch.x_rot_f32, rc.stream);
+        x_f32 = rc.fitq1_scratch.x_rot_f32;
+      }
       if (m.fitq1_plain8) {
         mistral5::fitq1::launch_m5_fitq1_plain8_linear(
             m.d_ptr, m.d_s_row, m.d_out_signs, m.fitq1_rot_out,
-            nullptr, nullptr, nullptr, rc.fitq1_scratch.x_rot_f32,
+            nullptr, nullptr, nullptr, x_f32,
             R, m.nrows, m.ncols, ld_y, add_to_y, true, det_mode, Y, rc.fitq1_scratch.y_tmp, rc.stream);
       } else {
         mistral5::fitq1::launch_m5_fitq1_packed_linear(
             m.fitq1_code, reinterpret_cast<const uint32_t*>(m.d_ptr), m.d_s_row, m.d_out_signs,
             m.fitq1_unit, m.fitq1_c256, m.fitq1_rot_out,
-            nullptr, nullptr, nullptr, rc.fitq1_scratch.x_rot_f32,
+            nullptr, nullptr, nullptr, x_f32,
             R, m.nrows, m.ncols, ld_y, add_to_y, true, det_mode, Y, rc.fitq1_scratch.y_tmp, rc.stream);
       }
     } else {
@@ -712,6 +719,7 @@ struct Gemma4Engine::Impl {
     const double t0 = now_ms();
     if (!hp.is_gemma4()) vx::fail("gemma4: Gemma4Engine requires general.architecture == 'gemma4'");
     det_mode = cfg.exact_mode || cfg.reproducible;
+    fitq1_force_a16 = mf.is_fitq() && mf.fitq() && (mf.fitq()->activation_route() == "a16");
     embd_scale = std::sqrt(static_cast<float>(hp.n_embd));
     if (cfg.exact_mode) cfg.kv_mode = KvMode::F32;
 
