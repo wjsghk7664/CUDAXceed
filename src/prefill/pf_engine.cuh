@@ -3200,7 +3200,7 @@ struct Prefiller::Impl {
           cells, D.n_expert, tpep != nullptr, fitq_t64_ok, vtq_direct_ok,
           pf_vtq_min_cells(I.n_model_layers, D));
       const bool fitq_cublas_moe = !skip_sparse_vtq && !use_hilo && !pf_repro_or_exact() && !dev_shared &&
-                                   !prefer_zerosync_t64 &&
+                                   !w.exp_tp && !prefer_zerosync_t64 &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_ampere_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                        w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
