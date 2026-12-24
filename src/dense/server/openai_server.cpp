@@ -3196,6 +3196,144 @@ std::string StopSequenceFilter::flush() {
   return out;
 }
 
+bool validate_openai_tool_strict_field(const JsonValue& tool_fn_obj, std::string& err_out) {
+  err_out.clear();
+  if (const JsonValue* sv = tool_fn_obj.find("strict"); sv && !sv->is_null() && !sv->is_bool()) {
+    err_out = "Each tool function 'strict' must be a boolean";
+    return false;
+  }
+  return true;
+}
+
+// Single-source-of-truth request policy for tool calling, constrained grammar scoping,
+// and DFlash-2 speculative decoding across `/v1/chat/completions` and canonical endpoints.
+//
+// Invariants (Issue #9):
+//   - Carrying `tools[]` with `tool_choice: "auto"` (or `"none"`) NEVER compiles an upfront
+//     request-level grammar, NEVER forces full-vocab logits D2H at `T=0`, NEVER zeroes
+//     `relax_r` / `relax_r_prose`, and NEVER disables DFlash-2 speculative decoding (`window_size`).
+//   - Constrained JSON Schema grammar is compiled ONLY when the prompt starts directly at a
+//     JSON schema output boundary (forced non-Muse tools, Muse `tool_choice=Named` with
+//     `enable_thinking=false`, or non-tool `response_format`), and even then keeps full
+//     grammar-guided DFlash-2 active (`window_size` preserved, `relax_r = 0.0f` lossless).
+void resolve_dense_chat_spec_policy(bool is_muse,
+                                    const std::vector<ChatMessage>& messages,
+                                    const std::vector<ToolDef>& tools,
+                                    ToolChoiceMode tool_choice,
+                                    std::string_view forced_tool_name,
+                                    std::string_view response_schema_json,
+                                    bool explicit_thinking,
+                                    bool requested_enable_thinking,
+                                    std::string_view reasoning_effort,
+                                    float temperature,
+                                    int default_spec_window,
+                                    float default_relax_r,
+                                    float default_relax_r_prose,
+                                    bool& out_tools_active,
+                                    bool& out_forced_tool,
+                                    bool& out_enable_thinking,
+                                    std::string& out_grammar_schema,
+                                    bool& out_constrained_tool_grammar,
+                                    int& out_spec_window,
+                                    float& out_relax_r,
+                                    float& out_relax_r_prose,
+                                    bool& out_greedy_needs_full_logits) {
+  out_tools_active = (!tools.empty() && tool_choice != ToolChoiceMode::None);
+  out_forced_tool = out_tools_active &&
+                    (tool_choice == ToolChoiceMode::Required || tool_choice == ToolChoiceMode::Named);
+
+  bool eff_explicit = explicit_thinking;
+  bool eff_thinking = requested_enable_thinking;
+  if (!eff_explicit && !reasoning_effort.empty() && reasoning_effort != "auto") {
+    eff_thinking = (reasoning_effort != "none" && reasoning_effort != "off");
+    eff_explicit = true;
+  }
+
+  if (!out_tools_active && !response_schema_json.empty()) {
+    eff_thinking = false;
+  } else if (out_forced_tool && !is_muse) {
+    eff_thinking = false;
+  } else if (is_muse && !eff_explicit) {
+    eff_thinking = out_tools_active ? true : should_use_muse_thinking_auto(messages, !response_schema_json.empty());
+  }
+  out_enable_thinking = eff_thinking;
+
+  out_grammar_schema.clear();
+  out_constrained_tool_grammar = false;
+  if (out_forced_tool && (!is_muse || (tool_choice == ToolChoiceMode::Named && !out_enable_thinking))) {
+    out_grammar_schema = build_constrained_tool_schema(tools, tool_choice, forced_tool_name);
+    out_constrained_tool_grammar = !out_grammar_schema.empty();
+  } else if (!out_tools_active && !response_schema_json.empty()) {
+    out_grammar_schema = std::string(response_schema_json);
+  }
+
+  const bool has_grammar = !out_grammar_schema.empty();
+  out_spec_window = std::max(1, default_spec_window);
+  out_relax_r = (temperature <= 0.0f && !has_grammar) ? default_relax_r : 0.0f;
+  out_relax_r_prose = (temperature <= 0.0f && !has_grammar) ? default_relax_r_prose : 0.0f;
+  out_greedy_needs_full_logits = has_grammar;
+}
+
+// Concise, parser-safe diagnostic suffix appended to `[REQ #...]` logs when speculation
+// is skipped or operating under notable constraints (tools, grammar, logprobs).
+std::string format_req_spec_diagnostic(int spec_window,
+                                       int max_tokens,
+                                       bool has_dflash,
+                                       int dflash_max_slots,
+                                       bool has_companion,
+                                       int max_slots,
+                                       bool uses_paged_kv,
+                                       bool want_logprobs,
+                                       bool has_grammar,
+                                       bool constrained_tool_grammar,
+                                       bool tools_active) {
+  if (spec_window < 2) return " | spec=off(window=1)";
+  if (max_tokens <= 1) return " | spec=off(max_tokens=1)";
+
+  const int eff_slots = std::max(1, max_slots);
+  const bool solo_fast_path = (eff_slots == 1 && !uses_paged_kv && !want_logprobs);
+  const bool dflash_batched_ok = has_dflash && (dflash_max_slots >= eff_slots);
+
+  if (has_dflash) {
+    if (dflash_batched_ok || solo_fast_path) {
+      if (has_grammar) {
+        return constrained_tool_grammar ? " | spec=on(tool_grammar)" : " | spec=on(grammar)";
+      }
+      if (want_logprobs) return " | spec=on(logprobs)";
+      if (tools_active) return " | spec=on(tools)";
+      return {};
+    }
+    if (dflash_max_slots < eff_slots) return " | spec=off(dflash_slots<max_slots)";
+    if (want_logprobs) return " | spec=off(logprobs)";
+    return " | spec=off(batched)";
+  }
+
+  if (has_companion) {
+    if (solo_fast_path) {
+      if (has_grammar) {
+        return constrained_tool_grammar ? " | spec=on(tool_grammar)" : " | spec=on(grammar)";
+      }
+      if (tools_active) return " | spec=on(tools)";
+      return {};
+    }
+    if (want_logprobs) return " | spec=off(logprobs)";
+    if (uses_paged_kv) return " | spec=off(paged_kv_no_dflash)";
+    return " | spec=off(batched_no_dflash)";
+  }
+
+  if (solo_fast_path) {
+    if (has_grammar) {
+      return constrained_tool_grammar ? " | spec=on(suffix,tool_grammar)" : " | spec=on(suffix,grammar)";
+    }
+    if (tools_active) return " | spec=on(suffix,tools)";
+    return {};
+  }
+  if (eff_slots == 1 && !uses_paged_kv && want_logprobs) {
+    return " | spec=off(logprobs)";
+  }
+  return " | spec=off(no_drafter)";
+}
+
 #if defined(AXD_HAVE_CUDA)
 
 namespace {
@@ -4809,6 +4947,8 @@ struct OpenAIServer::PreparedCanonicalPrompt {
   bool tools_active = false;
   bool forced_tool = false;
   bool enable_thinking = false;
+  bool constrained_tool_grammar = false;
+  std::string grammar_schema;
   MuseInitialChannel muse_init_chan = MuseInitialChannel::User;
   std::vector<int32_t> prompt_ids;
   std::vector<std::shared_ptr<const vision::VisionEncodeResult>> req_img_results;
@@ -4832,19 +4972,37 @@ bool OpenAIServer::prepare_canonical_prompt(ActiveRuntime& rt,
   out.fmt_opts.response_schema_json = creq.json_schema_str;
   out.fmt_opts.template_hint = target.spec().chat_template_hint;
 
-  out.tools_active = (!out.fmt_opts.tools.empty() && out.fmt_opts.tool_choice != ToolChoiceMode::None);
-  out.forced_tool = out.tools_active &&
-                    (out.fmt_opts.tool_choice == ToolChoiceMode::Required || out.fmt_opts.tool_choice == ToolChoiceMode::Named);
-  out.enable_thinking = creq.has_enable_thinking ? creq.enable_thinking : false;
-  if (!out.tools_active && !creq.json_schema_str.empty()) {
-    out.enable_thinking = false;
-  } else if (out.forced_tool && !out.is_muse) {
-    out.enable_thinking = false;
-  } else if (out.is_muse && !creq.has_enable_thinking) {
-    out.enable_thinking = out.tools_active ? true : should_use_muse_thinking_auto(creq.messages, !creq.json_schema_str.empty());
-  }
+  const std::string eff_reasoning_effort =
+      creq.reasoning_effort.empty() ? (out.is_muse ? "auto" : "") : creq.reasoning_effort;
+  int unused_spec_window = 0;
+  float unused_relax_r = 0.0f;
+  float unused_relax_r_prose = 0.0f;
+  bool unused_greedy_logits = false;
+  resolve_dense_chat_spec_policy(
+      out.is_muse,
+      creq.messages,
+      out.fmt_opts.tools,
+      out.fmt_opts.tool_choice,
+      out.fmt_opts.forced_tool_name,
+      creq.json_schema_str,
+      creq.has_enable_thinking,
+      creq.has_enable_thinking ? creq.enable_thinking : false,
+      eff_reasoning_effort,
+      creq.has_temperature ? creq.temperature : 0.7f,
+      (rt.owned->default_spec_window > 0) ? rt.owned->default_spec_window : cfg_.default_spec_window,
+      cfg_.default_relax_r,
+      cfg_.default_relax_r_prose,
+      out.tools_active,
+      out.forced_tool,
+      out.enable_thinking,
+      out.grammar_schema,
+      out.constrained_tool_grammar,
+      unused_spec_window,
+      unused_relax_r,
+      unused_relax_r_prose,
+      unused_greedy_logits);
   out.fmt_opts.enable_thinking = out.enable_thinking;
-  out.fmt_opts.reasoning_effort = creq.reasoning_effort.empty() ? (out.is_muse ? "auto" : "") : creq.reasoning_effort;
+  out.fmt_opts.reasoning_effort = eff_reasoning_effort;
 
   std::vector<int32_t> raw_prompt_ids;
   if (creq.raw_prompt) {
@@ -4928,14 +5086,8 @@ bool OpenAIServer::run_canonical_chat(
   const int max_tokens = std::min(creq.has_max_tokens ? creq.max_tokens : cfg_.resolve_default_max_tokens(rt.max_context()),
                                   avail_gen);
 
-  std::string grammar_schema;
-  bool constrained_tool_grammar = false;
-  if (forced_tool && (!is_muse || (fmt_opts.tool_choice == ToolChoiceMode::Named && !enable_thinking))) {
-    grammar_schema = build_constrained_tool_schema(fmt_opts.tools, fmt_opts.tool_choice, fmt_opts.forced_tool_name);
-    constrained_tool_grammar = !grammar_schema.empty();
-  } else if (!tools_active && !creq.json_schema_str.empty()) {
-    grammar_schema = creq.json_schema_str;
-  }
+  const std::string& grammar_schema = prep.grammar_schema;
+  const bool constrained_tool_grammar = prep.constrained_tool_grammar;
 
   std::unique_ptr<spec::JsonSchemaGrammar> grammar;
   if (!grammar_schema.empty()) {
@@ -6014,6 +6166,10 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
             if (!mv.is_object()) continue;
             const JsonValue* mfn = mv.find("function");
             const JsonValue* fobj = (mfn && mfn->is_object()) ? mfn : &mv;
+            std::string strict_err;
+            if (!validate_openai_tool_strict_field(*fobj, strict_err)) {
+              return send_json_error_impl(sock_handle, 400, "Bad Request", strict_err, keep_alive);
+            }
             ToolDef td;
             td.namespace_name = ns_name;
             td.name = fobj->find("name") ? fobj->find("name")->as_string("") : "";
@@ -6027,6 +6183,10 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       }
       const JsonValue* fn = tv.find("function");
       const JsonValue* fobj = (fn && fn->is_object()) ? fn : &tv;
+      std::string strict_err;
+      if (!validate_openai_tool_strict_field(*fobj, strict_err)) {
+        return send_json_error_impl(sock_handle, 400, "Bad Request", strict_err, keep_alive);
+      }
       ToolDef td;
       td.name = fobj->find("name") ? fobj->find("name")->as_string("") : "";
       if (td.name.empty()) {
@@ -6190,27 +6350,40 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
                                 keep_alive);
   }
 
-  const bool tools_active = (!fmt_opts.tools.empty() && fmt_opts.tool_choice != ToolChoiceMode::None);
-  const bool forced_tool = tools_active &&
-                           (fmt_opts.tool_choice == ToolChoiceMode::Required || fmt_opts.tool_choice == ToolChoiceMode::Named);
-  if (!tools_active && !schema_json.empty()) {
-    enable_thinking = false;
-    explicit_thinking = true;
-  } else if (forced_tool && !is_muse) {
-    enable_thinking = false;
-    explicit_thinking = true;
-  } else if (is_muse && !explicit_thinking) {
-    enable_thinking = tools_active ? true : should_use_muse_thinking_auto(messages, !schema_json.empty());
-  }
-
+  const int default_spec_w =
+      (rt.owned->default_spec_window > 0) ? rt.owned->default_spec_window : cfg_.default_spec_window;
+  bool tools_active = false;
+  bool forced_tool = false;
   std::string grammar_schema_to_compile;
   bool constrained_tool_grammar = false;
-  if (forced_tool && (!is_muse || (fmt_opts.tool_choice == ToolChoiceMode::Named && !enable_thinking))) {
-    grammar_schema_to_compile = build_constrained_tool_schema(fmt_opts.tools, fmt_opts.tool_choice, fmt_opts.forced_tool_name);
-    constrained_tool_grammar = !grammar_schema_to_compile.empty();
-  } else if (!tools_active && !schema_json.empty()) {
-    grammar_schema_to_compile = schema_json;
-  }
+  int req_spec_window = default_spec_w;
+  float req_relax_r = 0.0f;
+  float req_relax_r_prose = 0.0f;
+  bool req_greedy_needs_full_logits = false;
+  resolve_dense_chat_spec_policy(
+      is_muse,
+      messages,
+      fmt_opts.tools,
+      fmt_opts.tool_choice,
+      fmt_opts.forced_tool_name,
+      schema_json,
+      explicit_thinking,
+      enable_thinking,
+      reasoning_effort,
+      base_scfg.temperature,
+      default_spec_w,
+      cfg_.default_relax_r,
+      cfg_.default_relax_r_prose,
+      tools_active,
+      forced_tool,
+      enable_thinking,
+      grammar_schema_to_compile,
+      constrained_tool_grammar,
+      req_spec_window,
+      req_relax_r,
+      req_relax_r_prose,
+      req_greedy_needs_full_logits);
+  (void)req_greedy_needs_full_logits;
 
   fmt_opts.enable_thinking = enable_thinking;
   fmt_opts.reasoning_effort = reasoning_effort;
@@ -6475,9 +6648,9 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     breq.eos_id = tok.eos_id();
     breq.cfg = base_scfg;
     breq.cfg.seed = base_scfg.seed + static_cast<uint64_t>(ci);
-    breq.cfg.window_size = (rt.owned->default_spec_window > 0) ? rt.owned->default_spec_window : cfg_.default_spec_window;
-    breq.cfg.relax_r = (breq.cfg.temperature <= 0.0f && !grammar) ? cfg_.default_relax_r : 0.0f;
-    breq.cfg.relax_r_prose = (breq.cfg.temperature <= 0.0f && !grammar) ? cfg_.default_relax_r_prose : 0.0f;
+    breq.cfg.window_size = req_spec_window;
+    breq.cfg.relax_r = req_relax_r;
+    breq.cfg.relax_r_prose = req_relax_r_prose;
     breq.cfg.adaptive_relax = true;
     breq.cfg.extra_eos_ids = rt.extra_eos_ids;
     breq.cfg.grammar = grammar.get();
@@ -6677,7 +6850,20 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     return !client_disconnected.load();
   }
 
-  std::printf("[REQ #%llu] n=%d prompt=%d (reused=%d, prefill=%d in %.1f ms) | gen=%d tok in %.1f ms (%.2f tok/s, E[tau]=%.2f) | stream=%s%s%s\n",
+  const std::string spec_diag = format_req_spec_diagnostic(
+      req_spec_window,
+      max_tokens,
+      rt.dflash() != nullptr,
+      rt.dflash() ? rt.dflash()->max_slots() : 0,
+      rt.companion() != nullptr,
+      rt.target().max_slots(),
+      rt.target().uses_paged_kv(),
+      want_logprobs,
+      grammar != nullptr,
+      constrained_tool_grammar,
+      tools_active);
+
+  std::printf("[REQ #%llu] n=%d prompt=%d (reused=%d, prefill=%d in %.1f ms) | gen=%d tok in %.1f ms (%.2f tok/s, E[tau]=%.2f) | stream=%s%s%s%s\n",
               static_cast<unsigned long long>(req_num),
               n_choices,
               prompt_len,
@@ -6690,7 +6876,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
               res0.mean_tau(),
               stream ? "yes" : "no",
               grammar ? " | grammar" : "",
-              !choices[0]->acc_tool_calls.empty() ? " | tool_calls" : "");
+              !choices[0]->acc_tool_calls.empty() ? " | tool_calls" : "",
+              spec_diag.c_str());
 
   if (stream) {
     if (client_disconnected.load()) return false;

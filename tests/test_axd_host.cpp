@@ -49,6 +49,43 @@
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
 #include "server/protocol_adapters.h"
+
+namespace axd::server {
+bool validate_openai_tool_strict_field(const JsonValue& tool_fn_obj, std::string& err_out);
+void resolve_dense_chat_spec_policy(bool is_muse,
+                                    const std::vector<ChatMessage>& messages,
+                                    const std::vector<ToolDef>& tools,
+                                    ToolChoiceMode tool_choice,
+                                    std::string_view forced_tool_name,
+                                    std::string_view response_schema_json,
+                                    bool explicit_thinking,
+                                    bool requested_enable_thinking,
+                                    std::string_view reasoning_effort,
+                                    float temperature,
+                                    int default_spec_window,
+                                    float default_relax_r,
+                                    float default_relax_r_prose,
+                                    bool& out_tools_active,
+                                    bool& out_forced_tool,
+                                    bool& out_enable_thinking,
+                                    std::string& out_grammar_schema,
+                                    bool& out_constrained_tool_grammar,
+                                    int& out_spec_window,
+                                    float& out_relax_r,
+                                    float& out_relax_r_prose,
+                                    bool& out_greedy_needs_full_logits);
+std::string format_req_spec_diagnostic(int spec_window,
+                                       int max_tokens,
+                                       bool has_dflash,
+                                       int dflash_max_slots,
+                                       bool has_companion,
+                                       int max_slots,
+                                       bool uses_paged_kv,
+                                       bool want_logprobs,
+                                       bool has_grammar,
+                                       bool constrained_tool_grammar,
+                                       bool tools_active);
+}  // namespace axd::server
 #include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
@@ -3951,6 +3988,266 @@ void test_engram_adapter_vxeg_and_tree_gather() {
   std::printf(" [PASS] Post-Hoc Engram Adapter (VXEG0001 roundtrip, int64 hash parity, joint occupancy & DFlash tree gather)\n");
 }
 
+void test_issue9_tools_spec_policy_and_diagnostics() {
+  axd::server::ToolDef weather_tool;
+  weather_tool.name = "get_weather";
+  weather_tool.description = "Get weather for a city";
+  weather_tool.parameters = axd::server::JsonValue::parse(
+      R"({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false})");
+
+  axd::server::ToolDef time_tool;
+  time_tool.name = "get_time";
+  time_tool.description = "Get current time";
+  time_tool.parameters = axd::server::JsonValue::parse(
+      R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"],"additionalProperties":false})");
+
+  axd::server::ChatMessage user_msg;
+  user_msg.role = "user";
+  user_msg.content = "What is 1+1? Answer in one sentence.";
+  const std::vector<axd::server::ChatMessage> msgs = {user_msg};
+  const std::vector<axd::server::ToolDef> tools = {weather_tool, time_tool};
+
+  // 1) Issue #9 core repro: Muse + tools[] + tool_choice="auto" (thinking + user phases)
+  //    MUST keep grammar_schema empty, full spec_window=16, relax_r intact, and greedy full-logits OFF!
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = false;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Auto, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && !forced_tool && enable_thinking,
+               "Issue #9: Muse tools[] + tool_choice=auto keeps tools_active and thinking enabled");
+    AXD_EXPECT(grammar_schema.empty() && !constrained_tool_grammar && !greedy_needs_full_logits,
+               "Issue #9: Muse tools[] + tool_choice=auto compiles NO upfront blocking tool grammar and needs NO greedy full-vocab logits D2H");
+    AXD_EXPECT(spec_window == 16 && std::fabs(relax_r - 0.30f) < 1e-6f && std::fabs(relax_r_prose - 0.10f) < 1e-6f,
+               "Issue #9: Muse tools[] + tool_choice=auto preserves full DFlash-2 spec_window=16 and relax_r at T=0");
+  }
+
+  // 2) Non-Muse + tools[] + tool_choice="auto" at T=0.7 -> no upfront grammar, full spec_window, relax_r=0 (stochastic)
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = false;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/false, msgs, tools, axd::server::ToolChoiceMode::Auto, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "",
+        /*temperature=*/0.7f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && !forced_tool && grammar_schema.empty() && !constrained_tool_grammar &&
+                   spec_window == 16 && relax_r == 0.0f && relax_r_prose == 0.0f,
+               "Issue #9: Non-Muse tools[] + tool_choice=auto at T=0.7 keeps full spec_window=16 and relax_r=0");
+  }
+
+  // 3) tool_choice="none" -> tools_active=false, full spec_window & relax_r preserved; response_format still honored
+  {
+    bool tools_active = true, forced_tool = true, enable_thinking = true;
+    bool constrained_tool_grammar = true, greedy_needs_full_logits = true;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::None, "", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.25f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(!tools_active && !forced_tool && grammar_schema.empty() && !constrained_tool_grammar &&
+                   spec_window == 16 && std::fabs(relax_r - 0.25f) < 1e-6f && !greedy_needs_full_logits,
+               "Issue #9: tool_choice=none disables tools and keeps full DFlash-2 spec_window=16 + relax_r");
+
+    const std::string rf_schema = R"({"type":"object","properties":{"ans":{"type":"integer"}},"required":["ans"]})";
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::None, "", rf_schema,
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.25f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(!tools_active && !enable_thinking && grammar_schema == rf_schema && !constrained_tool_grammar &&
+                   spec_window == 16 && relax_r == 0.0f && relax_r_prose == 0.0f && greedy_needs_full_logits,
+               "Issue #9: tool_choice=none + response_format compiles schema with relax_r=0 and grammar-guided spec_window=16");
+  }
+
+  // 4) Forced tool_choice:
+  //    (a) Muse + Named + reasoning_effort="none" (canonical path!) -> enable_thinking=false, constrained grammar compiled,
+  //        relax_r=0, spec_window=16 (grammar-guided DFlash-2!).
+  //    (b) Muse + Named + reasoning_effort="auto" -> enable_thinking=true, unconstrained thinking with full DFlash-2!
+  //    (c) Non-Muse + Required -> enable_thinking=false, constrained union schema compiled, relax_r=0, spec_window=16.
+  {
+    bool tools_active = false, forced_tool = false, enable_thinking = true;
+    bool constrained_tool_grammar = false, greedy_needs_full_logits = false;
+    std::string grammar_schema;
+    int spec_window = 0;
+    float relax_r = -1.0f, relax_r_prose = -1.0f;
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Named, "get_weather", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "none",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && !enable_thinking && constrained_tool_grammar &&
+                   !grammar_schema.empty() && spec_window == 16 && relax_r == 0.0f &&
+                   relax_r_prose == 0.0f && greedy_needs_full_logits,
+               "Issue #9: Muse Named + reasoning_effort=none compiles constrained tool grammar with relax_r=0 & spec_window=16");
+
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/true, msgs, tools, axd::server::ToolChoiceMode::Named, "get_weather", "",
+        /*explicit_thinking=*/false, /*requested_enable_thinking=*/false, "auto",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && enable_thinking && !constrained_tool_grammar &&
+                   grammar_schema.empty() && spec_window == 16 && std::fabs(relax_r - 0.30f) < 1e-6f &&
+                   !greedy_needs_full_logits,
+               "Issue #9: Muse Named + thinking keeps thinking phase unconstrained with full DFlash-2");
+
+    axd::server::resolve_dense_chat_spec_policy(
+        /*is_muse=*/false, msgs, tools, axd::server::ToolChoiceMode::Required, "", "",
+        /*explicit_thinking=*/true, /*requested_enable_thinking=*/true, "",
+        /*temperature=*/0.0f, /*default_spec_window=*/16, /*default_relax_r=*/0.30f, /*default_relax_r_prose=*/0.10f,
+        tools_active, forced_tool, enable_thinking, grammar_schema, constrained_tool_grammar,
+        spec_window, relax_r, relax_r_prose, greedy_needs_full_logits);
+    AXD_EXPECT(tools_active && forced_tool && !enable_thinking && constrained_tool_grammar &&
+                   !grammar_schema.empty() && spec_window == 16 && relax_r == 0.0f && greedy_needs_full_logits,
+               "Issue #9: Non-Muse Required compiles union tool grammar with relax_r=0 & grammar-guided spec_window=16");
+  }
+
+  // 5) Tool `strict` field validation (accepts bool/null/absent; rejects non-boolean)
+  {
+    std::string serr;
+    const auto fn_strict_true = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":true})");
+    const auto fn_strict_false = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":false})");
+    const auto fn_strict_null = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":null})");
+    const auto fn_strict_absent = axd::server::JsonValue::parse(R"({"name":"get_weather"})");
+    const auto fn_strict_bad = axd::server::JsonValue::parse(R"({"name":"get_weather","strict":"yes"})");
+    AXD_EXPECT(axd::server::validate_openai_tool_strict_field(fn_strict_true, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_false, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_null, serr) &&
+                   axd::server::validate_openai_tool_strict_field(fn_strict_absent, serr),
+               "Issue #9: validate_openai_tool_strict_field accepts bool, null, and absent");
+    AXD_EXPECT(!axd::server::validate_openai_tool_strict_field(fn_strict_bad, serr) && !serr.empty(),
+               "Issue #9: validate_openai_tool_strict_field rejects non-boolean strict value");
+  }
+
+  // 6) Multi-token speculative batch transition (BodySelf -> BodyTool -> second BodyTool) + BodyTool schema enforcement
+  {
+    axd::tok::VocabConfig vc;
+    vc.model = "gpt2";
+    vc.tokens = {
+        "<|eot|>", "<|start|>", "<|eom|>", "<|message|>",
+        "assistant", " to=self", " to=get_weather", " to=get_time",
+        "Checking weather...",
+        "<atem:function_calls>", "<atem:invoke name=\"get_weather\">",
+        "<atem:parameter name=\"city\">Seoul</atem:parameter>", "</atem:invoke>", "</atem:function_calls>",
+        "<atem:invoke name=\"get_time\">", "<atem:parameter name=\"tz\">UTC</atem:parameter>",
+        "{", "\"city\"", ":", "\"Seoul\"", ",", "\"days\"", "3", "}", "\"bad\""
+    };
+    vc.types.assign(vc.tokens.size(), 1);
+    vc.types[0] = 3; vc.types[1] = 3; vc.types[2] = 3; vc.types[3] = 3;
+    vc.bos_id = -1;
+    vc.eos_id = 0;
+    vc.add_bos = false;
+    axd::tok::Tokenizer tok(vc);
+
+    // Simulate one multi-token DFlash-2 accepted round crossing Header -> BodySelf -> BodyTool #1 -> BodyTool #2
+    // under parallel_tool_calls=false: callback MUST halt immediately at tool #1 completion!
+    axd::server::MuseOutputStreamParser parser(
+        tok, /*start=*/1, /*eom=*/2, /*msg=*/3, axd::server::MuseInitialChannel::Header, "",
+        tools, /*tools_enabled=*/true, axd::server::ToolChoiceMode::Auto, "", /*parallel_tool_calls=*/false);
+    const std::vector<int32_t> spec_round = {
+        5, 3, 8,                       // to=self<|message|>Checking weather...
+        2, 1, 4, 6, 3,                 // <|eom|><|start|>assistant to=get_weather<|message|>
+        9, 10, 11, 12, 13, 2,          // <atem:function_calls>...get_weather...</atem:function_calls><|eom|>
+        1, 4, 7, 3, 9, 14, 15, 12, 13  // trailing speculative lookahead for get_time (MUST NOT emit!)
+    };
+    std::string reasoning, content;
+    std::vector<axd::server::ToolCall> emitted_tcs;
+    size_t halted_idx = spec_round.size();
+    for (size_t k = 0; k < spec_round.size(); ++k) {
+      axd::server::MuseParsedChunk ch;
+      parser.push_token(spec_round[k], ch);
+      reasoning += ch.reasoning_delta;
+      content += ch.content_delta;
+      emitted_tcs.insert(emitted_tcs.end(), ch.tool_calls.begin(), ch.tool_calls.end());
+      if (!emitted_tcs.empty()) {
+        halted_idx = k;
+        break;  // mirrors OpenAIServer on_token returning false under parallel_tool_calls=false
+      }
+    }
+    AXD_EXPECT(halted_idx == 13 && emitted_tcs.size() == 1 && emitted_tcs[0].name == "get_weather" &&
+                   reasoning == "Checking weather..." && content.empty(),
+               "Issue #9: Multi-token speculative round transitioning BodySelf->BodyTool emits exact tool #1 and halts before speculative tool #2");
+
+    // Forced Named JSON BodyTool grammar enforcement: first JSON argument token and every subsequent token
+    // MUST obey the compiled tool parameters schema (invalid type token rejected, valid chain accepted).
+    const std::string forced_schema =
+        axd::server::build_constrained_tool_schema(tools, axd::server::ToolChoiceMode::Named, "get_weather");
+    auto trie = axd::spec::VocabByteTrie::build(tok);
+    axd::spec::JsonSchemaGrammar tool_gram(forced_schema, trie, {0});
+    auto gs = tool_gram.start_state();
+    AXD_EXPECT(!tool_gram.is_token_allowed(gs, 9) && tool_gram.is_token_allowed(gs, 16),
+               "Issue #9: Active BodyTool JsonSchemaGrammar rejects non-JSON `<atem:function_calls>` and requires `{` at token 0");
+    // Advance valid prefix: {"city":"Seoul","days":
+    for (int32_t tid : {16, 17, 18, 19, 20, 21, 18}) {
+      AXD_EXPECT(tool_gram.is_token_allowed(gs, tid), "Issue #9: Active BodyTool grammar allows valid schema prefix token");
+      gs = tool_gram.advance(gs, tid);
+    }
+    AXD_EXPECT(!tool_gram.is_token_allowed(gs, 24) && tool_gram.is_token_allowed(gs, 22),
+               "Issue #9: Active BodyTool grammar rejects string `\"bad\"` for integer `days` and allows `3`");
+    gs = tool_gram.advance(gs, 22);
+    gs = tool_gram.advance(gs, 23);
+    AXD_EXPECT(tool_gram.can_end(gs) && tool_gram.is_token_allowed(gs, 0),
+               "Issue #9: Active BodyTool grammar completes cleanly on `}` and allows `<|eot|>`");
+  }
+
+  // 7) [REQ #...] diagnostic spec tag formatting matrix
+  {
+    using axd::server::format_req_spec_diagnostic;
+    // Normal DFlash without tools/grammar -> empty suffix (zero noise for existing parsers)
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, false, false, false).empty(),
+               "Issue #9 diag: normal DFlash request produces empty spec suffix");
+    // Issue #9 repro: DFlash + max_slots=2 + tools_active + tool_choice=auto -> spec=on(tools)
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, false, false, true) == " | spec=on(tools)",
+               "Issue #9 diag: DFlash + tools_active logs spec=on(tools)");
+    // DFlash + constrained tool grammar / response_format grammar / logprobs
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, true, true, true) == " | spec=on(tool_grammar)",
+               "Issue #9 diag: DFlash + forced tool grammar logs spec=on(tool_grammar)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, false, true, false, false) == " | spec=on(grammar)",
+               "Issue #9 diag: DFlash + response_format grammar logs spec=on(grammar)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 2, false, 2, true, true, false, false, false) == " | spec=on(logprobs)",
+               "Issue #9 diag: DFlash + logprobs logs spec=on(logprobs)");
+    // Skip reasons
+    AXD_EXPECT(format_req_spec_diagnostic(1, 64, true, 2, false, 2, true, false, false, false, true) == " | spec=off(window=1)",
+               "Issue #9 diag: window=1 logs spec=off(window=1)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 1, true, 2, false, 2, true, false, false, false, true) == " | spec=off(max_tokens=1)",
+               "Issue #9 diag: max_tokens=1 logs spec=off(max_tokens=1)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, true, 1, false, 2, true, false, false, false, true) == " | spec=off(dflash_slots<max_slots)",
+               "Issue #9 diag: dflash_slots<max_slots logs spec=off(dflash_slots<max_slots)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 1, false, true, false, false, false) == " | spec=off(logprobs)",
+               "Issue #9 diag: companion-only + logprobs logs spec=off(logprobs)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 1, true, false, false, false, false) == " | spec=off(paged_kv_no_dflash)",
+               "Issue #9 diag: companion-only + paged_kv logs spec=off(paged_kv_no_dflash)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, true, 2, false, false, false, false, false) == " | spec=off(batched_no_dflash)",
+               "Issue #9 diag: companion-only + max_slots>1 logs spec=off(batched_no_dflash)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 1, false, true, false, false, false) == " | spec=off(logprobs)",
+               "Issue #9 diag: suffix-only + logprobs logs spec=off(logprobs)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 2, true, false, false, false, false) == " | spec=off(no_drafter)",
+               "Issue #9 diag: no drafter in batched mode logs spec=off(no_drafter)");
+    AXD_EXPECT(format_req_spec_diagnostic(16, 64, false, 0, false, 1, false, false, false, false, true) == " | spec=on(suffix,tools)",
+               "Issue #9 diag: solo suffix + tools_active logs spec=on(suffix,tools)");
+  }
+
+  std::printf(" [PASS] Issue #9 Tool-Calling DFlash-2 Policy, Multi-Token BodyTool Transition & Spec Diagnostics\n");
+}
+
 }  // namespace
 
 int main() {
@@ -3976,6 +4273,7 @@ int main() {
     test_v070_commercial_features();
     test_v040_usability_suite();
     test_engram_adapter_vxeg_and_tree_gather();
+    test_issue9_tools_spec_policy_and_diagnostics();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();
