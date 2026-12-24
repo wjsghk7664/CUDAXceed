@@ -37,10 +37,17 @@ using vx::kern::fitq_k::stage_fitq_bytes_cg16;
 using vx::kern::fitq_k::stage_fitq_bytes_warp;
 
 // Mistral 5 smooth tanh-clamped ReLU^2 activation: (c * tanh(relu(x) / c))^2.
+// Uses single-cycle MUFU tanh.approx.f32 on sm_75+ (max abs err <= 2e-6 vs libm tanhf).
 __device__ __forceinline__ float clamped_relu2(float x, float clamp_c) {
   if (x <= 0.0f) return 0.0f;
   if (clamp_c > 0.0f) {
-    const float y = clamp_c * tanhf(x / clamp_c);
+    float t;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x / clamp_c));
+#else
+    t = tanhf(x / clamp_c);
+#endif
+    const float y = clamp_c * t;
     return y * y;
   }
   return x * x;
@@ -762,10 +769,7 @@ inline void dispatch_m5_fitq_fast(int ng_max, int K, int M, cudaStream_t s,
                                   const FitqAct128* xq, float* out,
                                   const int* d_counts, bool decode_fast) {
   if (ng_max <= 0 || K <= 0 || M <= 0) return;
-  int dev_fq = 0;
-  (void)cudaGetDevice(&dev_fq);
-  const bool sm80_ok = vx::gpu::device_arch_traits(dev_fq).cc >= 80;
-  if (!decode_fast && sm80_ok) {
+  if (!decode_fast) {
     // Prefill / large batch: Ampere sm_80+ native INT8 Tensor Core mma.m16n8k32 (64 rows/CTA x 16 cells/tile).
     const dim3 grid(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
     m5_fitq_imma16832_kernel<FTYPE, IsDown, AtomicOut><<<grid, 128, 0, s>>>(

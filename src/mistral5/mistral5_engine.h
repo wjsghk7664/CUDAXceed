@@ -18,6 +18,7 @@
 
 #include "core/error.h"
 #include "core/kv_mode.h"
+#include "vision/vision_types.h"
 
 namespace vx::gguf {
 class ModelFiles;
@@ -330,10 +331,12 @@ class Mistral5Engine {
 
   // Chunked prefill for one slot (appending after slot's committed position).
   // Optional `cancel_fn` is polled between prefill chunks to abort cleanly on client disconnect.
+  // Optional `vision_spans` overrides input token embeddings for multimodal vision spans.
   void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                std::vector<float>* logits_out, int32_t* argmax_out = nullptr,
                bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr,
-               const std::function<bool()>& cancel_fn = {});
+               const std::function<bool()>& cancel_fn = {},
+               const std::vector<vision::VisionSpan>* vision_spans = nullptr);
 
   // Last-token L2-normalized post-final-RMSNorm embedding [n_embd].
   void embed(const std::vector<int32_t>& tokens, std::vector<float>& out);
@@ -387,5 +390,12 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 // Synthetic Ampere Mistral 5 kernel verification (called by `vx gpu-kcheck --synthetic`).
 int run_synthetic_kcheck(int dev);
+
+// Fast persistent-pool AVX2/F16C host-pinned AllReduce helpers (in-place into bufs[0]).
+void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
+void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
+
+// Single-GPU simulated-4-rank loopback synthetic kernel check for Mistral 5 fused LL8/LL16 RowBar collectives.
+int run_m5_synthetic_kcheck(int device);
 
 }  // namespace vx::mistral5
