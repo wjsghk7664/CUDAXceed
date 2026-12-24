@@ -1279,10 +1279,21 @@ int cmd_quantize(int argc, char** argv) {
                                  reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
                                  n_blks, out_buf.data(), &last_sqnr);
         } else {
+          float src_scale2 = 1.0f;
+          if (p.src->type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
+            if (const auto* s2_ti = mf.tensor(p.src->name + ".scale2")) {
+              if (s2_ti->n_elems >= 1) {
+                std::vector<float> s2_vals(static_cast<size_t>(s2_ti->n_elems));
+                vx::quant::dequant_row(s2_ti->type, mf.tensor_data(*s2_ti),
+                                       static_cast<int>(s2_ti->n_elems), s2_vals.data());
+                src_scale2 = s2_vals[0];
+              }
+            }
+          }
           f32_buf.resize(static_cast<size_t>(rn) * ncols);
           for (int r = 0; r < rn; ++r) {
-            vx::quant::dequant_row(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
-                                   ncols, f32_buf.data() + static_cast<size_t>(r) * ncols);
+            vx::quant::dequant_row_scaled(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
+                                          ncols, src_scale2, f32_buf.data() + static_cast<size_t>(r) * ncols);
           }
           rc = dst_is_vtq
                    ? vtq128_encode_f32(dev, static_cast<int>(p.dst_type),

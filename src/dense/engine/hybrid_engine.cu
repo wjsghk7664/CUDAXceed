@@ -266,6 +266,14 @@ static __global__ void __launch_bounds__(256) k_commit_kv_all_layers(
   }
 }
 
+static __global__ void __launch_bounds__(256) k_scale_f32_inplace(
+    float* __restrict__ d_x, int total, float scale) {
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx < total) {
+    d_x[idx] *= scale;
+  }
+}
+
 template <int KV_FMT>
 static __global__ void __launch_bounds__(256) k_commit_kv_batch_all_layers(
     const LayerKvCommitDesc* __restrict__ layers,
@@ -2259,7 +2267,7 @@ struct GgufEngineImpl {
       float* dst = dst_base + static_cast<size_t>(m) * spec.n_embd;
       vx::quant::dequant_row_scaled(embd_type, h_token_embd.data() + static_cast<size_t>(tid) * embd_rb,
                                     spec.n_embd, embd_scale2, dst);
-      if (spec.embd_scale != 1.0f) {
+      if (!spec.has_embed_norm && spec.embd_scale != 1.0f) {
         for (int i = 0; i < spec.n_embd; ++i) dst[i] *= spec.embd_scale;
       }
     }
@@ -2275,19 +2283,24 @@ struct GgufEngineImpl {
   void run_embedding_gpu_ops(int M, bool gpu_vtq_deq, float* d_x_override = nullptr) {
     float* x_dst = d_x_override ? d_x_override : d_x;
     if (gpu_vtq_deq) {
+      const float pre_sc = spec.has_embed_norm ? 1.0f : spec.embd_scale;
       if (is_vtq_type(embd_type)) {
         (void)kern::vtq_gpu::launch_dequant_vtq_rows_f32(
-            compute_stream, embd_type, d_embd_raw_stage, M, spec.n_embd, spec.embd_scale, x_dst);
+            compute_stream, embd_type, d_embd_raw_stage, M, spec.n_embd, pre_sc, x_dst);
       } else {
         (void)kern::gpu::launch_dequant_fitq_rows_f32(
-            compute_stream, embd_type, d_embd_raw_stage, embd_rb, M, spec.n_embd, spec.embd_scale, x_dst);
+            compute_stream, embd_type, d_embd_raw_stage, embd_rb, M, spec.n_embd, pre_sc, x_dst);
       }
     }
     if (spec.has_embed_norm) {
-      // MuseGlimmerTextNormedEmbedding: weightless RMSNorm on input embeddings (`eps = rms_eps`).
+      // MuseGlimmerTextNormedEmbedding: weightless RMSNorm on input embeddings (`eps = rms_eps`), then optional `embd_scale`.
       kern::gpu::k_rmsnorm_rows<<<M, 256, 0, compute_stream>>>(
           x_dst, spec.n_embd, nullptr, spec.n_embd, spec.rms_eps, /*add_unit_offset=*/false,
           x_dst, spec.n_embd);
+      if (spec.embd_scale != 1.0f) {
+        const int tot = M * spec.n_embd;
+        k_scale_f32_inplace<<<(tot + 255) / 256, 256, 0, compute_stream>>>(x_dst, tot, spec.embd_scale);
+      }
     }
   }
 
@@ -3750,6 +3763,9 @@ struct GgufEngineImpl {
           csl.rb_gate = rt.rb_gate;
           csl.rb_up = rt.rb_up;
           csl.rb_down = rt.rb_down_cpu;
+          csl.gate_scale2 = rt.gate_scale2;
+          csl.up_scale2 = rt.up_scale2;
+          csl.down_scale2 = rt.down_scale2;
           if (!rt.h_b_ffn_gate.empty()) csl.b_gate = rt.h_b_ffn_gate.data() + rt.n_vram + rt.n_dma;
           if (!rt.h_b_ffn_up.empty()) csl.b_up = rt.h_b_ffn_up.data() + rt.n_vram + rt.n_dma;
           csl.stripes = rt.cpu_stripes.data();
