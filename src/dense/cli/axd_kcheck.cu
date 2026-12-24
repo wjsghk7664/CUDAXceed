@@ -3477,6 +3477,63 @@ int run_gpu_kcheck(int device) {
         if (!ok_vf8 && cu_ok) ++failures;
         std::printf(" [%s] Ada VTQ_T3P5->E4M3/128 Full-Rate FP8 Prefill (M=%d, N=%d, K=%d): launched=%d, cos=%.6f, relL2=%.2e\n",
                     ok_vf8 ? "PASS" : "FAIL", vM, aN, aK, launched_vf8 ? 1 : 0, st_vf8.cos, st_vf8.rel_l2);
+
+        // 3b) Verify fused GeGLU + 2xR_64 -> AdaPair E4M3/128 pre-quantization directly into d_scratch!
+        {
+          const int pqM = std::max(vM, vx::arch::ada::plan_vtq_fp8_min_m(ada_tel, ada_env));
+          std::vector<float> vg_f32(static_cast<size_t>(pqM) * aK), vu_f32(static_cast<size_t>(pqM) * aK), vh_f32(static_cast<size_t>(pqM) * aK);
+          for (size_t i = 0; i < vg_f32.size(); ++i) {
+            const float g = std::sin(0.019f * static_cast<float>(i + 5)) * 1.1f;
+            const float u = std::cos(0.023f * static_cast<float>(i + 11)) * 0.9f;
+            vg_f32[i] = g;
+            vu_f32[i] = u;
+            const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+            vh_f32[i] = 0.5f * g * (1.0f + std::tanh(inner)) * u;
+          }
+          float *d_vg = nullptr, *d_vu = nullptr, *d_vh = nullptr;
+          float *d_pq_xrot = nullptr, *d_pq_yex = nullptr, *d_pq_yf8 = nullptr;
+          bool g_ok = cu_ok;
+          g_ok &= ada_ck(cudaMalloc(&d_vg, vg_f32.size() * sizeof(float)), "malloc d_vg");
+          g_ok &= ada_ck(cudaMalloc(&d_vu, vu_f32.size() * sizeof(float)), "malloc d_vu");
+          g_ok &= ada_ck(cudaMalloc(&d_vh, vh_f32.size() * sizeof(float)), "malloc d_vh");
+          g_ok &= ada_ck(cudaMalloc(&d_pq_xrot, vh_f32.size() * sizeof(float)), "malloc d_pq_xrot");
+          g_ok &= ada_ck(cudaMalloc(&d_pq_yex, static_cast<size_t>(pqM) * aN * sizeof(float)), "malloc d_pq_yex");
+          g_ok &= ada_ck(cudaMalloc(&d_pq_yf8, static_cast<size_t>(pqM) * aN * sizeof(float)), "malloc d_pq_yf8");
+          std::vector<float> hpq_ex(static_cast<size_t>(pqM) * aN, 0.0f), hpq_f8(static_cast<size_t>(pqM) * aN, 0.0f);
+          bool launched_pq = false;
+          if (g_ok) {
+            g_ok &= ada_ck(cudaMemcpy(d_vg, vg_f32.data(), vg_f32.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy d_vg");
+            g_ok &= ada_ck(cudaMemcpy(d_vu, vu_f32.data(), vu_f32.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy d_vu");
+            g_ok &= ada_ck(cudaMemcpy(d_vh, vh_f32.data(), vh_f32.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy d_vh");
+            kern::gpu::launch_quantize_fitq_act(nullptr, d_vh, aK, pqM, aK, nullptr, d_pq_xrot, nullptr, nullptr, /*vtq_r64=*/true);
+            vx::arch::ada::k_adapair_exact_fp32_gemv<vx::quant::vtq::kVTQ_T3P5, kern::gpu::OutSeg4><<<(aN + 7) / 8, 256>>>(
+                d_wada, aN, aK, d_pq_xrot, pqM, kern::gpu::OutSeg4::single(d_pq_yex, aN, aN), false);
+            const bool can_pq = vx::arch::ada::can_ada_vtq_fp8_pre_quant_a(aN, aK, pqM, vsc_bytes, device, nullptr);
+            vx::arch::ada::launch_ada_glu_rot128_quantize_adapair_e4m3_128_sm89(
+                nullptr, d_vg, d_vu, pqM, aK, /*is_geglu=*/true, d_vsc);
+            launched_pq = can_pq && vx::arch::ada::launch_ada_vtq_fp8_prefill_sm89<vx::quant::vtq::kVTQ_T3P5>(
+                nullptr, d_wada, aN, aK, nullptr, pqM,
+                kern::gpu::OutSeg4::single(d_pq_yf8, aN, aN), false, d_vsc, vsc_bytes, ada_tel, ada_env,
+                /*pre_quant_a=*/true);
+            g_ok &= ada_ck(cudaGetLastError(), "vtq fp8 pre_quant_a launch");
+            g_ok &= ada_ck(cudaDeviceSynchronize(), "vtq fp8 pre_quant_a sync");
+            if (g_ok) {
+              g_ok &= ada_ck(cudaMemcpy(hpq_ex.data(), d_pq_yex, hpq_ex.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h vyex pq");
+              g_ok &= ada_ck(cudaMemcpy(hpq_f8.data(), d_pq_yf8, hpq_f8.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h vyf8 pq");
+            }
+          }
+          const auto st_pq = eval_vec_match(hpq_ex, hpq_f8);
+          const bool ok_pq = g_ok && launched_pq && vec_match_ok(st_pq, 0.997, 0.08);
+          if (!ok_pq && g_ok) ++failures;
+          std::printf(" [%s] Ada Fused GeGLU+Rot128->AdaPair E4M3 Prefill (VTQ_T3P5, M=%d, N=%d, K=%d): launched=%d, cos=%.6f, relL2=%.2e\n",
+                      ok_pq ? "PASS" : "FAIL", pqM, aN, aK, launched_pq ? 1 : 0, st_pq.cos, st_pq.rel_l2);
+          if (d_vg) (void)cudaFree(d_vg);
+          if (d_vu) (void)cudaFree(d_vu);
+          if (d_vh) (void)cudaFree(d_vh);
+          if (d_pq_xrot) (void)cudaFree(d_pq_xrot);
+          if (d_pq_yex) (void)cudaFree(d_pq_yex);
+          if (d_pq_yf8) (void)cudaFree(d_pq_yf8);
+        }
         if (d_wada) (void)cudaFree(d_wada);
         if (d_vx) (void)cudaFree(d_vx);
         if (d_vxrot) (void)cudaFree(d_vxrot);

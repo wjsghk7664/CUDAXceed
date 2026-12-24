@@ -7953,16 +7953,17 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
                                       int M, const OutSeg4& out_segs, bool accumulate,
                                       bool exact_fp32, bool allow_tc, bool force_wmma_fp16,
                                       void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                      bool is_qp = false, bool allow_adapair = true) {
+                                      bool is_qp = false, bool allow_adapair = true,
+                                      bool pre_quant_ada_fp8 = false) {
   if (N <= 0 || M <= 0) return;
   if (allow_adapair && is_qp && !force_wmma_fp16 && vx::arch::ada::device_uses_adapair_s8(-1, stream)) {
-    if ((exact_fp32 || d_xq == nullptr || (!allow_tc && M > 1)) && d_x_rot != nullptr) {
+    if ((exact_fp32 || (!pre_quant_ada_fp8 && d_xq == nullptr) || (!allow_tc && M > 1)) && d_x_rot != nullptr) {
       const int grid = (N + 7) / 8;
       vx::arch::ada::k_adapair_exact_fp32_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(
           d_w, N, K, d_x_rot, M, out_segs, accumulate);
       return;
     }
-    if (d_xq != nullptr) {
+    if (d_xq != nullptr || pre_quant_ada_fp8) {
       if (M >= 128 && d_w_unpack_scratch != nullptr) {
         drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
       }
@@ -7970,7 +7971,7 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
       vx::arch::ada::launch_adapair_s8_linear_sm89<VTYPE, OutSeg4>(
           stream, d_w, N, K, reinterpret_cast<const vx::arch::ada::AdapairAct128*>(d_xq), M,
           out_segs, accumulate, sc.d_ws, sc.d_cnt, sc.max_splits, sc.max_rows, sc.ws_elems,
-          d_w_unpack_scratch, unpack_scratch_bytes, sc.max_tiles);
+          d_w_unpack_scratch, unpack_scratch_bytes, sc.max_tiles, pre_quant_ada_fp8);
       return;
     }
   }
@@ -8257,7 +8258,8 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                         void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
                                         bool is_sp, bool prefer_two_term = false,
                                         bool pre_quant_nvfp4 = false,
-                                        bool force_wmma_fp16 = false) {
+                                        bool force_wmma_fp16 = false,
+                                        bool pre_quant_ada_fp8 = false) {
   if (N <= 0 || M <= 0) return;
   if (exact_fp32 || !allow_tc || (K & 63) != 0) {
     const int grid = (N + 7) / 8;
@@ -8286,7 +8288,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
       drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
       if (vx::arch::ada::launch_ada_nvfp4_fp8_gemm(
               stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
-              d_w_unpack_scratch, unpack_scratch_bytes, is_sp)) {
+              d_w_unpack_scratch, unpack_scratch_bytes, is_sp, pre_quant_ada_fp8)) {
         return;
       }
     }
@@ -8356,9 +8358,23 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     const int max_s_tc = (sms >= 100) ? 8 : 16;
     if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch(stream);
-      if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+      if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_64 <= sc.max_tiles) {
+#if defined(CX_ARCH_PACK_ADA)
+        const auto& ada_env_tc = vx::arch::ada::cached_ada_env_config();
+        const auto ada_tel_tc = vx::arch::ada::query_ada_telemetry(dev, stream);
+        if (ada_env_tc.enable_ada_pack != vx::arch::ada::AdaTriState::Off && ada_tel_tc.is_ada_exact()) {
+          S = vx::arch::ada::plan_adaptive_split_k(
+              N, K, 1, 64, 1, 64, ada_tel_tc,
+              std::min({sc.max_splits, max_s_tc, nb_split}),
+              (K >= 16384) ? 6 : 5);
+        } else {
+          S = std::min({sc.max_splits, max_s_tc, nb_split,
+                        std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+        }
+#else
         S = std::min({sc.max_splits, max_s_tc, nb_split,
                       std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
+#endif
         sc_max_toks = sc.max_toks;
         d_ws = sc.d_ws;
         d_cnt = sc.d_cnt;
@@ -8613,13 +8629,13 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                           bool fitq_sp = false, bool prefer_two_term = false,
                                           bool pre_quant_nvfp4 = false, bool allow_adapair = true,
-                                          bool allow_imma4 = false) {
+                                          bool allow_imma4 = false, bool pre_quant_ada_fp8 = false) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4) &&
-      (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4)) {
+      (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4 || pre_quant_ada_fp8)) {
     dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
                                 exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
-                                prefer_two_term, pre_quant_nvfp4, force_wmma_fp16);
+                                prefer_two_term, pre_quant_nvfp4, force_wmma_fp16, pre_quant_ada_fp8);
     return;
   }
   if (type == static_cast<uint32_t>(vx::GgmlType::MXFP8) ||
@@ -8662,27 +8678,27 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
     switch (type) {
       case vx::quant::vtq::kVTQ_T2:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair, pre_quant_ada_fp8);
         return;
       case vx::quant::vtq::kVTQ_T2P5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2P5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair, pre_quant_ada_fp8);
         return;
       case vx::quant::vtq::kVTQ_T3:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair, pre_quant_ada_fp8);
         return;
       case vx::quant::vtq::kVTQ_T3P5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3P5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair, pre_quant_ada_fp8);
         return;
       case vx::quant::vtq::kVTQ_T4:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T4>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair, pre_quant_ada_fp8);
         return;
       case vx::quant::vtq::kVTQ_T5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair, pre_quant_ada_fp8);
         return;
       default:
         break;

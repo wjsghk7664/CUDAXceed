@@ -163,10 +163,40 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   float* mm = y_mapped ? (y_mapped + static_cast<size_t>(m) * ldm) : nullptr;
   __half* hm = y_f16 ? (y_f16 + static_cast<size_t>(m) * D) : nullptr;
 
+  const bool vec4 = ((D & 3) == 0) && ((ldx & 3) == 0) &&
+                    (!ym || (ldy & 3) == 0) && (!mm || (ldm & 3) == 0);
+  const int D4 = D >> 2;
+  const bool reg_cache = vec4 && (D4 <= 2048);
+  float4 x_reg[8];
   float sq = 0.0f;
-  for (int i = tid; i < D; i += 256) {
-    const float v = xm[i];
-    sq += v * v;
+  if (reg_cache) {
+    const float4* x4 = reinterpret_cast<const float4*>(xm);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int i = tid + (k << 8);
+      if (i < D4) {
+        const float4 v = __ldg(x4 + i);
+        x_reg[k] = v;
+        sq = __fmaf_rn(v.x, v.x, sq);
+        sq = __fmaf_rn(v.y, v.y, sq);
+        sq = __fmaf_rn(v.z, v.z, sq);
+        sq = __fmaf_rn(v.w, v.w, sq);
+      }
+    }
+  } else if (vec4) {
+    const float4* x4 = reinterpret_cast<const float4*>(xm);
+    for (int i = tid; i < D4; i += 256) {
+      const float4 v = __ldg(x4 + i);
+      sq = __fmaf_rn(v.x, v.x, sq);
+      sq = __fmaf_rn(v.y, v.y, sq);
+      sq = __fmaf_rn(v.z, v.z, sq);
+      sq = __fmaf_rn(v.w, v.w, sq);
+    }
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      const float v = xm[i];
+      sq = __fmaf_rn(v, v, sq);
+    }
   }
   sq = warp_reduce_sum(sq);
   if (lane == 0) warp_sums[warp] = sq;
@@ -180,16 +210,77 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   __syncthreads();
 
   const float inv_rms = s_bcast;
-  for (int i = tid; i < D; i += 256) {
-    float scale = inv_rms;
-    if (w) {
-      const float wi = w[i];
-      scale *= (add_unit_offset ? (1.0f + wi) : wi);
+  if (reg_cache) {
+    const float4* w4 = w ? reinterpret_cast<const float4*>(w) : nullptr;
+    float4* y4 = ym ? reinterpret_cast<float4*>(ym) : nullptr;
+    float4* m4 = mm ? reinterpret_cast<float4*>(mm) : nullptr;
+    uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int i = tid + (k << 8);
+      if (i < D4) {
+        const float4 v = x_reg[k];
+        float4 o;
+        if (w4) {
+          const float4 wv = __ldg(w4 + i);
+          const float s0 = inv_rms * (add_unit_offset ? (1.0f + wv.x) : wv.x);
+          const float s1 = inv_rms * (add_unit_offset ? (1.0f + wv.y) : wv.y);
+          const float s2 = inv_rms * (add_unit_offset ? (1.0f + wv.z) : wv.z);
+          const float s3 = inv_rms * (add_unit_offset ? (1.0f + wv.w) : wv.w);
+          o = make_float4(v.x * s0, v.y * s1, v.z * s2, v.w * s3);
+        } else {
+          o = make_float4(v.x * inv_rms, v.y * inv_rms, v.z * inv_rms, v.w * inv_rms);
+        }
+        if (y4) y4[i] = o;
+        if (m4) m4[i] = o;
+        if (h4) {
+          const __half2 h01 = __floats2half2_rn(o.x, o.y);
+          const __half2 h23 = __floats2half2_rn(o.z, o.w);
+          h4[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                             *reinterpret_cast<const uint32_t*>(&h23));
+        }
+      }
     }
-    const float out_v = xm[i] * scale;
-    if (ym) ym[i] = out_v;
-    if (mm) mm[i] = out_v;
-    if (hm) hm[i] = __float2half_rn(out_v);
+  } else if (vec4) {
+    const float4* x4 = reinterpret_cast<const float4*>(xm);
+    const float4* w4 = w ? reinterpret_cast<const float4*>(w) : nullptr;
+    float4* y4 = ym ? reinterpret_cast<float4*>(ym) : nullptr;
+    float4* m4 = mm ? reinterpret_cast<float4*>(mm) : nullptr;
+    uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
+    for (int i = tid; i < D4; i += 256) {
+      const float4 v = __ldg(x4 + i);
+      float4 o;
+      if (w4) {
+        const float4 wv = __ldg(w4 + i);
+        const float s0 = inv_rms * (add_unit_offset ? (1.0f + wv.x) : wv.x);
+        const float s1 = inv_rms * (add_unit_offset ? (1.0f + wv.y) : wv.y);
+        const float s2 = inv_rms * (add_unit_offset ? (1.0f + wv.z) : wv.z);
+        const float s3 = inv_rms * (add_unit_offset ? (1.0f + wv.w) : wv.w);
+        o = make_float4(v.x * s0, v.y * s1, v.z * s2, v.w * s3);
+      } else {
+        o = make_float4(v.x * inv_rms, v.y * inv_rms, v.z * inv_rms, v.w * inv_rms);
+      }
+      if (y4) y4[i] = o;
+      if (m4) m4[i] = o;
+      if (h4) {
+        const __half2 h01 = __floats2half2_rn(o.x, o.y);
+        const __half2 h23 = __floats2half2_rn(o.z, o.w);
+        h4[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                           *reinterpret_cast<const uint32_t*>(&h23));
+      }
+    }
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      float scale = inv_rms;
+      if (w) {
+        const float wi = w[i];
+        scale *= (add_unit_offset ? (1.0f + wi) : wi);
+      }
+      const float out_v = xm[i] * scale;
+      if (ym) ym[i] = out_v;
+      if (mm) mm[i] = out_v;
+      if (hm) hm[i] = __float2half_rn(out_v);
+    }
   }
 }
 
@@ -7514,6 +7605,57 @@ static __global__ void __launch_bounds__(256) k_glu_activate(
   }
 }
 
+static __global__ void __launch_bounds__(256) k_glu_activate_vec4(
+    const float* gate,
+    const float* __restrict__ up,
+    int n_vec4, bool is_geglu,
+    float* out,
+    __half* __restrict__ out_f16 = nullptr) {
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx < n_vec4) {
+    const float4 g = reinterpret_cast<const float4*>(gate)[idx];
+    const float4 u = __ldg(reinterpret_cast<const float4*>(up) + idx);
+    float4 h;
+    if (is_geglu) {
+      h.x = dev_gelu_tanh(g.x) * u.x;
+      h.y = dev_gelu_tanh(g.y) * u.y;
+      h.z = dev_gelu_tanh(g.z) * u.z;
+      h.w = dev_gelu_tanh(g.w) * u.w;
+    } else {
+      h.x = dev_silu(g.x) * u.x;
+      h.y = dev_silu(g.y) * u.y;
+      h.z = dev_silu(g.z) * u.z;
+      h.w = dev_silu(g.w) * u.w;
+    }
+    if (out) reinterpret_cast<float4*>(out)[idx] = h;
+    if (out_f16) {
+      const __half2 h01 = __floats2half2_rn(h.x, h.y);
+      const __half2 h23 = __floats2half2_rn(h.z, h.w);
+      reinterpret_cast<uint2*>(out_f16)[idx] = make_uint2(
+          *reinterpret_cast<const uint32_t*>(&h01),
+          *reinterpret_cast<const uint32_t*>(&h23));
+    }
+  }
+}
+
+inline void launch_glu_activate(cudaStream_t stream,
+                                const float* gate, const float* up,
+                                int total_elems, bool is_geglu,
+                                float* out, __half* out_f16 = nullptr) {
+  if (total_elems <= 0) return;
+  const bool aligned4 = ((total_elems & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u) &&
+                        (!out || (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) &&
+                        (!out_f16 || (reinterpret_cast<uintptr_t>(out_f16) & 7u) == 0u);
+  if (aligned4) {
+    const int n4 = total_elems >> 2;
+    k_glu_activate_vec4<<<(n4 + 255) / 256, 256, 0, stream>>>(gate, up, n4, is_geglu, out, out_f16);
+  } else {
+    k_glu_activate<<<(total_elems + 255) / 256, 256, 0, stream>>>(gate, up, total_elems, is_geglu, out, out_f16);
+  }
+}
+
 // Non-gated 2-layer MLP elementwise activation (`act_mode`: 0=GELU, 1=SiLU, 2=ReLU).
 static __global__ void __launch_bounds__(256) k_mlp_activate_nongated(
     const float* in, int total_elems, int act_mode, float* out) {
@@ -7547,6 +7689,46 @@ static __global__ void __launch_bounds__(256) k_sigmoid_gate_mul_inplace(
     const float v = attn_out[idx] * (1.0f / (1.0f + expf(-g)));
     attn_out[idx] = v;
     if (out_f16) out_f16[idx] = __float2half_rn(v);
+  }
+}
+
+static __global__ void __launch_bounds__(256) k_sigmoid_gate_mul_inplace_vec4(
+    float* __restrict__ attn_out,
+    const float* __restrict__ gate,
+    int n_vec4,
+    __half* __restrict__ out_f16 = nullptr) {
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx < n_vec4) {
+    float4 a = reinterpret_cast<const float4*>(attn_out)[idx];
+    const float4 g = __ldg(reinterpret_cast<const float4*>(gate) + idx);
+    a.x *= 1.0f / (1.0f + expf(-g.x));
+    a.y *= 1.0f / (1.0f + expf(-g.y));
+    a.z *= 1.0f / (1.0f + expf(-g.z));
+    a.w *= 1.0f / (1.0f + expf(-g.w));
+    reinterpret_cast<float4*>(attn_out)[idx] = a;
+    if (out_f16) {
+      const __half2 h01 = __floats2half2_rn(a.x, a.y);
+      const __half2 h23 = __floats2half2_rn(a.z, a.w);
+      reinterpret_cast<uint2*>(out_f16)[idx] = make_uint2(
+          *reinterpret_cast<const uint32_t*>(&h01),
+          *reinterpret_cast<const uint32_t*>(&h23));
+    }
+  }
+}
+
+inline void launch_sigmoid_gate_mul_inplace(cudaStream_t stream,
+                                            float* attn_out, const float* gate,
+                                            int total_elems, __half* out_f16 = nullptr) {
+  if (total_elems <= 0) return;
+  const bool aligned4 = ((total_elems & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(attn_out) & 15u) == 0u) &&
+                        ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
+                        (!out_f16 || (reinterpret_cast<uintptr_t>(out_f16) & 7u) == 0u);
+  if (aligned4) {
+    const int n4 = total_elems >> 2;
+    k_sigmoid_gate_mul_inplace_vec4<<<(n4 + 255) / 256, 256, 0, stream>>>(attn_out, gate, n4, out_f16);
+  } else {
+    k_sigmoid_gate_mul_inplace<<<(total_elems + 255) / 256, 256, 0, stream>>>(attn_out, gate, total_elems, out_f16);
   }
 }
 
@@ -7676,12 +7858,33 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_rmsnorm_f16(
   const bool vec4 = ((D & 3) == 0) && ((ldr & 3) == 0) && ((lds & 3) == 0) &&
                     (!cpu_m || (ldc & 3) == 0) && (!ym || (ldy & 3) == 0);
   const int D4 = D >> 2;
+  const bool reg_cache = vec4 && (D4 <= 2048);
+  float4 reg[8];
 
   // Pass 1 (only when post_norm_w != nullptr): compute post-norm inv_rms of (sub_gpu + sub_cpu).
   float post_inv_rms = 1.0f;
   if (post_norm_w) {
     float sq_post = 0.0f;
-    if (vec4) {
+    if (reg_cache) {
+      const float4* g4 = reinterpret_cast<const float4*>(gpu_m);
+      const float4* c4 = cpu_m ? reinterpret_cast<const float4*>(cpu_m) : nullptr;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int i = tid + (k << 8);
+        if (i < D4) {
+          float4 v = g4[i];
+          if (c4) {
+            const float4 cv = c4[i];
+            v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+          }
+          reg[k] = v;
+          sq_post = __fmaf_rn(v.x, v.x, sq_post);
+          sq_post = __fmaf_rn(v.y, v.y, sq_post);
+          sq_post = __fmaf_rn(v.z, v.z, sq_post);
+          sq_post = __fmaf_rn(v.w, v.w, sq_post);
+        }
+      }
+    } else if (vec4) {
       const float4* g4 = reinterpret_cast<const float4*>(gpu_m);
       const float4* c4 = cpu_m ? reinterpret_cast<const float4*>(cpu_m) : nullptr;
       for (int i = tid; i < D4; i += 256) {
@@ -7715,7 +7918,62 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_rmsnorm_f16(
 
   // Pass 2: update residual in-place AND accumulate sq_next for next RMSNorm in the same pass!
   float sq_next = 0.0f;
-  if (vec4) {
+  if (reg_cache) {
+    float4* r4 = reinterpret_cast<float4*>(res_m);
+    const float4* g4 = reinterpret_cast<const float4*>(gpu_m);
+    const float4* c4 = cpu_m ? reinterpret_cast<const float4*>(cpu_m) : nullptr;
+    if (post_norm_w) {
+      const float4* pw4 = reinterpret_cast<const float4*>(post_norm_w);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int i = tid + (k << 8);
+        if (i < D4) {
+          const float4 v = reg[k];
+          const float4 pw = __ldg(pw4 + i);
+          const float4 rv = r4[i];
+          const float nw0 = norm_add_unit ? (1.0f + pw.x) : pw.x;
+          const float nw1 = norm_add_unit ? (1.0f + pw.y) : pw.y;
+          const float nw2 = norm_add_unit ? (1.0f + pw.z) : pw.z;
+          const float nw3 = norm_add_unit ? (1.0f + pw.w) : pw.w;
+          float4 rn;
+          rn.x = (rv.x + v.x * (post_inv_rms * nw0)) * l_scale;
+          rn.y = (rv.y + v.y * (post_inv_rms * nw1)) * l_scale;
+          rn.z = (rv.z + v.z * (post_inv_rms * nw2)) * l_scale;
+          rn.w = (rv.w + v.w * (post_inv_rms * nw3)) * l_scale;
+          r4[i] = rn;
+          reg[k] = rn;
+          sq_next = __fmaf_rn(rn.x, rn.x, sq_next);
+          sq_next = __fmaf_rn(rn.y, rn.y, sq_next);
+          sq_next = __fmaf_rn(rn.z, rn.z, sq_next);
+          sq_next = __fmaf_rn(rn.w, rn.w, sq_next);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int i = tid + (k << 8);
+        if (i < D4) {
+          float4 v = g4[i];
+          if (c4) {
+            const float4 cv = c4[i];
+            v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+          }
+          const float4 rv = r4[i];
+          float4 rn;
+          rn.x = (rv.x + v.x) * l_scale;
+          rn.y = (rv.y + v.y) * l_scale;
+          rn.z = (rv.z + v.z) * l_scale;
+          rn.w = (rv.w + v.w) * l_scale;
+          r4[i] = rn;
+          reg[k] = rn;
+          sq_next = __fmaf_rn(rn.x, rn.x, sq_next);
+          sq_next = __fmaf_rn(rn.y, rn.y, sq_next);
+          sq_next = __fmaf_rn(rn.z, rn.z, sq_next);
+          sq_next = __fmaf_rn(rn.w, rn.w, sq_next);
+        }
+      }
+    }
+  } else if (vec4) {
     float4* r4 = reinterpret_cast<float4*>(res_m);
     const float4* g4 = reinterpret_cast<const float4*>(gpu_m);
     const float4* c4 = cpu_m ? reinterpret_cast<const float4*>(cpu_m) : nullptr;
@@ -7790,9 +8048,42 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_rmsnorm_f16(
   }
   __syncthreads();
 
-  // Pass 3: read L1-hot updated residual, apply next RMSNorm, and emit FP32 + fused FP16!
+  // Pass 3: apply next RMSNorm from register cache (zero global re-read!) and emit FP32 + fused FP16!
   const float next_inv_rms = s_bcast;
-  if (vec4) {
+  if (reg_cache) {
+    const float4* nw4 = next_norm_w ? reinterpret_cast<const float4*>(next_norm_w) : nullptr;
+    float4* y4 = ym ? reinterpret_cast<float4*>(ym) : nullptr;
+    uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const int i = tid + (k << 8);
+      if (i < D4) {
+        const float4 rv = reg[k];
+        float4 ov;
+        if (nw4) {
+          const float4 nw = __ldg(nw4 + i);
+          ov.x = rv.x * (next_inv_rms * (norm_add_unit ? (1.0f + nw.x) : nw.x));
+          ov.y = rv.y * (next_inv_rms * (norm_add_unit ? (1.0f + nw.y) : nw.y));
+          ov.z = rv.z * (next_inv_rms * (norm_add_unit ? (1.0f + nw.z) : nw.z));
+          ov.w = rv.w * (next_inv_rms * (norm_add_unit ? (1.0f + nw.w) : nw.w));
+        } else {
+          ov.x = rv.x * next_inv_rms;
+          ov.y = rv.y * next_inv_rms;
+          ov.z = rv.z * next_inv_rms;
+          ov.w = rv.w * next_inv_rms;
+        }
+        if (y4) y4[i] = ov;
+        if (h4) {
+          const __half2 h01 = __floats2half2_rn(ov.x, ov.y);
+          const __half2 h23 = __floats2half2_rn(ov.z, ov.w);
+          uint2 u;
+          u.x = *reinterpret_cast<const uint32_t*>(&h01);
+          u.y = *reinterpret_cast<const uint32_t*>(&h23);
+          h4[i] = u;
+        }
+      }
+    }
+  } else if (vec4) {
     const float4* r4 = reinterpret_cast<const float4*>(res_m);
     const float4* nw4 = next_norm_w ? reinterpret_cast<const float4*>(next_norm_w) : nullptr;
     float4* y4 = ym ? reinterpret_cast<float4*>(ym) : nullptr;
