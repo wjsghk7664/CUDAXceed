@@ -1,10 +1,32 @@
 #!/usr/bin/env python3
 """Self-test for scripts/export_fork.py (verifies lean Dense export + MoE profile export)."""
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+def assert_exported_include_closure(dest: Path, cx_root: Path) -> None:
+    """Verify every project-local #include in an exported lean Dense tree resolves inside dest."""
+    inc_re = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.M)
+    dest_dirs = [dest / "src", dest / "third_party"]
+    cx_dirs = [cx_root / "src" / "dense", cx_root / "src", cx_root / "third_party"]
+    missing: list[str] = []
+    for root_dir in (dest / "src", dest / "tests"):
+        for f in sorted(root_dir.rglob("*")):
+            if not f.is_file() or f.suffix.lower() not in {".h", ".hpp", ".cuh", ".cpp", ".cu", ".c", ".inl"}:
+                continue
+            txt = f.read_text(encoding="utf-8", errors="ignore")
+            for kind, target in inc_re.findall(txt):
+                cand_dirs = [f.parent] + dest_dirs if kind == '"' else dest_dirs + [f.parent]
+                if any((d / target).is_file() for d in cand_dirs):
+                    continue
+                # Only fail if this header exists inside CUDAXceed (i.e., not a system/CUDA header)
+                if any((d / target).is_file() for d in cx_dirs):
+                    missing.append(f"{f.relative_to(dest).as_posix()} -> {kind}{target}")
+    assert not missing, f"Missing transitive project headers in {dest.name}: {missing}"
 
 
 def main() -> int:
@@ -33,6 +55,7 @@ def main() -> int:
         assert not (dst_vxd / "src" / "gemma4").exists()
         files_vxd = [p for p in dst_vxd.rglob("*") if p.is_file()]
         assert 100 <= len(files_vxd) <= 220, f"Unexpected lean dense file count: {len(files_vxd)}"
+        assert_exported_include_closure(dst_vxd, root)
 
         # 2. Test AdaXceed-Dense lean export
         dst_adx = out_root / "AdaXceed-Dense"

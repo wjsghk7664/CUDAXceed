@@ -199,6 +199,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/ada/adapair_s8_imma_sm89.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
+    "core/cuda_arch_compat.h",
     "core/error.h",
     "core/ggml_types.cpp",
     "core/ggml_types.h",
@@ -215,6 +216,7 @@ DENSE_SHARED_SRC_FILES = [
     "gguf/gguf.h",
     "gpu/arch_policy.cuh",
     "gpu/device_ctx.cuh",
+    "kern/expert_lane_layout.h",
     "multi/peer_link_policy.h",
     "platform/platform.h",
     "platform/platform_common.cpp",
@@ -229,12 +231,18 @@ DENSE_SHARED_SRC_FILES = [
     "quant/dequant.h",
     "quant/fitq.h",
     "quant/ggml_tables.h",
+    "quant/nl3.h",
+    "quant/nl4.h",
     "quant/nvfp4.h",
     "quant/nvfp4_bxd.h",
     "quant/vtq.h",
 ]
 
 DENSE_SHARED_THIRD_PARTY_FILES = [
+    "nlohmann/json.hpp",
+    "nlohmann/json_fwd.hpp",
+    "nlohmann/LICENSE",
+    "nlohmann/SOURCE.txt",
     "stb/stb_image.h",
 ]
 
