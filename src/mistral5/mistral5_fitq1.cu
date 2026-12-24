@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1156,7 +1157,7 @@ __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
       v2 = hi ? (p2 - v2) : (v2 + p2);
       v3 = hi ? (p3 - v3) : (v3 + p3);
     }
-    const float inv_s = rsqrtf(static_cast<float>(rot_out));
+    const float inv_s = __fdiv_rn(1.0f, sqrtf(static_cast<float>(rot_out)));
     v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
   }
 
@@ -3107,7 +3108,7 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
             v2 = hi ? (p2 - v2) : (v2 + p2);
             v3 = hi ? (p3 - v3) : (v3 + p3);
           }
-          const float inv_s = rsqrtf(static_cast<float>(rot_out));
+          const float inv_s = __fdiv_rn(1.0f, sqrtf(static_cast<float>(rot_out)));
           v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
         }
         if (rot_out > 1 && out_signs) {
@@ -3397,7 +3398,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_moe_imma_128x128_kernel(
             v2 = hi ? (p2 - v2) : (v2 + p2);
             v3 = hi ? (p3 - v3) : (v3 + p3);
           }
-          const float inv_s = rsqrtf(static_cast<float>(rot_out));
+          const float inv_s = __fdiv_rn(1.0f, sqrtf(static_cast<float>(rot_out)));
           v0 *= inv_s; v1 *= inv_s; v2 *= inv_s; v3 *= inv_s;
         }
         if (rot_out > 1 && out_signs) {
@@ -3685,6 +3686,19 @@ void launch_m5_fitq1_inv_rot_out(const float* y_tilde, const uint32_t* out_signs
       y_tilde, out_signs, R, M, ld_in, ld_out, rot_out, add_to_y, y_out);
 }
 
+inline bool fitq1_device_sm80_ok() {
+  static std::atomic<int8_t> cached[16]{};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev >= 16) return vx::gpu::device_arch_traits(dev).cc >= 80;
+  int8_t v = cached[dev].load(std::memory_order_relaxed);
+  if (v == 0) {
+    v = (vx::gpu::device_arch_traits(dev).cc >= 80) ? 2 : 1;
+    cached[dev].store(v, std::memory_order_relaxed);
+  }
+  return v == 2;
+}
+
 void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const uint16_t* s_row,
                                    const uint32_t* out_signs, float unit, int32_t /*c256*/, int rot_out,
                                    const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
@@ -3699,7 +3713,7 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
   const int raw_ld = (need_rot_out && add_to_y) ? M : ld_y;
   const bool raw_add = (!need_rot_out) && add_to_y;
 
-  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0);
   const int gx_tile = (M + 63) >> 6;
   const int tr_n = (M + 15) >> 4;
   const bool use_ks8 = (tr_n < 288);
@@ -3764,7 +3778,7 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   // Coalesced 128-bit uint4 1-pass dp4a<1/4/8/12> saturates HBM bandwidth (~290+ GB/s on sm_86,
   // ~1.6+ TB/s on sm_80) for all R<=12 verify/decode windows without uncoalesced 4B row-strided loads.
   // Switch to Ampere INT8 Tensor Core IMMA at R>=13 where compute begins to overtake HBM bandwidth.
-  const bool use_imma = !exact_mode && !det_mode && (R >= 13) && ((K & 31) == 0) && ((M & 15) == 0);
+  const bool use_imma = fitq1_device_sm80_ok() && !exact_mode && !det_mode && (R >= 13) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -3814,9 +3828,7 @@ void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
-  int dev_p8 = 0;
-  (void)cudaGetDevice(&dev_p8);
-  const bool sm80_ok = vx::gpu::device_arch_traits(dev_p8).cc >= 80;
+  const bool sm80_ok = fitq1_device_sm80_ok();
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 13) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
@@ -3877,9 +3889,7 @@ void launch_m5_fitq1_packed_linear_split2(uint8_t code, const uint32_t* streams,
                                           float* y1, int ld_y1, float* y2, int ld_y2,
                                           bool exact_mode, bool det_mode, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
-  int dev_pk = 0;
-  (void)cudaGetDevice(&dev_pk);
-  const bool sm80_ok = vx::gpu::device_arch_traits(dev_pk).cc >= 80;
+  const bool sm80_ok = fitq1_device_sm80_ok();
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0);
   const int gx_tile = (M + 63) >> 6;
   const int tr_n = (M + 15) >> 4;
@@ -4050,9 +4060,7 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             const float* z_rot_f32,
                             float* h_out, cudaStream_t s, const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
-  int dev_moe = 0;
-  (void)cudaGetDevice(&dev_moe);
-  const bool sm80_ok = vx::gpu::device_arch_traits(dev_moe).cc >= 80;
+  const bool sm80_ok = fitq1_device_sm80_ok();
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(z_i8) & 15u) == 0u)) {
@@ -4105,9 +4113,7 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               float* cell_tmp, float* z_out, cudaStream_t s,
                               const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
-  int dev_moe = 0;
-  (void)cudaGetDevice(&dev_moe);
-  const bool sm80_ok = vx::gpu::device_arch_traits(dev_moe).cc >= 80;
+  const bool sm80_ok = fitq1_device_sm80_ok();
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(h_i8) & 15u) == 0u)) {

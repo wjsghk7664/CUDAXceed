@@ -1047,34 +1047,40 @@ int run_gpu_kcheck(int device) {
       vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
           dw_am, dsr_am, nullptr, 1, dx_am, dxs_am, dxu_am, nullptr,
           R_am, V_am, K_am, V_am, false, false, false, dy_am, nullptr, nullptr);
+      const bool sm80_ok_am = vx::gpu::device_arch_traits(device).cc >= 80;
       const bool ran_imma_am = vx::dense_fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
           dw_am, dsr_am, dx_am, dxs_am, dxu_am, R_am, V_am, 0, K_am,
           dblk_v, dblk_i, dmax_v, darg_am, nullptr);
       (void)cudaDeviceSynchronize();
 
-      std::vector<float> hy_am(static_cast<size_t>(R_am) * V_am);
-      std::vector<int32_t> harg_am(static_cast<size_t>(R_am));
-      std::vector<float> hmax_am(static_cast<size_t>(R_am));
-      (void)cudaMemcpy(hy_am.data(), dy_am, hy_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
-      (void)cudaMemcpy(harg_am.data(), darg_am, harg_am.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-      (void)cudaMemcpy(hmax_am.data(), dmax_v, hmax_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      if (!sm80_ok_am && !ran_imma_am) {
+        std::printf(" [SKIP] FITQ 1.0 Batched Plain8 IMMA Fused LM-Argmax (requires sm_80+; cc=%d uses fallback)\n",
+                    vx::gpu::device_arch_traits(device).cc);
+      } else {
+        std::vector<float> hy_am(static_cast<size_t>(R_am) * V_am);
+        std::vector<int32_t> harg_am(static_cast<size_t>(R_am));
+        std::vector<float> hmax_am(static_cast<size_t>(R_am));
+        (void)cudaMemcpy(hy_am.data(), dy_am, hy_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(harg_am.data(), darg_am, harg_am.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hmax_am.data(), dmax_v, hmax_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
-      int am_mm = 0;
-      float am_vdiff = 0.0f;
-      for (int r = 0; r < R_am; ++r) {
-        int32_t best_id = 0;
-        float best_v = -1e38f;
-        for (int v = 0; v < V_am; ++v) {
-          const float val = hy_am[static_cast<size_t>(r) * V_am + v];
-          if (val > best_v) { best_v = val; best_id = v; }
+        int am_mm = 0;
+        float am_vdiff = 0.0f;
+        for (int r = 0; r < R_am; ++r) {
+          int32_t best_id = 0;
+          float best_v = -1e38f;
+          for (int v = 0; v < V_am; ++v) {
+            const float val = hy_am[static_cast<size_t>(r) * V_am + v];
+            if (val > best_v) { best_v = val; best_id = v; }
+          }
+          if (harg_am[static_cast<size_t>(r)] != best_id) ++am_mm;
+          am_vdiff = std::max(am_vdiff, std::fabs(hmax_am[static_cast<size_t>(r)] - best_v));
         }
-        if (harg_am[static_cast<size_t>(r)] != best_id) ++am_mm;
-        am_vdiff = std::max(am_vdiff, std::fabs(hmax_am[static_cast<size_t>(r)] - best_v));
+        const bool ok_imma_am = ran_imma_am && (am_mm == 0) && (am_vdiff == 0.0f);
+        if (!ok_imma_am) ++failures;
+        std::printf(" [%s] FITQ 1.0 Batched Plain8 IMMA Fused LM-Argmax (R=%d, V=%d, K=%d): id_mm=%d/%d, val_diff=%.1e\n",
+                    ok_imma_am ? "PASS" : "FAIL", R_am, V_am, K_am, am_mm, R_am, am_vdiff);
       }
-      const bool ok_imma_am = ran_imma_am && (am_mm == 0) && (am_vdiff == 0.0f);
-      if (!ok_imma_am) ++failures;
-      std::printf(" [%s] FITQ 1.0 Batched Plain8 IMMA Fused LM-Argmax (R=%d, V=%d, K=%d): id_mm=%d/%d, val_diff=%.1e\n",
-                  ok_imma_am ? "PASS" : "FAIL", R_am, V_am, K_am, am_mm, R_am, am_vdiff);
 
       (void)cudaFree(dw_am); (void)cudaFree(dsr_am); (void)cudaFree(dx_am);
       (void)cudaFree(dxs_am); (void)cudaFree(dxu_am); (void)cudaFree(dy_am);
