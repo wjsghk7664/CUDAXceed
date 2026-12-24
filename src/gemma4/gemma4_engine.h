@@ -134,7 +134,8 @@ class Gemma4Engine {
   bool dflash_propose_and_verify_ds(int slot, int32_t root_token, int n_draft, int root_pos,
                                     const spec::ds::Params& param,
                                     std::vector<int32_t>& out_chain_toks,
-                                    int& out_n_accept_drafts, int32_t& out_bonus);
+                                    int& out_n_accept_drafts, int32_t& out_bonus,
+                                    const std::function<bool(int32_t, std::vector<uint32_t>&)>& grammar_step_fn = {});
 
   // Speculative verify + commit/rollback (used by both DFlash B=16 and Suffix Decoding 2.0).
   bool has_dflash() const;

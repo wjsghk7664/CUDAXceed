@@ -997,8 +997,10 @@ class Gemma4GpuBackend final : public serve::Backend {
           const bool use_relax0 = cfg0.greedy() && it0.relax_r > 0.0f;
           const bool want_lp0 = (it0.want_top_logprobs >= 0);
           spec::ds::Params dp0{};
-          if (sp0.forced_toks.empty() && sp0.use_dflash &&
-              can_use_gpu_ds(cfg0, use_relax0, want_lp0, /*allow_grammar_pen=*/false, it0.seed, dp0)) {
+          const bool has_pen0 = cfg0.penalty_last_n != 0 &&
+                                (cfg0.repeat_penalty != 1.0f || cfg0.presence_penalty != 0.0f || cfg0.frequency_penalty != 0.0f);
+          if (sp0.forced_toks.empty() && sp0.use_dflash && !has_pen0 &&
+              can_use_gpu_ds(cfg0, use_relax0, want_lp0, /*allow_grammar_pen=*/true, it0.seed, dp0)) {
             const int cur_pos0 = eng_->position(it0.slot);
             const int rem_ctx0 = info_.max_context - cur_pos0;
             const int rem_tok0 = (it0.max_tokens_rem >= 0) ? it0.max_tokens_rem : rem_ctx0;
@@ -1008,8 +1010,25 @@ class Gemma4GpuBackend final : public serve::Backend {
               std::vector<int32_t> chain_toks;
               int n_acc_drafts = 0;
               int32_t bonus = -1;
+              std::function<bool(int32_t, std::vector<uint32_t>&)> gram_fn;
+              spec::SamplerState gram_st;
+              if (cfg0.grammar != nullptr) {
+                gram_st = spec::advance(it0.st ? *it0.st : spec::SamplerState{}, cfg0, it0.root);
+                gram_fn = [&](int32_t adv_tok, std::vector<uint32_t>& out_m) -> bool {
+                  try {
+                    if (adv_tok >= 0) gram_st = spec::advance(gram_st, cfg0, adv_tok);
+                    LogitShapeRow sh{};
+                    build_logit_shape_row(cfg0, gram_st, info_.n_vocab, sh);
+                    if (!sh.has_mask()) return false;
+                    out_m = std::move(sh.mask_words);
+                    return true;
+                  } catch (const std::exception&) {
+                    return false;
+                  }
+                };
+              }
               if (eng_->dflash_propose_and_verify_ds(it0.slot, it0.root, eff_cap0, cur_pos0, dp0,
-                                                     chain_toks, n_acc_drafts, bonus)) {
+                                                     chain_toks, n_acc_drafts, bonus, gram_fn)) {
                 std::vector<int32_t> acc_draft_toks;
                 acc_draft_toks.reserve(static_cast<size_t>(n_acc_drafts));
                 for (int i = 0; i < n_acc_drafts; ++i) {

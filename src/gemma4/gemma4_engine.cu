@@ -2700,20 +2700,22 @@ bool Gemma4Engine::decode_batch_ds(const std::vector<StepRowIn>& rows,
 bool Gemma4Engine::dflash_propose_and_verify_ds(int slot, int32_t root_token, int n_draft, int root_pos,
                                                 const spec::ds::Params& param,
                                                 std::vector<int32_t>& out_chain_toks,
-                                                int& out_n_accept_drafts, int32_t& out_bonus) {
+                                                int& out_n_accept_drafts, int32_t& out_bonus,
+                                                const std::function<bool(int32_t, std::vector<uint32_t>&)>& grammar_step_fn) {
   out_chain_toks.clear();
   out_n_accept_drafts = 0;
   out_bonus = -1;
   if (impl_->world != 1 || !can_dflash(slot) || n_draft <= 0 || n_draft > 15) return false;
   if (slot < 0 || slot >= impl_->cfg.max_requests || !impl_->slot_open[static_cast<size_t>(slot)]) return false;
   const int p0 = impl_->slot_pos[static_cast<size_t>(slot)];
-  if (p0 + 1 + n_draft > impl_->cfg.max_context) return false;
+  if (p0 < 0 || p0 + 1 + n_draft > impl_->cfg.max_context) return false;
 
   const double t0 = now_ms();
   auto& rc = impl_->ranks[0];
   G4_CK(cudaSetDevice(rc.dev));
   const int H = impl_->hp.n_embd;
   const int V = impl_->hp.effective_vocab();
+  const int mask_words = (V + 31) / 32;
   const float rms_eps = static_cast<float>(impl_->hp.rms_eps);
   const float softcap = static_cast<float>(impl_->hp.final_logit_softcap);
 
@@ -2723,31 +2725,72 @@ bool Gemma4Engine::dflash_propose_and_verify_ds(int slot, int32_t root_token, in
   const int L = 1 + eff_draft;
   impl_->ensure_ds_ctx(std::max(L, 32));
 
-  // 2) Build q' distributions & draw draft tokens on GPU (copies only eff_draft*4 bytes D2H!)
-  std::vector<kern::G4DsBuildJob> qjobs(static_cast<size_t>(eff_draft));
-  std::vector<kern::G4DsDraftDrawJob> djobs(static_cast<size_t>(eff_draft));
-  for (int i = 0; i < eff_draft; ++i) {
-    qjobs[static_cast<size_t>(i)] = kern::G4DsBuildJob{i, -1, 0, 0, 0, 1, i, 0};
-    djobs[static_cast<size_t>(i)] = kern::G4DsDraftDrawJob{i, root_pos + 1 + i, i, 0, i, 0};
-  }
   G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_params, &param, sizeof(spec::ds::Params), cudaMemcpyHostToDevice, rc.stream));
-  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, qjobs.data(), qjobs.size() * sizeof(kern::G4DsBuildJob), cudaMemcpyHostToDevice, rc.stream));
-  G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_draft_jobs, djobs.data(), djobs.size() * sizeof(kern::G4DsDraftDrawJob), cudaMemcpyHostToDevice, rc.stream));
-
   float* d_q_logits = impl_->dflash->d_logits_ptr();
-  kern::launch_g4_ds_build(
-      impl_->ds_ctx.d_jobs, eff_draft, impl_->ds_ctx.d_params, d_q_logits, V,
-      nullptr, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
-      impl_->ds_ctx.d_q_dists, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e, spec::ds::kMaxList, rc.stream);
-  kern::launch_g4_ds_draw_draft(
-      impl_->ds_ctx.d_draft_jobs, eff_draft, impl_->ds_ctx.d_params,
-      impl_->ds_ctx.d_q_dists, d_q_logits, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e,
-      spec::ds::kMaxList, V, impl_->ds_ctx.d_draw_out, rc.stream);
+  std::vector<int32_t> h_drafts(static_cast<size_t>(eff_draft), -1);
+  const bool use_gram = static_cast<bool>(grammar_step_fn);
 
-  std::vector<int32_t> h_drafts(static_cast<size_t>(eff_draft));
-  G4_CK(cudaMemcpyAsync(h_drafts.data(), impl_->ds_ctx.d_draw_out,
-                        static_cast<size_t>(eff_draft) * sizeof(int32_t), cudaMemcpyDeviceToHost, rc.stream));
-  G4_CK(cudaStreamSynchronize(rc.stream));
+  // 2) Build q' distributions & draw draft tokens on GPU
+  if (!use_gram) {
+    std::vector<kern::G4DsBuildJob> qjobs(static_cast<size_t>(eff_draft));
+    std::vector<kern::G4DsDraftDrawJob> djobs(static_cast<size_t>(eff_draft));
+    for (int i = 0; i < eff_draft; ++i) {
+      qjobs[static_cast<size_t>(i)] = kern::G4DsBuildJob{i, -1, 0, 0, 0, 1, i, 0};
+      djobs[static_cast<size_t>(i)] = kern::G4DsDraftDrawJob{i, root_pos + 1 + i, i, 0, i, 0};
+    }
+    G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, qjobs.data(), qjobs.size() * sizeof(kern::G4DsBuildJob), cudaMemcpyHostToDevice, rc.stream));
+    G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_draft_jobs, djobs.data(), djobs.size() * sizeof(kern::G4DsDraftDrawJob), cudaMemcpyHostToDevice, rc.stream));
+
+    kern::launch_g4_ds_build(
+        impl_->ds_ctx.d_jobs, eff_draft, impl_->ds_ctx.d_params, d_q_logits, V,
+        nullptr, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+        impl_->ds_ctx.d_q_dists, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e, spec::ds::kMaxList, rc.stream);
+    kern::launch_g4_ds_draw_draft(
+        impl_->ds_ctx.d_draft_jobs, eff_draft, impl_->ds_ctx.d_params,
+        impl_->ds_ctx.d_q_dists, d_q_logits, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e,
+        spec::ds::kMaxList, V, impl_->ds_ctx.d_draw_out, rc.stream);
+
+    G4_CK(cudaMemcpyAsync(h_drafts.data(), impl_->ds_ctx.d_draw_out,
+                          static_cast<size_t>(eff_draft) * sizeof(int32_t), cudaMemcpyDeviceToHost, rc.stream));
+    G4_CK(cudaStreamSynchronize(rc.stream));
+  } else {
+    // Grammar-guided sequential GPU draw (32 KB bitmask H2D + 4B token D2H per step -> ~5ms vs 170ms CPU make_dist!)
+    std::vector<uint32_t> h_mask;
+    for (int i = 0; i < eff_draft; ++i) {
+      if (!grammar_step_fn(i == 0 ? -1 : h_drafts[static_cast<size_t>(i - 1)], h_mask) ||
+          h_mask.size() < static_cast<size_t>(mask_words)) {
+        return false;
+      }
+      G4_CK(cudaMemcpyAsync(rc.d_mask_words + static_cast<size_t>(i) * mask_words,
+                            h_mask.data(), static_cast<size_t>(mask_words) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, rc.stream));
+      const kern::G4DsBuildJob qj{i, i, 0, 0, 0, 1, i, 0};
+      const kern::G4DsDraftDrawJob dj{i, root_pos + 1 + i, i, 0, 0, 0};
+      G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_jobs, &qj, sizeof(qj), cudaMemcpyHostToDevice, rc.stream));
+      G4_CK(cudaMemcpyAsync(impl_->ds_ctx.d_draft_jobs, &dj, sizeof(dj), cudaMemcpyHostToDevice, rc.stream));
+      kern::launch_g4_ds_build(
+          impl_->ds_ctx.d_jobs, 1, impl_->ds_ctx.d_params, d_q_logits, V,
+          rc.d_mask_words, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+          impl_->ds_ctx.d_q_dists, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e, spec::ds::kMaxList, rc.stream);
+      kern::launch_g4_ds_draw_draft(
+          impl_->ds_ctx.d_draft_jobs, 1, impl_->ds_ctx.d_params,
+          impl_->ds_ctx.d_q_dists, d_q_logits, impl_->ds_ctx.d_q_ids, impl_->ds_ctx.d_q_e,
+          spec::ds::kMaxList, V, impl_->ds_ctx.d_draw_out, rc.stream);
+      int32_t dt = -1;
+      G4_CK(cudaMemcpyAsync(&dt, impl_->ds_ctx.d_draw_out, sizeof(int32_t), cudaMemcpyDeviceToHost, rc.stream));
+      G4_CK(cudaStreamSynchronize(rc.stream));
+      if (dt < 0 || dt >= V) return false;
+      h_drafts[static_cast<size_t>(i)] = dt;
+    }
+    // Upload L-th (bonus) grammar mask after last drafted token
+    if (!grammar_step_fn(h_drafts[static_cast<size_t>(eff_draft - 1)], h_mask) ||
+        h_mask.size() < static_cast<size_t>(mask_words)) {
+      return false;
+    }
+    G4_CK(cudaMemcpyAsync(rc.d_mask_words + static_cast<size_t>(eff_draft) * mask_words,
+                          h_mask.data(), static_cast<size_t>(mask_words) * sizeof(uint32_t),
+                          cudaMemcpyHostToDevice, rc.stream));
+  }
   for (int32_t dt : h_drafts) {
     if (dt < 0 || dt >= V) return false;
   }
@@ -2789,7 +2832,7 @@ bool Gemma4Engine::dflash_propose_and_verify_ds(int slot, int32_t root_token, in
   std::vector<spec::ds::WNode> wnodes(static_cast<size_t>(L));
   std::vector<int32_t> cand(static_cast<size_t>(eff_draft));
   for (int i = 0; i < L; ++i) {
-    pjobs[static_cast<size_t>(i)] = kern::G4DsBuildJob{i, -1, 0, 0, 0, 0, i, 0};
+    pjobs[static_cast<size_t>(i)] = kern::G4DsBuildJob{i, use_gram ? i : -1, 0, 0, 0, 0, i, 0};
     spec::ds::WNode nd{};
     nd.token = out_chain_toks[static_cast<size_t>(i)];
     nd.depth = i;
@@ -2811,7 +2854,7 @@ bool Gemma4Engine::dflash_propose_and_verify_ds(int slot, int32_t root_token, in
 
   kern::launch_g4_ds_build(
       impl_->ds_ctx.d_jobs, L, impl_->ds_ctx.d_params, rc.d_logits, V,
-      nullptr, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
+      use_gram ? rc.d_mask_words : nullptr, impl_->ds_ctx.d_pen_tok, impl_->ds_ctx.d_pen_cnt,
       impl_->ds_ctx.d_p_dists, impl_->ds_ctx.d_p_ids, impl_->ds_ctx.d_p_e, spec::ds::kMaxList, rc.stream);
   kern::launch_g4_ds_walk_chain(
       impl_->ds_ctx.d_wnodes, impl_->ds_ctx.d_cand, impl_->ds_ctx.d_params, root_pos, V, spec::ds::kMaxList,
