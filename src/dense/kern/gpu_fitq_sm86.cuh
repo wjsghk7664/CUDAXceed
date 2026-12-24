@@ -7946,6 +7946,89 @@ inline bool bxd_mxfp8_vtq_prefill() {
   return on;
 }
 
+inline int bxd_mxfp8_vtq_min_m() {
+  static const int min_m = []() {
+    const char* e = std::getenv("BXD_MXFP8_VTQ_MIN_M");
+    if (!e || e[0] == '\0') return 257;
+    return std::max(32, std::atoi(e));
+  }();
+  return min_m;
+}
+
+template <int VTYPE>
+inline void launch_vtq_qp_m1_dp4a_sm80_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
+                                             const FitqAct128* d_xq,
+                                             const OutSeg4& out_segs, bool accumulate) {
+  static std::atomic<uint64_t> m1_attr_mask{0};
+  const uint64_t dev_bit = current_cuda_dev_bit();
+  if (dev_bit == 0ull || (m1_attr_mask.load(std::memory_order_acquire) & dev_bit) == 0ull) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                              cap_st == cudaStreamCaptureStatusNone)) {
+      constexpr int kM1Carveout =
+          (VTYPE == vx::quant::vtq::kVTQ_T3P5 || VTYPE == vx::quant::vtq::kVTQ_T4) ? 50 : 0;
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, kM1Carveout);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, kM1Carveout);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, kM1Carveout);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, kM1Carveout);
+      if (dev_bit != 0ull) m1_attr_mask.fetch_or(dev_bit, std::memory_order_release);
+    }
+  }
+  const int sms = current_device_sms();
+  const int n_tiles_32 = (N + 31) / 32;
+  const int nb = K >> 7;
+  const int nb_split = (sms >= 100) ? std::max(1, nb / 4) : std::max(1, nb / 8);
+  int S1 = 1;
+  float* d_ws = nullptr;
+  unsigned int* d_cnt = nullptr;
+  static const int wave_mult_ov = []() {
+    const char* e = std::getenv("VXD_VTQ_M1_WAVE_MULT");
+    return (e && *e) ? std::max(1, std::atoi(e)) : 0;
+  }();
+  const int wave_m1 = (wave_mult_ov > 0)
+                          ? (wave_mult_ov * sms)
+                          : ((sms >= 100) ? ((K >= 16384) ? (4 * sms) : (3 * sms))
+                                          : ((K >= 16384) ? (6 * sms) : (5 * sms)));
+  const int min_nb = (sms >= 100) ? 8 : 16;
+  const int max_s_cap = (sms >= 100) ? 8 : VoltaSplitKScratch::kMaxSplits;
+  if (N <= VoltaSplitKScratch::kMaxRows && nb >= min_nb && nb_split >= 2 && n_tiles_32 < wave_m1) {
+    const auto sc = get_volta_splitk_scratch(stream);
+    if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_32 <= sc.max_tiles) {
+      const int max_s = std::min({max_s_cap, sc.max_splits, nb_split});
+      const int want_s = std::min(max_s, std::max(1, (wave_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32)));
+      if (want_s > 1 && static_cast<size_t>(want_s) * static_cast<size_t>(N) <= sc.ws_elems) {
+        S1 = want_s;
+        d_ws = sc.d_ws;
+        d_cnt = sc.d_cnt;
+      }
+    }
+  }
+  const bool aligned8 = ((N & 7) == 0);
+  const auto* xq_v = reinterpret_cast<const vtq_gpu::VtqAct128*>(d_xq);
+  if (S1 <= 1) {
+    if (aligned8) {
+      vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, false, true><<<n_tiles_32, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, out_segs, accumulate, 1, nullptr, nullptr);
+    } else {
+      vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, false, false><<<n_tiles_32, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, out_segs, accumulate, 1, nullptr, nullptr);
+    }
+  } else {
+    const dim3 grid(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S1));
+    if (aligned8) {
+      vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, true, true><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, out_segs, accumulate, S1, d_ws, d_cnt);
+    } else {
+      vtq_gpu::k_vtq_qp_m1_dp4a_sm80<VTYPE, OutSeg4, true, false><<<grid, 128, 0, stream>>>(
+          d_w_qp, N, K, xq_v, out_segs, accumulate, S1, d_ws, d_cnt);
+    }
+  }
+}
+
 template <int VTYPE>
 inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, int N, int K,
                                       const FitqAct128* d_xq, const float* d_x_rot,
@@ -7984,7 +8067,23 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
   }
   if (allow_tc) {
     const int cc_maj = current_device_cc_major();
-    if (cc_maj >= 8 && !force_wmma_fp16 && is_qp && d_xq != nullptr && M >= 2) {
+    // 1) Blackwell sm_120a 5th-gen 185-TFLOPS full-rate MXFP8 VTQ prefill / large-batch GEMM (works with d_x_rot_qp_f16 OR zero-extra-VRAM d_xq!)
+    if (!force_wmma_fp16 && M >= bxd_mxfp8_vtq_min_m() && d_w_unpack_scratch != nullptr &&
+        (K & 127) == 0 && device_supports_sm120a_fp4(stream) && bxd_mxfp8_vtq_prefill() &&
+        (d_x_rot_qp_f16 != nullptr || (is_qp && d_xq != nullptr))) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      if (mxfp8_gpu::launch_vtq_mxfp8_prefill_sm120<VTYPE, OutSeg4>(
+              stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate,
+              d_w_unpack_scratch, unpack_scratch_bytes, is_qp,
+              reinterpret_cast<const vtq_gpu::VtqAct128*>(d_xq))) {
+        return;
+      }
+    }
+    if (cc_maj >= 8 && !force_wmma_fp16 && is_qp && d_xq != nullptr) {
+      if (M == 1) {
+        launch_vtq_qp_m1_dp4a_sm80_typed<VTYPE>(stream, d_w, N, K, d_xq, out_segs, accumulate);
+        return;
+      }
       if (M <= 32) {
         launch_vtq_qp_imma_sm86_typed<VTYPE>(stream, d_w, N, K, d_xq, M, out_segs, accumulate);
       } else {
@@ -7995,7 +8094,8 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
     if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {
       const int unpack_min_m = (cc_maj == 7 && is_qp) ? vtq_sm70_unpack_min_m() : 32;
       if (M >= unpack_min_m && d_w_unpack_scratch != nullptr) {
-        if (!force_wmma_fp16 && device_supports_sm120a_fp4(stream) && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
+        if (!force_wmma_fp16 && M >= bxd_mxfp8_vtq_min_m() && device_supports_sm120a_fp4(stream) &&
+            bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
           drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
           if (mxfp8_gpu::launch_vtq_mxfp8_prefill_sm120<VTYPE, OutSeg4>(
                   stream, d_w, N, K, d_x_rot_qp_f16, M, out_segs, accumulate,

@@ -815,8 +815,9 @@ __global__ void __launch_bounds__(256, 2) k_bw_fp4_dense_sm120(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           float sum = 0.0f;
+#pragma unroll 1
           for (int s = 0; s < eff_sk; ++s) {
-            const float* p_val = d_split_partial + tile_base + static_cast<size_t>(s) * kTileElems + ridx * 256 + tid;
+            const float* p_val = d_split_partial + tile_base + static_cast<size_t>(s) * kTileElems + static_cast<size_t>(ridx) * 256 + tid;
             float val;
             asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(val) : "l"(p_val));
             sum += val;

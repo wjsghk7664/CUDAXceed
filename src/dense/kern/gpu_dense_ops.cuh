@@ -7350,13 +7350,18 @@ inline int compute_flash_batch_splits(int total_M, int n_seqs, int max_seq_toks,
   get_flash_spec_caps(max_elems, max_ml);
   const int cap_s = flash_spec_cap_splits(total_M * n_head, head_dim, max_elems, max_ml);
   if (cap_s > 1 && max_prefix_len >= 256 && base_ctas < 2 * cached_sms) {
+    const int bucket_ctx = (max_prefix_len < 512)  ? 256
+                         : (max_prefix_len < 1024) ? 512
+                         : (max_prefix_len < 2048) ? 1024
+                         : (max_prefix_len < 4096) ? 2048
+                                                   : 4096;
     int want_s = axd::spec::compute_paged_attn_splits(
-        cached_sms, total_M, n_head_kv, is_sliding && sliding_window > 0 ? std::min(max_prefix_len, sliding_window) : max_prefix_len);
+        cached_sms, total_M, n_head_kv, is_sliding && sliding_window > 0 ? std::min(bucket_ctx, sliding_window) : bucket_ctx);
     want_s = std::max(want_s, (2 * cached_sms) / std::max(1, base_ctas));
     if (is_sliding && sliding_window > 0) {
       want_s = std::min(want_s, std::max(1, (sliding_window + 127) / 128));
     }
-    want_s = std::min(want_s, std::max(1, (max_prefix_len + 31) / 32));
+    want_s = std::min(want_s, std::max(1, bucket_ctx / 32));
     return std::clamp(want_s, 1, cap_s);
   }
   return 1;

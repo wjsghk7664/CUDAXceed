@@ -5423,6 +5423,43 @@ int run_gpu_kcheck(int device) {
             const double c = cosine_similarity(hr, hg);
             comb_min_cos = std::min(comb_min_cos, c);
             if (c < 0.999999) comb_ok = false;
+
+            // P0 regression check: vtq_r64=true + allow_adapair=true MUST emit identical xq layout to launch_quantize_fitq_act
+            // on both Ada (AdapairAct128) and non-Ada/Blackwell/Ampere (VtqAct128)!
+            if (!use_gate) {
+              const size_t n_xq = static_cast<size_t>(M_c) * static_cast<size_t>(qdim / 128);
+              kern::gpu::FitqAct128 *d_xq_ref = nullptr, *d_xq_got = nullptr;
+              (void)cudaMalloc(&d_xq_ref, n_xq * sizeof(kern::gpu::FitqAct128));
+              (void)cudaMalloc(&d_xq_got, n_xq * sizeof(kern::gpu::FitqAct128));
+              kern::gpu::launch_quantize_fitq_act(nullptr, d_ao, qdim, M_c, qdim,
+                                                  d_xq_ref, nullptr, nullptr, nullptr, /*vtq_r64=*/true, /*allow_adapair=*/true);
+              kern::gpu::launch_flash_spec_combine_and_fitq_act(
+                  nullptr, d_po, d_pm, d_pl, M_c, nh_c, D_c, ns_c,
+                  nullptr, 0,
+                  d_xq_got, nullptr, nullptr, nullptr, /*vtq_r64=*/true, /*allow_adapair=*/true);
+              (void)cudaDeviceSynchronize();
+              std::vector<kern::gpu::FitqAct128> hxr(n_xq), hxg(n_xq);
+              (void)cudaMemcpy(hxr.data(), d_xq_ref, n_xq * sizeof(kern::gpu::FitqAct128), cudaMemcpyDeviceToHost);
+              (void)cudaMemcpy(hxg.data(), d_xq_got, n_xq * sizeof(kern::gpu::FitqAct128), cudaMemcpyDeviceToHost);
+              if (!vx::arch::ada::device_uses_adapair_s8(-1, nullptr)) {
+                std::vector<float> dr(n_xq * 128), dg(n_xq * 128);
+                for (size_t bi = 0; bi < n_xq; ++bi) {
+                  const auto* vr = reinterpret_cast<const kern::vtq_gpu::VtqAct128*>(&hxr[bi]);
+                  const auto* vg = reinterpret_cast<const kern::vtq_gpu::VtqAct128*>(&hxg[bi]);
+                  const int8_t* pr = reinterpret_cast<const int8_t*>(vr->qs);
+                  const int8_t* pg = reinterpret_cast<const int8_t*>(vg->qs);
+                  for (int k = 0; k < 128; ++k) {
+                    dr[bi * 128 + k] = static_cast<float>(pr[k]) * vr->scale;
+                    dg[bi * 128 + k] = static_cast<float>(pg[k]) * vg->scale;
+                  }
+                }
+                const double cx = cosine_similarity(dr, dg);
+                comb_min_cos = std::min(comb_min_cos, cx);
+                if (cx < 0.9995) comb_ok = false;
+              }
+              (void)cudaFree(d_xq_ref);
+              (void)cudaFree(d_xq_got);
+            }
           }
           (void)cudaFree(d_po); (void)cudaFree(d_pm); (void)cudaFree(d_pl); (void)cudaFree(d_gate);
           (void)cudaFree(d_ao); (void)cudaFree(d_rot_ref); (void)cudaFree(d_rot_got);

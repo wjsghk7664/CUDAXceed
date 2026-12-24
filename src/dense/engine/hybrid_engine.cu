@@ -978,7 +978,7 @@ struct GgufEngineImpl {
         max_batch = std::min(4096, promo_cap);
       } else if (fits_promo(std::min(2048, promo_cap), 1200ull * 1024 * 1024)) {
         max_batch = std::min(2048, promo_cap);
-      } else if (fits_promo(std::min(1024, promo_cap), 900ull * 1024 * 1024)) {
+      } else if (fits_promo(std::min(1024, promo_cap), 580ull * 1024 * 1024)) {
         max_batch = std::min(1024, promo_cap);
       }
     }
@@ -2114,8 +2114,10 @@ struct GgufEngineImpl {
       need_ada_vtq_fp8_scratch = true;
     }
 #endif
-    (void)has_vtq_layer_weights;
-    if ((use_wmma_fp16 || has_non_trellis_layer_weights || need_ada_vtq_fp8_scratch) && max_n_ff > 0) {
+    const bool need_sm120_vtq_mxfp8_scratch =
+        has_vtq_layer_weights && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
+        kern::gpu::device_supports_sm120a_fp4(compute_stream) && kern::gpu::bxd_mxfp8_vtq_prefill();
+    if ((use_wmma_fp16 || has_non_trellis_layer_weights || need_ada_vtq_fp8_scratch || need_sm120_vtq_mxfp8_scratch) && max_n_ff > 0) {
       size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         const size_t full_b = static_cast<size_t>(max_n_ff) * spec.n_embd * sizeof(__half);
@@ -2126,14 +2128,15 @@ struct GgufEngineImpl {
         size_t cap_b = use_wmma_fp16
                            ? ((max_batch >= 1024) ? full_b : std::min<size_t>(full_b, 160ull << 20))
                            : std::min<size_t>(std::max<size_t>(full_b, 32ull << 20), 64ull << 20);
-        // When ample free VRAM exists (>= 512 MiB beyond post_reserve) on long-prefill configs,
-        // expand FP8/unpack scratch up to 128 MiB so 4K prefill activations (M=4096, K=16384 = 66 MiB)
-        // + L2 weight strips fit in 1 single M-chunk without re-unpacking weights multiple times.
+        // When ample free VRAM exists (>= 512 MiB beyond post_reserve, or >= 256 MiB for sm_120a VTQ MXFP8)
+        // on long-prefill configs, expand FP8/unpack scratch up to 128 MiB so 4K prefill activations
+        // (M=4096, K=16384 = 66 MiB) + L2 weight strips fit in 1 single M-chunk without re-unpacking weights.
         if (!use_wmma_fp16) {
           const size_t want_big = (max_batch >= 1024)
                                       ? std::min<size_t>(std::max<size_t>(full_b, 96ull << 20), 128ull << 20)
                                       : std::min<size_t>(std::max<size_t>(full_b, 64ull << 20), 96ull << 20);
-          if (free_b > want_big + post_reserve + (512ull << 20)) {
+          const size_t big_margin = need_sm120_vtq_mxfp8_scratch ? (256ull << 20) : (512ull << 20);
+          if (free_b > want_big + post_reserve + big_margin) {
             cap_b = want_big;
           }
         }
@@ -2848,7 +2851,7 @@ struct GgufEngineImpl {
 
     const int tot = M * n_slice;
     if (ls.has_ffn_gate) {
-      kern::gpu::k_glu_activate<<<(tot + 255) / 256, 256, 0, compute_stream>>>(
+      kern::gpu::launch_glu_activate(compute_stream,
           d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU, d_h_buf);
     } else {
       const int act_mode = (spec.act == model::ActKind::GELU || spec.act == model::ActKind::GeGLU)
@@ -2903,7 +2906,7 @@ struct GgufEngineImpl {
           is_vtq, allow_adapair_mode);
     } else {
       const int tot = M * n_slice;
-      kern::gpu::k_glu_activate<<<(tot + 255) / 256, 256, 0, compute_stream>>>(
+      kern::gpu::launch_glu_activate(compute_stream,
           d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU, d_h_buf);
       if (is_fq) quant_fitq_act(d_h_buf, n_slice, M, n_slice, /*force_need_xq=*/true, is_vtq);
     }
@@ -2925,7 +2928,7 @@ struct GgufEngineImpl {
     linear_gpu(type, d_up, rb_gu, n_slice, spec.n_embd, d_x_norm, spec.n_embd, M, d_up_buf, n_slice, false, true, false, nullptr, up_scale2);
 
     const int tot = M * n_slice;
-    kern::gpu::k_glu_activate<<<(tot + 255) / 256, 256, 0, compute_stream>>>(
+    kern::gpu::launch_glu_activate(compute_stream,
         d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU, d_h_buf);
 
     if (is_fq && (n_slice % 128 == 0)) {

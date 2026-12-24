@@ -1555,15 +1555,30 @@ inline int fitq_imma_bps(int dev) {
   return bps;
 }
 
+inline int fitq_device_sms(int dev) {
+  if (dev < 0 || dev >= 64) return 0;
+  static std::atomic<int> s_sms[64] = {};
+  const int cached = s_sms[dev].load(std::memory_order_relaxed);
+  if (cached > 0) return cached;
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+    s_sms[dev].store(sms, std::memory_order_relaxed);
+    return sms;
+  }
+  return 0;
+}
+
 inline bool use_fitq_imma(int dev, int cc, int rows) {
   const int m = fitq_imma_mode();
   if (m == 0 || cc < 80 || !compiled_fitq_imma_sm80(dev)) return false;
-  static const int min_r = [] {
+  static const int env_min_r = [] {
     const char* s = std::getenv("VX_FITQ_IMMA_MIN_R");
-    return (s && *s) ? std::max(1, std::atoi(s)) : 65;
+    return (s && *s) ? std::max(1, std::atoi(s)) : -1;
   }();
-  // On 256E/512E MoE at R<=64, active experts average nc=1..2 tokens, so the fused 16B cp.async DP4A pair beats
-  // unfused 4B-cp.async 8-col IMMA; IMMA activates at R>=65 (tunable via VX_FITQ_IMMA_MIN_R).
+  // High-SM Blackwell (e.g. RTX 5090, 170 SMs): IMMA saturates SMs at R>=16 (+12.4% vs DP4A);
+  // low-SM Blackwell (e.g. RTX 5060 Ti, 36 SMs) and Ampere/Ada stay faster with fused DP4A NC=4/8 up to R=64.
+  const int default_min_r = (cc >= 120 && fitq_device_sms(dev) >= 100) ? 16 : 65;
+  const int min_r = (env_min_r > 0) ? env_min_r : default_min_r;
   return (m == 2) || (rows >= min_r);
 }
 
