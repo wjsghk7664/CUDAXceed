@@ -2083,7 +2083,7 @@ struct GgufTpState {
   bool cuda_graph_disabled = false;
   bool pf_prof_enabled = false;
   bool dec_prof_enabled = false;
-  int decode_split_S = 0;  // VXD_DECODE_SPLIT: split-K flash-decoding split factor (>0 = enabled).
+  int decode_split_S = 0;  // CX_DECODE_SPLIT / VXD_DECODE_SPLIT: split-K flash-decoding split factor (>1 = enabled).
   int pf_prof_chunks = 0;
   int pf_prof_tokens = 0;
   int dec_prof_steps = 0;
@@ -2915,12 +2915,12 @@ struct GgufTpState {
       if (any_attn_gate) {
         AXD_TP2_CK(cudaMalloc(&rs.d_attn_gate, mb * rs.max_q_local * sizeof(float)));
       }
-      if (decode_split_S > 0) {
+      if (decode_split_S > 1 && rs.max_n_head_local > 0 && rs.max_q_local > 0) {
         const size_t split_m_max = static_cast<size_t>(kMaxSpecWindow);
         AXD_TP2_CK(cudaMalloc(&rs.d_split_val, static_cast<size_t>(decode_split_S) * split_m_max *
-                                                   rs.max_q_local * sizeof(float)));
+                                                   static_cast<size_t>(rs.max_q_local) * sizeof(float)));
         AXD_TP2_CK(cudaMalloc(&rs.d_split_meta, static_cast<size_t>(decode_split_S) * split_m_max *
-                                                   rs.max_n_head_local * 2 * sizeof(float)));
+                                                    static_cast<size_t>(rs.max_n_head_local) * 2u * sizeof(float)));
       }
       AXD_TP2_CK(cudaMalloc(&rs.d_proj_tmp, mb * spec.n_embd * sizeof(float)));
       rs.gate_up_slab_bytes = 2ull * mb * rs.max_ff_local * sizeof(float);
@@ -3157,6 +3157,7 @@ struct GgufTpState {
         cf(rs.d_output_norm); cf(rs.d_output_head);
         cf(rs.d_kv_commit_descs); cf(rs.d_all_tree_slots_swa);
         cf(rs.d_x); cf(rs.d_x_norm); cf(rs.d_q); cf(rs.d_k_raw); cf(rs.d_v_raw); cf(rs.d_attn_gate);
+        cf(rs.d_split_val); cf(rs.d_split_meta);
         cf(rs.d_proj_tmp); cf(rs.d_gate_buf); cf(rs.d_ffn_accum); cf(rs.d_logits);
         cf(rs.d_argmax); cf(rs.d_argmax_val); cf(rs.d_argmax_pval); cf(rs.d_argmax_pidx);
         cf(rs.d_top20_s1_val); cf(rs.d_top20_s1_idx); cf(rs.d_top20_val); cf(rs.d_top20_idx);
@@ -4528,10 +4529,11 @@ struct GgufTpState {
             } else {
               bool did_split = false;
               if constexpr (KVF == kKvFmtInt8) {
-                const bool split_ok = (decode_split_S > 0) && !is_prefill_chunk && ls.head_dim == 128 &&
-                                      !can_fuse_attn_vtq;
+                const bool split_ok = (decode_split_S > 1) && !is_prefill_chunk && !ls.is_sliding &&
+                                      (M > 0 && M <= kMaxSpecWindow) && ls.head_dim == 128 &&
+                                      rs.d_split_val != nullptr && rs.d_split_meta != nullptr;
                 if (split_ok) {
-                  kern::gpu::launch_flash_decode_split(
+                  did_split = kern::gpu::launch_flash_decode_split(
                       rs.compute_stream, rs.d_q, layer_k_cache, layer_v_cache,
                       M, prefix_before, rt.n_head_local, rt.n_head_kv_local, ls.head_dim,
                       ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
@@ -4539,7 +4541,6 @@ struct GgufTpState {
                       layer_pt, layer_pt_stride, layer_kv_slot_id,
                       layer_k_scale, layer_v_scale,
                       decode_split_S, rs.d_split_val, rs.d_split_meta, rs.d_attn_out);
-                  did_split = true;
                 }
               }
               if (!did_split) {

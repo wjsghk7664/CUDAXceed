@@ -6197,8 +6197,16 @@ static __global__ void __launch_bounds__(128, 3) k_flash_batch_m16n8k16_d128_sm8
   const int t_id = lane & 3;
 
   if (tid < m_cnt) {
-    sm.s_pos[tid] = positions[m0 + tid];
-    sm.s_slot[tid] = kv_slots[m0 + tid];
+    const int p = positions ? positions[m0 + tid] : (eff_prefix_len + tid);
+    sm.s_pos[tid] = p;
+    if (kv_slots != nullptr) {
+      sm.s_slot[tid] = kv_slots[m0 + tid];
+    } else if (block_table_stride > 0 && block_tables != nullptr) {
+      const int bid = block_tables[kv_base * block_table_stride + (p >> 4)];
+      sm.s_slot[tid] = (bid >= 0) ? ((bid << 4) + (p & 15)) : -1;
+    } else {
+      sm.s_slot[tid] = kv_base + (is_sliding ? (p % kv_ring_cap) : p);
+    }
     sm.s_mask[tid] = tree_mask ? tree_mask[m0 + tid] : 0u;
   }
   __syncthreads();
@@ -6661,7 +6669,7 @@ static __global__ void __launch_bounds__(256) k_flash_batch_generic(
   for (int d = tid; d < head_dim; d += 256) s_q[d] = q_src[d];
   __syncthreads();
 
-  const int pos_m = positions[m];
+  const int pos_m = positions ? positions[m] : (sd.prefix_len + m_local);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
   const int hist_end = min(sd.prefix_len, pos_m + 1);
@@ -6727,8 +6735,19 @@ static __global__ void __launch_bounds__(256) k_flash_batch_generic(
   const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
   for (int j = warp; j < sd.tok_count; j += kWarps) {
     const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
-    if (visible && positions[sd.tok_offset + j] >= min_pos) {
-      attend_slot(kv_slots[sd.tok_offset + j]);
+    const int pos_j = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
+    if (visible && pos_j >= min_pos) {
+      int slot;
+      if (kv_slots != nullptr) {
+        slot = kv_slots[sd.tok_offset + j];
+      } else if (block_table_stride > 0 && block_tables != nullptr) {
+        const int bid = block_tables[sd.kv_base * block_table_stride + (pos_j >> 4)];
+        if (bid < 0) continue;
+        slot = (bid << 4) + (pos_j & 15);
+      } else {
+        slot = sd.kv_base + (is_sliding ? (pos_j % kv_ring_cap) : pos_j);
+      }
+      attend_slot(slot);
     }
   }
 
@@ -11016,106 +11035,143 @@ static __global__ void __launch_bounds__(256) k_flash_decode_split_d128(
   constexpr int kWarps = 8;
   constexpr int kHeadDim = 128;
   constexpr int kN = kHeadDim / 32;  // 4
+  __shared__ alignas(16) float s_q[kHeadDim];
+  __shared__ alignas(16) int8_t s_q_i8[kHeadDim];
+  __shared__ float s_q_scale;
+  __shared__ float s_max[kWarps];
+  __shared__ float s_sum[kWarps];
+  __shared__ float s_out[kWarps][kHeadDim];
+
   const int h = static_cast<int>(blockIdx.x);
   const int m = static_cast<int>(blockIdx.y);
   const int s_split = static_cast<int>(blockIdx.z);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const int gqa = n_head / n_head_kv;
-  const int hkv = h / gqa;
+  const int hkv = (h * n_head_kv) / n_head;
+
+  const float* q_src =
+      q + (static_cast<size_t>(m) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) * kHeadDim;
+  if (tid < kHeadDim) s_q[tid] = __ldg(q_src + tid);
+  __syncthreads();
+
+  if (warp == 0) {
+    float qmax = 0.0f;
+#pragma unroll
+    for (int u = 0; u < kN; ++u) qmax = fmaxf(qmax, fabsf(s_q[u * 32 + lane]));
+    qmax = warp_reduce_max(qmax);
+    if (lane == 0) s_q_scale = (qmax > 1e-12f) ? (qmax * (1.0f / 127.0f)) : 0.0f;
+    const float q_inv = (qmax > 1e-12f) ? (127.0f / qmax) : 0.0f;
+#pragma unroll
+    for (int u = 0; u < kN; ++u) {
+      const int d = u * 32 + lane;
+      const int qi = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, s_q[d] * q_inv)));
+      s_q_i8[d] = static_cast<int8_t>(qi);
+    }
+  }
+  __syncthreads();
+
   const int eff_prefix_len = d_prefix_len_ptr ? (*d_prefix_len_ptr) : prefix_len;
   const int cur_pos = positions ? positions[m] : (eff_prefix_len + m);
   const int min_pos = (is_sliding && sliding_window > 0) ? max(0, cur_pos - sliding_window + 1) : 0;
-  const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+  const int hist_begin = max(0, min_pos);
+  const int hist_end = min(eff_prefix_len, cur_pos + 1);
+  const int hist_len = max(0, hist_end - hist_begin);
   const int ring_mod = (kv_ring_cap > 0) ? kv_ring_cap : 1;
 
-  const float* q_ptr = q + (static_cast<size_t>(m) * n_head + h) * kHeadDim;
-  float q_reg[kN];
-#pragma unroll
-  for (int u = 0; u < kN; ++u) {
-    q_reg[u] = q_ptr[u * 32 + lane] * attn_scale;
-  }
+  const float q_attn_scale = s_q_scale * attn_scale;
+  const int32_t qp = reinterpret_cast<const int32_t*>(s_q_i8)[lane];
 
-  const size_t kv_stride = static_cast<size_t>(n_head_kv) * kHeadDim;
-  const size_t sc_stride = static_cast<size_t>(n_head_kv);
-  const size_t h_off = static_cast<size_t>(hkv) * kHeadDim;
-
-  float w_max = -1e30f;
-  float w_sum = 0.0f;
-  float w_out[kN] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float o_acc[kN] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
 
   auto attend_slot = [&](size_t slot) {
-    const size_t base = slot * kv_stride + h_off;
-    const float ks = __half2float(k_scale_cache[slot * sc_stride + static_cast<size_t>(hkv)]);
-    const float vs = __half2float(v_scale_cache[slot * sc_stride + static_cast<size_t>(hkv)]);
-    const int8_t* kp = k_cache + base;
-    const int8_t* vp = v_cache + base;
-    float dot = 0.0f;
-#pragma unroll
-    for (int u = 0; u < kN; ++u) {
-      dot = __fmaf_rn(q_reg[u], static_cast<float>(kp[u * 32 + lane]) * ks, dot);
-    }
+    const size_t head_idx = slot * static_cast<size_t>(n_head_kv) + static_cast<size_t>(hkv);
+    const size_t elem_off = head_idx * static_cast<size_t>(kHeadDim);
+    const int8_t* kh = k_cache + elem_off;
+    const int8_t* vh = v_cache + elem_off;
+    const int32_t kw = __ldg(reinterpret_cast<const int32_t*>(kh) + lane);
+    int32_t qk_i32 = __dp4a(qp, kw, 0);
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+      qk_i32 += __shfl_xor_sync(0xFFFFFFFFu, qk_i32, off);
     }
+    float dot = static_cast<float>(qk_i32) * (__half2float(__ldg(&k_scale_cache[head_idx])) * q_attn_scale);
     if (softcap > 0.0f) {
-      dot = softcap * fast_tanhf(dot / softcap);
+      dot = softcap * tanhf(dot / softcap);
     }
-    const float new_max = fmaxf(w_max, dot);
-    const float alpha = (w_sum > 0.0f) ? __expf(w_max - new_max) : 0.0f;
-    const float beta = __expf(dot - new_max);
-    w_sum = w_sum * alpha + beta;
-    w_max = new_max;
-#pragma unroll
-    for (int u = 0; u < kN; ++u) {
-      w_out[u] = __fmaf_rn(static_cast<float>(vp[u * 32 + lane]) * vs, beta, w_out[u] * alpha);
-    }
+    const float m_new = fmaxf(m_max, dot);
+    const float alpha = (l_sum > 0.0f) ? __expf(m_max - m_new) : 0.0f;
+    const float beta = __expf(dot - m_new);
+    const float beta_vs = beta * __half2float(__ldg(&v_scale_cache[head_idx]));
+    l_sum = l_sum * alpha + beta;
+
+    const int32_t vw = __ldg(reinterpret_cast<const int32_t*>(vh) + lane);
+    const char4 vb = *reinterpret_cast<const char4*>(&vw);
+    o_acc[0] = __fmaf_rn(beta_vs, static_cast<float>(vb.x), o_acc[0] * alpha);
+    o_acc[1] = __fmaf_rn(beta_vs, static_cast<float>(vb.y), o_acc[1] * alpha);
+    o_acc[2] = __fmaf_rn(beta_vs, static_cast<float>(vb.z), o_acc[2] * alpha);
+    o_acc[3] = __fmaf_rn(beta_vs, static_cast<float>(vb.w), o_acc[3] * alpha);
+    m_max = m_new;
   };
 
-  auto phys_tok_idx = [&](int logical_pos) -> size_t {
-    if (page_tables != nullptr && page_table_stride > 0 && !is_sliding) {
-      const int pb = page_tables[static_cast<size_t>(kv_slot_id) * static_cast<size_t>(page_table_stride) +
-                                 static_cast<size_t>(logical_pos >> 4)];
-      return static_cast<size_t>(pb * 16 + (logical_pos & 15));
-    }
-    if (is_sliding) {
-      return static_cast<size_t>(kv_slot_id) * static_cast<size_t>(ring_mod) +
-             static_cast<size_t>(logical_pos % ring_mod);
-    }
-    return static_cast<size_t>(kv_slot_id) * static_cast<size_t>(ring_mod) +
-           static_cast<size_t>(logical_pos);
-  };
-
-  const int p_start = max(min_pos, 0);
-  const int p_len = max(0, eff_prefix_len - p_start);
-  const int p_lo = p_start + (p_len * s_split) / split_S;
-  const int p_hi = p_start + (p_len * (s_split + 1)) / split_S;
-  for (int p = p_lo + warp; p < p_hi; p += kWarps) {
-    attend_slot(phys_tok_idx(p));
-  }
-  if (s_split == split_S - 1) {
-    for (int j = warp; j < M; j += kWarps) {
-      const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
-      const int pos_j = positions ? positions[j] : (eff_prefix_len + j);
-      if (visible && pos_j >= min_pos) {
-        const size_t slot = kv_slots ? static_cast<size_t>(kv_slots[j]) : phys_tok_idx(eff_prefix_len + j);
-        attend_slot(slot);
+  // Split-K flash-decoding: blockIdx.z selects a 1/split_S slice of the KV history.
+  const int split_chunk = (hist_len + split_S - 1) / split_S;
+  const int range_begin = hist_begin + s_split * split_chunk;
+  const int range_end = min(range_begin + split_chunk, hist_end);
+  if (range_begin + warp < range_end) {
+    if (!is_sliding && page_tables != nullptr && page_table_stride > 0) {
+      const int32_t* slot_pt =
+          page_tables + static_cast<size_t>(kv_slot_id) * static_cast<size_t>(page_table_stride);
+      for (int t = range_begin + warp; t < range_end; t += kWarps) {
+        const int pb = slot_pt[t >> 4];
+        if (pb >= 0) {
+          attend_slot((static_cast<size_t>(pb) << 4) | static_cast<size_t>(t & 15));
+        }
+      }
+    } else {
+      const size_t slot_base = static_cast<size_t>(kv_slot_id) * static_cast<size_t>(ring_mod);
+      int slot = is_sliding ? ((range_begin + warp) % ring_mod) : (range_begin + warp);
+      for (int t = range_begin + warp; t < range_end; t += kWarps) {
+        attend_slot(slot_base + static_cast<size_t>(slot));
+        slot += kWarps;
+        while (is_sliding && slot >= ring_mod) slot -= ring_mod;
       }
     }
   }
 
-  __shared__ float s_max[kWarps];
-  __shared__ float s_sum[kWarps];
-  __shared__ float s_out[kWarps][kHeadDim];
+  // The diagonal / speculative-tree tokens are attended exactly once, by split 0 only.
+  if (s_split == 0) {
+    const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
+    for (int j = warp; j < M; j += kWarps) {
+      const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
+      const int pos_j = positions ? positions[j] : (eff_prefix_len + j);
+      if (visible && pos_j >= min_pos) {
+        if (kv_slots != nullptr) {
+          attend_slot(static_cast<size_t>(kv_slots[j]));
+        } else if (!is_sliding && page_tables != nullptr && page_table_stride > 0) {
+          const int pb = page_tables[static_cast<size_t>(kv_slot_id) * static_cast<size_t>(page_table_stride) +
+                                     static_cast<size_t>(pos_j >> 4)];
+          if (pb >= 0) {
+            attend_slot((static_cast<size_t>(pb) << 4) | static_cast<size_t>(pos_j & 15));
+          }
+        } else {
+          const int slot = is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j);
+          attend_slot(static_cast<size_t>(kv_slot_id) * static_cast<size_t>(ring_mod) +
+                      static_cast<size_t>(slot));
+        }
+      }
+    }
+  }
+
   if (lane == 0) {
-    s_max[warp] = w_max;
-    s_sum[warp] = w_sum;
+    s_max[warp] = m_max;
+    s_sum[warp] = l_sum;
   }
 #pragma unroll
   for (int u = 0; u < kN; ++u) {
-    s_out[warp][u * 32 + lane] = w_out[u];
+    s_out[warp][lane * 4 + u] = o_acc[u];
   }
   __syncthreads();
 
@@ -11132,8 +11188,12 @@ static __global__ void __launch_bounds__(256) k_flash_decode_split_d128(
       w_scale[w] = (s_sum[w] > 0.0f) ? __expf(s_max[w] - g_max) : 0.0f;
       g_sum += s_sum[w] * w_scale[w];
     }
-    const size_t vm_base = ((static_cast<size_t>(s_split) * M + m) * n_head + h) * kHeadDim;
-    const size_t meta_base = ((static_cast<size_t>(s_split) * M + m) * n_head + h) * 2u;
+    const size_t slot_idx =
+        (static_cast<size_t>(s_split) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+            static_cast<size_t>(n_head) +
+        static_cast<size_t>(h);
+    const size_t vm_base = slot_idx * static_cast<size_t>(kHeadDim);
+    const size_t meta_base = slot_idx * 2u;
     if (lane == 0) {
       split_meta[meta_base] = g_max;
       split_meta[meta_base + 1] = g_sum;
@@ -11160,21 +11220,33 @@ static __global__ void __launch_bounds__(128) k_flash_decode_reduce(
   const int d = static_cast<int>(threadIdx.x);
   float g_max = -1e30f;
   for (int s = 0; s < split_S; ++s) {
-    const size_t meta_base = ((static_cast<size_t>(s) * M + m) * n_head + h) * 2u;
+    const size_t meta_base =
+        ((static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+             static_cast<size_t>(n_head) +
+         static_cast<size_t>(h)) *
+        2u;
     if (split_meta[meta_base + 1] > 0.0f) g_max = fmaxf(g_max, split_meta[meta_base]);
   }
   float g_sum = 0.0f;
   float acc = 0.0f;
   for (int s = 0; s < split_S; ++s) {
-    const size_t meta_base = ((static_cast<size_t>(s) * M + m) * n_head + h) * 2u;
+    const size_t slot_idx =
+        (static_cast<size_t>(s) * static_cast<size_t>(M) + static_cast<size_t>(m)) *
+            static_cast<size_t>(n_head) +
+        static_cast<size_t>(h);
+    const size_t meta_base = slot_idx * 2u;
     const float gs = split_meta[meta_base + 1];
     if (gs > 0.0f) {
       const float scale = __expf(split_meta[meta_base] - g_max);
       g_sum += gs * scale;
-      acc += split_val[((static_cast<size_t>(s) * M + m) * n_head + h) * HEAD_DIM + d] * scale;
+      const size_t vm_base = slot_idx * static_cast<size_t>(HEAD_DIM);
+      acc = __fmaf_rn(split_val[vm_base + static_cast<size_t>(d)], scale, acc);
     }
   }
-  attn_out[(static_cast<size_t>(m) * n_head + h) * HEAD_DIM + d] = (g_sum > 0.0f) ? (acc / g_sum) : 0.0f;
+  const size_t out_base =
+      (static_cast<size_t>(m) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
+      static_cast<size_t>(HEAD_DIM);
+  attn_out[out_base + static_cast<size_t>(d)] = (g_sum > 0.0f) ? (acc / g_sum) : 0.0f;
 }
 
 inline bool launch_flash_decode_split(
@@ -11199,7 +11271,8 @@ inline bool launch_flash_decode_split(
     float* d_split_val,
     float* d_split_meta,
     float* d_attn_out) {
-  if (head_dim != 128 || split_S <= 0 || !d_split_val || !d_split_meta || !d_k_scale || !d_v_scale) {
+  if (head_dim != 128 || split_S <= 1 || M <= 0 || n_head <= 0 || n_head_kv <= 0 ||
+      !d_split_val || !d_split_meta || !d_k_scale || !d_v_scale) {
     return false;
   }
   const dim3 split_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(M), static_cast<unsigned>(split_S));

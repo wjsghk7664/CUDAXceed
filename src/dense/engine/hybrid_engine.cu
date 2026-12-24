@@ -1854,7 +1854,7 @@ struct GgufEngineImpl {
     q_attn_slab_bytes = 2ull * mb * max_q_dim * sizeof(float);
     AXD_CU_CK(cudaMalloc(&d_q, q_attn_slab_bytes));
     d_attn_out = d_q + mb * max_q_dim;
-    if (decode_split_S > 0 && max_n_head > 0 && max_q_dim > 0) {
+    if (decode_split_S > 1 && max_n_head > 0 && max_q_dim > 0) {
       const size_t sm = static_cast<size_t>(kMaxSpecWindow);
       AXD_CU_CK(cudaMalloc(&d_split_val, static_cast<size_t>(decode_split_S) * sm * static_cast<size_t>(max_q_dim) * sizeof(float)));
       AXD_CU_CK(cudaMalloc(&d_split_meta, static_cast<size_t>(decode_split_S) * sm * static_cast<size_t>(max_n_head) * 2ull * sizeof(float)));
@@ -3611,9 +3611,9 @@ struct GgufEngineImpl {
                 can_fuse_comb_wo ? &defer_comb : nullptr,
                 d_layer_bt_batch, bt_stride_batch);
           } else {
-            const bool split_ok = (decode_split_S > 0) && !is_prefill_chunk && ls.head_dim == 128 &&
-                                  !can_fuse_comb_wo && (M <= kMaxSpecWindow) &&
-                                  !(ls.is_sliding && eff_d_vision_block_id != nullptr);
+            const bool split_ok = (decode_split_S > 1) && !is_prefill_chunk && !ls.is_sliding &&
+                                  (M > 0 && M <= kMaxSpecWindow) && ls.head_dim == 128 &&
+                                  d_split_val != nullptr && d_split_meta != nullptr;
             if (split_ok && kern::gpu::launch_flash_decode_split(
                                 compute_stream, d_q, layer_k_cache, layer_v_cache,
                                 M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
