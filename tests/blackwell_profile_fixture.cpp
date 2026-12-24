@@ -28,14 +28,20 @@ int main() {
   using namespace vx::arch;
 
   // 1. BlackwellXceed MoE specialization matrix (sm_120a & sm_121a ONLY; sm_100a & Gemma4 non-priority).
+  const bool has_blackwell_pack = is_pack_compiled("blackwell");
+  const ExecutionTier expected_sm12x =
+      has_blackwell_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
   for (int minor : {0, 1}) {
     const auto q4 = query_model_support(ModelFamily::Qwen4Exp, 12, minor);
     const auto m5 = query_model_support(ModelFamily::Mistral5, 12, minor);
     const auto ds = query_model_support(ModelFamily::DeepSeekV41, 12, minor);
     const auto g4 = query_model_support(ModelFamily::Gemma4Moe, 12, minor);
-    expect(q4.tier == ExecutionTier::NativeSpecialized, "sm_12x Qwen4Exp NativeSpecialized");
-    expect(m5.tier == ExecutionTier::NativeSpecialized, "sm_12x Mistral5 NativeSpecialized");
-    expect(ds.tier == ExecutionTier::NativeSpecialized, "sm_12x DeepSeekV41 NativeSpecialized");
+    expect(q4.tier == expected_sm12x,
+           has_blackwell_pack ? "sm_12x Qwen4Exp NativeSpecialized" : "sm_12x Qwen4Exp PortableCompat (no blackwell pack)");
+    expect(m5.tier == expected_sm12x,
+           has_blackwell_pack ? "sm_12x Mistral5 NativeSpecialized" : "sm_12x Mistral5 PortableCompat (no blackwell pack)");
+    expect(ds.tier == expected_sm12x,
+           has_blackwell_pack ? "sm_12x DeepSeekV41 NativeSpecialized" : "sm_12x DeepSeekV41 PortableCompat (no blackwell pack)");
     expect(g4.tier == ExecutionTier::PortableCompat, "sm_12x Gemma4Moe stays PortableCompat (non-priority)");
   }
   {
@@ -69,8 +75,8 @@ int main() {
     expect(vx::gpu::recommended_pull_ctas_for_cc(28, 86) == 3, "RTX 3060 (28 SMs, sm_86) pull_ctas == 3");
   }
 
-  // 4. Registry includes Blackwell sm_12x 5th-gen FP4 & VTQ MXFP8 entries.
-  {
+  // 4. Registry includes Blackwell sm_12x 5th-gen FP4 & VTQ MXFP8 entries when blackwell pack is compiled.
+  if (has_blackwell_pack) {
     const auto& reg = vx::kern::validation_registry();
     bool saw_nvfp4 = false, saw_mxfp4 = false, saw_vtq = false;
     for (const auto& e : reg.entries()) {

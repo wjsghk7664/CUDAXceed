@@ -2336,9 +2336,9 @@ struct GgufEngineImpl {
 
   __half* pre_cast_f16_buf_for(uint32_t type, int M, int K) const {
     if (cfg.exact_fp32_fitq || !cfg.allow_imma || !is_raw_f16_act_type(type)) return nullptr;
+#if defined(CX_ARCH_PACK_ADA)
     const bool is_nvfp4_t = vx::quant::nvfp4::is_nvfp4(static_cast<int>(type));
     const bool is_mxfp8_t = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
-#if defined(CX_ARCH_PACK_ADA)
     if (!cfg.force_wmma_fp16 && (K & 127) == 0 &&
         (is_nvfp4_t
              ? vx::arch::ada::device_uses_ada_nvfp4_fp8_for_m(M, -1, compute_stream)
