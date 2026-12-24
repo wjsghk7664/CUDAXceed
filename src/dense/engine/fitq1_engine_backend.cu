@@ -385,6 +385,7 @@ static __global__ void __launch_bounds__(256) k_fitq1_gather_rows_f32(
 struct DevFitq1Mat {
   bool valid = false;
   bool is_plain8 = false;
+  bool is_scaled_plain8 = false;
   bool is_exact = false;
   vx::fitq::ExactDtype exact_dtype = vx::fitq::ExactDtype::Unknown;
   uint8_t code = 0;
@@ -438,6 +439,82 @@ static __global__ void __launch_bounds__(256, 4) k_fitq1_exact_linear(
       *dst = add_to_y ? (*dst + acc) : acc;
     }
   }
+}
+
+struct ScopedCudaFree {
+  void* ptr = nullptr;
+  ~ScopedCudaFree() {
+    if (ptr) (void)cudaFree(ptr);
+  }
+  void* release() noexcept {
+    void* p = ptr;
+    ptr = nullptr;
+    return p;
+  }
+};
+
+struct GpuUnpackPolicy {
+  uint8_t code_mask = 0;      // bit (1u << code)
+  bool unpack_attn = true;
+  bool unpack_dn = true;
+  bool unpack_gu = true;
+  int64_t budget_bytes = 0;   // net extra VRAM budget in bytes (0 = disabled)
+  int t5_gu_layers = 0;       // optional partial t5 FFN gate+up unpack layer cap
+
+  bool enabled() const { return code_mask != 0 && budget_bytes > 0; }
+  bool wants(uint8_t code) const { return (code < 8) && ((code_mask & (1u << code)) != 0); }
+};
+
+static GpuUnpackPolicy load_gpu_unpack_policy() {
+  GpuUnpackPolicy pol;
+  const char* env_c = std::getenv("AXD_GPU_UNPACK_CODES");
+  if (!env_c || !env_c[0]) return pol;
+  std::string sv(env_c);
+  if (sv.find("t6") != std::string::npos) pol.code_mask |= static_cast<uint8_t>(1u << vx::dense_fitq1::kCodeT6);
+  if (sv.find("t5") != std::string::npos) pol.code_mask |= static_cast<uint8_t>(1u << vx::dense_fitq1::kCodeT5);
+  if (sv.find("t4") != std::string::npos) pol.code_mask |= static_cast<uint8_t>(1u << vx::dense_fitq1::kCodeT4);
+  if (pol.code_mask == 0) return pol;
+  const char* env_b = std::getenv("AXD_GPU_UNPACK_BUDGET_MB");
+  const int64_t mb = (env_b && env_b[0]) ? std::atoll(env_b) : 3400LL;
+  pol.budget_bytes = (mb > 0) ? (mb * 1024LL * 1024LL) : 0;
+  if (const char* ea = std::getenv("AXD_GPU_UNPACK_ATTN"); ea && ea[0] == '0') pol.unpack_attn = false;
+  if (const char* ed = std::getenv("AXD_GPU_UNPACK_DN"); ed && ed[0] == '0') pol.unpack_dn = false;
+  if (const char* eg = std::getenv("AXD_GPU_UNPACK_GU"); eg && eg[0] == '0') pol.unpack_gu = false;
+  if (const char* et = std::getenv("AXD_GPU_UNPACK_T5_LAYERS"); et && et[0]) pol.t5_gu_layers = std::max(0, std::atoi(et));
+  return pol;
+}
+
+static size_t packed_mat_stream_bytes(uint8_t code, int M, int K) {
+  static constexpr int kW[8] = {0, 16, 20, 24, 28, 32, 40, 48};
+  if (code == 0 || code >= 8) return 0;
+  return static_cast<size_t>(M >> 4) * static_cast<size_t>(K >> 4) * static_cast<size_t>(kW[code]) * sizeof(uint32_t);
+}
+
+static bool try_gpu_unpack_dev_mat(DevFitq1Mat& d, const GpuUnpackPolicy& pol,
+                                   int64_t& rem_budget, cudaStream_t s,
+                                   int& unpacked_cnt, int64_t& added_bytes) {
+  if (!pol.enabled() || !d.valid || d.is_exact || d.is_plain8 || !d.d_streams) return false;
+  if (d.rot_in <= 1) return false;  // Unrotated A16 matrices use exact FP32 path, not A8 scaled-plain8
+  if (!pol.wants(d.code)) return false;
+  if ((d.nrows & 127) != 0 || (d.ncols & 63) != 0) return false;
+  if (d.rot_out != 1 && d.rot_out != 128) return false;
+  const size_t raw_b = static_cast<size_t>(d.nrows) * static_cast<size_t>(d.ncols);
+  const size_t pk_b = packed_mat_stream_bytes(d.code, d.nrows, d.ncols);
+  const int64_t net = static_cast<int64_t>(raw_b) - static_cast<int64_t>(pk_b);
+  if (net > rem_budget) return false;
+  ScopedCudaFree u8_guard{cuda_alloc_padded(raw_b)};
+  uint8_t* d_u8 = static_cast<uint8_t*>(u8_guard.ptr);
+  vx::dense_fitq1::launch_m5_fitq1_unpack_to_u8(d.code, d.d_streams, d.nrows, d.ncols, d_u8, s);
+  AXD_F1_CK(cudaStreamSynchronize(s));
+  AXD_F1_CK(cudaFree(d.d_streams));
+  d.d_streams = nullptr;
+  d.d_u8 = static_cast<uint8_t*>(u8_guard.release());
+  d.is_plain8 = true;
+  d.is_scaled_plain8 = true;
+  rem_budget -= net;
+  added_bytes += net;
+  ++unpacked_cnt;
+  return true;
 }
 
 DevFitq1Mat upload_fitq1_mat(const fitq::Fitq1MatrixView& mv, uint32_t* shared_sign_in = nullptr) {
@@ -560,19 +637,20 @@ struct FfnSlabLayout {
   size_t off_dn_signin = 0;
   size_t total_bytes = 0;
 
-  static FfnSlabLayout compute(const fitq::Fitq1LayerWeights& lw, int n_slice) {
+  static FfnSlabLayout compute(const fitq::Fitq1LayerWeights& lw, int n_slice,
+                               bool skip_dn_streams = false, bool skip_gu_streams = false) {
     FfnSlabLayout lo;
     if (n_slice <= 0) return lo;
     const bool has_g = lw.ffn_gate.is_packed();
     const bool has_g_os = (has_g && lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs() != nullptr);
     const bool has_u_os = (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs() != nullptr);
-    const size_t g_st = has_g ? fitq::packed_row_slice_streams_bytes(lw.ffn_gate, n_slice) : 0;
+    const size_t g_st = (has_g && !skip_gu_streams) ? fitq::packed_row_slice_streams_bytes(lw.ffn_gate, n_slice) : 0;
     const size_t g_sr = has_g ? (static_cast<size_t>(n_slice) * sizeof(uint16_t)) : 0;
     const size_t g_os = has_g_os ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t) : 0;
-    const size_t u_st = fitq::packed_row_slice_streams_bytes(lw.ffn_up, n_slice);
+    const size_t u_st = (!skip_gu_streams) ? fitq::packed_row_slice_streams_bytes(lw.ffn_up, n_slice) : 0;
     const size_t u_sr = static_cast<size_t>(n_slice) * sizeof(uint16_t);
     const size_t u_os = has_u_os ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t) : 0;
-    const size_t d_st = fitq::packed_col_slice_streams_bytes(lw.ffn_down, n_slice);
+    const size_t d_st = (!skip_dn_streams) ? fitq::packed_col_slice_streams_bytes(lw.ffn_down, n_slice) : 0;
     const size_t d_si = (lw.ffn_down.rot_in > 1 && lw.ffn_down.sign_in)
                             ? static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t)
                             : 0;
@@ -613,30 +691,52 @@ struct FfnSlabLayout {
     return lo;
   }
 
-  void pack_from_layer(const fitq::Fitq1LayerWeights& lw, int r0, int n_slice, uint8_t* dst) const {
+  void pack_from_layer(const fitq::Fitq1LayerWeights& lw, int r0, int n_slice, uint8_t* dst,
+                       bool skip_dn_streams = false, bool skip_gu_streams = false) const {
     if (n_slice <= 0) return;
     if (lw.ffn_gate.is_packed()) {
-      fitq::copy_packed_row_slice(
-          lw.ffn_gate, r0, n_slice,
-          reinterpret_cast<uint32_t*>(dst + off_gate_streams),
-          reinterpret_cast<uint16_t*>(dst + off_gate_srow),
-          (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs())
-              ? reinterpret_cast<uint32_t*>(dst + off_gate_osigns)
-              : nullptr);
+      if (!skip_gu_streams) {
+        fitq::copy_packed_row_slice(
+            lw.ffn_gate, r0, n_slice,
+            reinterpret_cast<uint32_t*>(dst + off_gate_streams),
+            reinterpret_cast<uint16_t*>(dst + off_gate_srow),
+            (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs())
+                ? reinterpret_cast<uint32_t*>(dst + off_gate_osigns)
+                : nullptr);
+      } else {
+        std::memcpy(dst + off_gate_srow, lw.ffn_gate.s_row + r0, static_cast<size_t>(n_slice) * sizeof(uint16_t));
+        if (lw.ffn_gate.rot_out > 1 && lw.ffn_gate.eff_out_signs()) {
+          std::memcpy(dst + off_gate_osigns, lw.ffn_gate.eff_out_signs() + (r0 / 32),
+                      static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t));
+        }
+      }
     }
-    fitq::copy_packed_row_slice(
-        lw.ffn_up, r0, n_slice,
-        reinterpret_cast<uint32_t*>(dst + off_up_streams),
-        reinterpret_cast<uint16_t*>(dst + off_up_srow),
-        (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs())
-            ? reinterpret_cast<uint32_t*>(dst + off_up_osigns)
-            : nullptr);
-    fitq::copy_packed_col_slice(
-        lw.ffn_down, r0, n_slice,
-        reinterpret_cast<uint32_t*>(dst + off_dn_streams),
-        (lw.ffn_down.rot_in > 1 && lw.ffn_down.sign_in)
-            ? reinterpret_cast<uint32_t*>(dst + off_dn_signin)
-            : nullptr);
+    if (!skip_gu_streams) {
+      fitq::copy_packed_row_slice(
+          lw.ffn_up, r0, n_slice,
+          reinterpret_cast<uint32_t*>(dst + off_up_streams),
+          reinterpret_cast<uint16_t*>(dst + off_up_srow),
+          (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs())
+              ? reinterpret_cast<uint32_t*>(dst + off_up_osigns)
+              : nullptr);
+    } else {
+      std::memcpy(dst + off_up_srow, lw.ffn_up.s_row + r0, static_cast<size_t>(n_slice) * sizeof(uint16_t));
+      if (lw.ffn_up.rot_out > 1 && lw.ffn_up.eff_out_signs()) {
+        std::memcpy(dst + off_up_osigns, lw.ffn_up.eff_out_signs() + (r0 / 32),
+                    static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t));
+      }
+    }
+    if (!skip_dn_streams) {
+      fitq::copy_packed_col_slice(
+          lw.ffn_down, r0, n_slice,
+          reinterpret_cast<uint32_t*>(dst + off_dn_streams),
+          (lw.ffn_down.rot_in > 1 && lw.ffn_down.sign_in)
+              ? reinterpret_cast<uint32_t*>(dst + off_dn_signin)
+              : nullptr);
+    } else if (lw.ffn_down.rot_in > 1 && lw.ffn_down.sign_in) {
+      std::memcpy(dst + off_dn_signin, lw.ffn_down.sign_in + (r0 / 32),
+                  static_cast<size_t>((n_slice + 31) / 32) * sizeof(uint32_t));
+    }
   }
 };
 
@@ -725,6 +825,8 @@ struct Fitq1LayerRuntime {
 
   // Static VRAM FFN slice [0 .. n_vram)
   uint8_t* d_vram_slab = nullptr;
+  uint8_t* d_dn_u8 = nullptr;
+  uint8_t* d_gu_u8 = nullptr;
   FfnSlabLayout vram_lo{};
 
   // Async PCIe DMA FFN slice [n_vram .. n_vram + n_dma)
@@ -986,6 +1088,22 @@ class Fitq1EngineBackend final : public EngineBackend {
       if (avail_ram > keep_free) unpack_u8_budget = avail_ram - keep_free;
     }
     const int unpack_threads = cpu_pool_ ? std::max(1, cpu_pool_->num_threads()) : 0;
+    GpuUnpackPolicy gpu_unpack_pol{};
+    if (!fitq1_a16_) {
+      const GpuUnpackPolicy cand_pol = load_gpu_unpack_policy();
+      if (cand_pol.enabled()) {
+        if (vx::dense_fitq1::fitq1_plain8_scaled_supported()) {
+          gpu_unpack_pol = cand_pol;
+        } else {
+          std::printf("[FITQ1-GPU-UNPACK] disabled on device %d (requires Ampere sm_80+; keeping packed weights)\n",
+                      cfg_.device);
+        }
+      }
+    }
+    int64_t gpu_unpack_rem = gpu_unpack_pol.budget_bytes;
+    int gpu_unpack_cnt = 0;
+    int64_t gpu_unpack_added = 0;
+    int gpu_unpack_t5_gu_cnt = 0;
 
     for (int l = stage_.l_begin; l < stage_.l_end; ++l) {
       const auto& ls = spec_.layers[static_cast<size_t>(l)];
@@ -1095,6 +1213,10 @@ class Fitq1EngineBackend final : public EngineBackend {
         }
       }
       rt.wo = upload_fitq1_mat(lw.wo);
+      if (gpu_unpack_pol.enabled() && gpu_unpack_pol.unpack_attn) {
+        try_gpu_unpack_dev_mat(rt.wqkvg, gpu_unpack_pol, gpu_unpack_rem, compute_stream_, gpu_unpack_cnt, gpu_unpack_added);
+        try_gpu_unpack_dev_mat(rt.wo, gpu_unpack_pol, gpu_unpack_rem, compute_stream_, gpu_unpack_cnt, gpu_unpack_added);
+      }
 
       // KV Cache allocation (NVFP4+FWHT32 OR INT8+FP16 scales OR FP16), Contiguous OR Dynamic Paged Pool!
       rt.swa_ring_cap = ls.is_sliding ? uniform_swa_ring_cap_ : 0;
@@ -1193,11 +1315,73 @@ class Fitq1EngineBackend final : public EngineBackend {
 
       // 1) Static VRAM FFN slice [0 .. n_vram)
       if (rt.n_vram > 0) {
-        rt.vram_lo = FfnSlabLayout::compute(lw, rt.n_vram);
+        const bool full_vram_ffn = (rt.n_dma == 0 && rt.n_cpu == 0);
+        bool unpack_dn = false;
+        bool unpack_gu = false;
+        if (full_vram_ffn && gpu_unpack_pol.enabled()) {
+          if (gpu_unpack_pol.unpack_dn && !use_a16_for_rot(rt.dn_rot_in) &&
+              gpu_unpack_pol.wants(rt.dn_code) &&
+              (spec_.n_embd & 127) == 0 && (rt.n_vram & 63) == 0 &&
+              (rt.dn_rot_out == 1 || rt.dn_rot_out == 128)) {
+            const size_t raw_b = static_cast<size_t>(spec_.n_embd) * static_cast<size_t>(rt.n_vram);
+            const size_t pk_b = packed_mat_stream_bytes(rt.dn_code, spec_.n_embd, rt.n_vram);
+            const int64_t net = static_cast<int64_t>(raw_b) - static_cast<int64_t>(pk_b);
+            if (net <= gpu_unpack_rem) {
+              unpack_dn = true;
+              gpu_unpack_rem -= net;
+              gpu_unpack_added += net;
+              ++gpu_unpack_cnt;
+            }
+          }
+          const bool want_gu_code = gpu_unpack_pol.wants(rt.gate_code) ||
+                                    (rt.gate_code == vx::dense_fitq1::kCodeT5 &&
+                                     gpu_unpack_t5_gu_cnt < gpu_unpack_pol.t5_gu_layers);
+          if (gpu_unpack_pol.unpack_gu && ls.has_ffn_gate &&
+              !use_a16_for_rot(rt.ffn_gate_rot_in) && !use_a16_for_rot(rt.ffn_up_rot_in) &&
+              lw.ffn_gate.code == lw.ffn_up.code && want_gu_code &&
+              (rt.n_vram & 127) == 0 && (spec_.n_embd & 63) == 0 &&
+              lw.ffn_gate.unit == lw.ffn_up.unit && lw.ffn_gate.c256 == lw.ffn_up.c256 &&
+              lw.ffn_gate.rot_out == lw.ffn_up.rot_out && (rt.gate_rot_out == 1 || rt.gate_rot_out == 128) &&
+              rt.gu_share_rot && (rt.gate_has_osigns == rt.up_has_osigns) &&
+              FfnSlabLayout::compute(lw, rt.n_vram).gu_fused_ok) {
+            const size_t raw_b = static_cast<size_t>(2 * rt.n_vram) * static_cast<size_t>(spec_.n_embd);
+            const size_t pk_b = packed_mat_stream_bytes(rt.gate_code, 2 * rt.n_vram, spec_.n_embd);
+            const int64_t net = static_cast<int64_t>(raw_b) - static_cast<int64_t>(pk_b);
+            if (net <= gpu_unpack_rem) {
+              unpack_gu = true;
+              gpu_unpack_rem -= net;
+              gpu_unpack_added += net;
+              ++gpu_unpack_cnt;
+              if (rt.gate_code == vx::dense_fitq1::kCodeT5) ++gpu_unpack_t5_gu_cnt;
+            }
+          }
+        }
+        rt.vram_lo = FfnSlabLayout::compute(lw, rt.n_vram, unpack_dn, unpack_gu);
         std::vector<uint8_t> tmp(rt.vram_lo.total_bytes, 0);
-        rt.vram_lo.pack_from_layer(lw, 0, rt.n_vram, tmp.data());
+        rt.vram_lo.pack_from_layer(lw, 0, rt.n_vram, tmp.data(), unpack_dn, unpack_gu);
         rt.d_vram_slab = static_cast<uint8_t*>(cuda_alloc_padded(rt.vram_lo.total_bytes));
         AXD_F1_CK(cudaMemcpy(rt.d_vram_slab, tmp.data(), rt.vram_lo.total_bytes, cudaMemcpyHostToDevice));
+        if (unpack_dn) {
+          const size_t pk_b = fitq::packed_col_slice_streams_bytes(lw.ffn_down, rt.n_vram);
+          ScopedCudaFree pk_guard{cuda_alloc_padded(pk_b)};
+          uint32_t* d_pk = static_cast<uint32_t*>(pk_guard.ptr);
+          AXD_F1_CK(cudaMemcpy(d_pk, lw.ffn_down.streams, pk_b, cudaMemcpyHostToDevice));
+          rt.d_dn_u8 = static_cast<uint8_t*>(cuda_alloc_padded(static_cast<size_t>(spec_.n_embd) * rt.n_vram));
+          vx::dense_fitq1::launch_m5_fitq1_unpack_to_u8(rt.dn_code, d_pk, spec_.n_embd, rt.n_vram, rt.d_dn_u8, compute_stream_);
+          AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+        }
+        if (unpack_gu) {
+          const size_t g_pk_b = fitq::packed_row_slice_streams_bytes(lw.ffn_gate, rt.n_vram);
+          const size_t u_pk_b = fitq::packed_row_slice_streams_bytes(lw.ffn_up, rt.n_vram);
+          ScopedCudaFree pk_guard{cuda_alloc_padded(g_pk_b + u_pk_b)};
+          uint8_t* d_pk = static_cast<uint8_t*>(pk_guard.ptr);
+          AXD_F1_CK(cudaMemcpy(d_pk, lw.ffn_gate.streams, g_pk_b, cudaMemcpyHostToDevice));
+          AXD_F1_CK(cudaMemcpy(d_pk + g_pk_b, lw.ffn_up.streams, u_pk_b, cudaMemcpyHostToDevice));
+          rt.d_gu_u8 = static_cast<uint8_t*>(cuda_alloc_padded(static_cast<size_t>(2 * rt.n_vram) * spec_.n_embd));
+          vx::dense_fitq1::launch_m5_fitq1_unpack_to_u8(rt.gate_code, reinterpret_cast<const uint32_t*>(d_pk),
+                                                        2 * rt.n_vram, spec_.n_embd, rt.d_gu_u8, compute_stream_);
+          AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+        }
       }
 
       // 2) Async PCIe DMA FFN slice [n_vram .. n_vram + n_dma)
@@ -1549,6 +1733,13 @@ class Fitq1EngineBackend final : public EngineBackend {
       AXD_F1_CK(cudaHostGetDevicePointer(&d_x_ready_flag_, h_x_ready_flag_, 0));
     }
 
+    if (gpu_unpack_cnt > 0) {
+      const char* ec = std::getenv("AXD_GPU_UNPACK_CODES");
+      std::printf("[FITQ1-GPU-UNPACK] gpu_u8_unpacked=%d mats (t5_gu=%d, net +%.2f GiB, codes=%s)\n",
+                  gpu_unpack_cnt, gpu_unpack_t5_gu_cnt,
+                  static_cast<double>(gpu_unpack_added) / (1024.0 * 1024.0 * 1024.0),
+                  ec ? ec : "");
+    }
     if (const char* ep = std::getenv("VXD_PROFILE_PREFILL"); ep && ep[0] == '1') {
       pf_prof_enabled_ = true;
       AXD_F1_CK(cudaEventCreate(&pf_ev0_));
@@ -1592,6 +1783,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       cf(rt.d_ffn_gate_sign_in); cf(rt.d_ffn_up_sign_in);
       cf(rt.d_dn_s_row); cf(rt.d_dn_out_signs);
       cf(rt.d_vram_slab);
+      cf(rt.d_dn_u8);
+      cf(rt.d_gu_u8);
       if (rt.h_dma_cuda_host) {
         chf(rt.h_dma_slab);
       } else {
@@ -3321,6 +3514,13 @@ class Fitq1EngineBackend final : public EngineBackend {
     }
     const bool use_a16 = use_a16_for_rot(w.rot_in);
     const float* x_f32_eff = use_a16 ? (x_rot_f32 ? x_rot_f32 : x_raw_opt) : nullptr;
+    if (w.is_scaled_plain8 && !use_a16) {
+      vx::dense_fitq1::launch_m5_fitq1_plain8_scaled_linear(
+          w.d_u8, w.d_s_row, w.d_out_signs, w.unit, w.c256, w.rot_out,
+          x_i8, x_scale, x_sum,
+          R, w.nrows, w.ncols, ld_y, add_to_y, y_out, y_tmp_opt, compute_stream_);
+      return;
+    }
     if (w.is_plain8) {
       vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
           w.d_u8, w.d_s_row, w.d_out_signs, w.rot_out,
@@ -3443,11 +3643,18 @@ class Fitq1EngineBackend final : public EngineBackend {
       segs.y[0] = d_gate_buf_; segs.end_row[0] = n_slice;     segs.ldy[0] = n_slice;
       segs.y[1] = d_up_buf_;   segs.end_row[1] = 2 * n_slice; segs.ldy[1] = n_slice;
       segs.nseg = 2;
-      vx::dense_fitq1::launch_m5_fitq1_packed_linear_segs(
-          rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
-          d_in_i8, d_in_scale, d_in_sum, gate_a16 ? d_in_f32 : nullptr,
-          M, 2 * n_slice, spec_.n_embd, segs, /*add_to_y=*/false, gate_a16, false,
-          compute_stream_, allow_imma4);
+      if (rt.d_gu_u8 && d_slab == rt.d_vram_slab && !gate_a16) {
+        vx::dense_fitq1::launch_m5_fitq1_plain8_scaled_linear_segs(
+            rt.d_gu_u8, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
+            d_in_i8, d_in_scale, d_in_sum,
+            M, 2 * n_slice, spec_.n_embd, segs, /*add_to_y=*/false, compute_stream_);
+      } else {
+        vx::dense_fitq1::launch_m5_fitq1_packed_linear_segs(
+            rt.gate_code, g_st, g_sr, g_os, rt.gate_unit, rt.gate_c256, rt.gate_rot_out,
+            d_in_i8, d_in_scale, d_in_sum, gate_a16 ? d_in_f32 : nullptr,
+            M, 2 * n_slice, spec_.n_embd, segs, /*add_to_y=*/false, gate_a16, false,
+            compute_stream_, allow_imma4);
+      }
       if (rt.d_b_ffn_gate) add_bias(d_gate_buf_, n_slice, rt.d_b_ffn_gate + r0_slice, M, n_slice);
       if (rt.d_b_ffn_up) add_bias(d_up_buf_, n_slice, rt.d_b_ffn_up + r0_slice, M, n_slice);
     } else {
@@ -3514,14 +3721,25 @@ class Fitq1EngineBackend final : public EngineBackend {
                    d_act_i8_, d_act_scale_, d_act_sum_, d_up_buf_);
     }
 
-    vx::dense_fitq1::launch_m5_fitq1_packed_linear(
-        rt.dn_code, d_st, rt.d_dn_s_row,
-        apply_dn_rot_out ? rt.d_dn_out_signs : nullptr,
-        rt.dn_unit, rt.dn_c256,
-        apply_dn_rot_out ? rt.dn_rot_out : 1,
-        d_act_i8_, d_act_scale_, d_act_sum_, dn_a16 ? d_up_buf_ : nullptr,
-        M, spec_.n_embd, n_slice, spec_.n_embd, /*add_to_y=*/acc_init, dn_a16, false,
-        d_ytilde_out, d_dn_tmp, compute_stream_, allow_imma4);
+    if (rt.d_dn_u8 && d_slab == rt.d_vram_slab && !dn_a16) {
+      vx::dense_fitq1::launch_m5_fitq1_plain8_scaled_linear(
+          rt.d_dn_u8, rt.d_dn_s_row,
+          apply_dn_rot_out ? rt.d_dn_out_signs : nullptr,
+          rt.dn_unit, rt.dn_c256,
+          apply_dn_rot_out ? rt.dn_rot_out : 1,
+          d_act_i8_, d_act_scale_, d_act_sum_,
+          M, spec_.n_embd, n_slice, spec_.n_embd, /*add_to_y=*/acc_init,
+          d_ytilde_out, d_dn_tmp, compute_stream_);
+    } else {
+      vx::dense_fitq1::launch_m5_fitq1_packed_linear(
+          rt.dn_code, d_st, rt.d_dn_s_row,
+          apply_dn_rot_out ? rt.d_dn_out_signs : nullptr,
+          rt.dn_unit, rt.dn_c256,
+          apply_dn_rot_out ? rt.dn_rot_out : 1,
+          d_act_i8_, d_act_scale_, d_act_sum_, dn_a16 ? d_up_buf_ : nullptr,
+          M, spec_.n_embd, n_slice, spec_.n_embd, /*add_to_y=*/acc_init, dn_a16, false,
+          d_ytilde_out, d_dn_tmp, compute_stream_, allow_imma4);
+    }
     if (rt.has_ffn_dn_lora && apply_dn_rot_out) {
       apply_lora_target(rt, model::LoraTarget::FfnDown, d_gate_buf_, n_slice,
                         M, d_ytilde_out, spec_.n_embd, r0_slice, n_slice, 0, 0);
@@ -3685,13 +3903,21 @@ class Fitq1EngineBackend final : public EngineBackend {
         segs.ldy[i] = rt.qkvg_ldy[i];
       }
       const bool attn_imma4 = allow_attn_imma4 && (M >= 65);
-      vx::dense_fitq1::launch_m5_fitq1_packed_linear_segs(
-          rt.wqkvg.code, rt.wqkvg.d_streams, rt.wqkvg.d_s_row, rt.wqkvg.d_out_signs,
-          rt.wqkvg.unit, rt.wqkvg.c256, rt.wqkvg.rot_out,
-          d_act_i8_, d_act_scale_, d_act_sum_,
-          qkvg_a16 ? d_rot_f32_tmp_ : nullptr,
-          M, rt.wqkvg.nrows, rt.wqkvg.ncols, segs, /*add_to_y=*/false,
-          qkvg_a16, false, compute_stream_, attn_imma4);
+      if (rt.wqkvg.is_scaled_plain8 && !qkvg_a16) {
+        vx::dense_fitq1::launch_m5_fitq1_plain8_scaled_linear_segs(
+            rt.wqkvg.d_u8, rt.wqkvg.d_s_row, rt.wqkvg.d_out_signs,
+            rt.wqkvg.unit, rt.wqkvg.c256, rt.wqkvg.rot_out,
+            d_act_i8_, d_act_scale_, d_act_sum_,
+            M, rt.wqkvg.nrows, rt.wqkvg.ncols, segs, /*add_to_y=*/false, compute_stream_);
+      } else {
+        vx::dense_fitq1::launch_m5_fitq1_packed_linear_segs(
+            rt.wqkvg.code, rt.wqkvg.d_streams, rt.wqkvg.d_s_row, rt.wqkvg.d_out_signs,
+            rt.wqkvg.unit, rt.wqkvg.c256, rt.wqkvg.rot_out,
+            d_act_i8_, d_act_scale_, d_act_sum_,
+            qkvg_a16 ? d_rot_f32_tmp_ : nullptr,
+            M, rt.wqkvg.nrows, rt.wqkvg.ncols, segs, /*add_to_y=*/false,
+            qkvg_a16, false, compute_stream_, attn_imma4);
+      }
     } else if (rt.wqkv.valid) {
       if (!shared_rot_ready) {
         apply_norm(d_xt, rt.d_attn_norm, rt.d_attn_norm_bias, M, d_x_norm_);
