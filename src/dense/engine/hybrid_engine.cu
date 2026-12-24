@@ -2582,12 +2582,14 @@ struct GgufEngineImpl {
 
   void maybe_prefetch_vtq_strip0(uint32_t type, const uint8_t* d_w, int N_total, int K,
                                  int first_seg_rows, bool is_qp, bool is_prefill_chunk, int M) {
-    if (!is_prefill_chunk || M < 32 || !use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
+    if (!is_prefill_chunk || !use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
     if (d_w_full_f16 == nullptr || w_full_f16_bytes == 0) return;
     if (is_vtq_type(type)) {
+      if (M < kern::gpu::vtq_unpack_min_m_for_device(is_qp)) return;
       kern::gpu::prefetch_vtq_strip0_cuda(compute_stream, type, d_w, N_total, K, first_seg_rows,
                                           d_w_full_f16, w_full_f16_bytes, is_qp);
     } else if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(type))) {
+      if (M < 32) return;
       kern::gpu::prefetch_nvfp4_strip0_cuda(compute_stream, d_w, N_total, K, first_seg_rows,
                                             d_w_full_f16, w_full_f16_bytes, is_qp);
     }

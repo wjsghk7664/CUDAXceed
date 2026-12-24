@@ -1026,9 +1026,17 @@ inline void launch_qkv_prep_and_cache_write(
       d_rope_inv_freq, rope_mscale);
 }
 
+// Multi-Sequence Batched FlashAttention descriptor (Continuous Batching: Pure AR + Batched SpecDecode + Batched Prefill)
+struct BatchSeqDesc {
+  int32_t tok_offset;   // Start row in flat batch [0 .. total_M)
+  int32_t tok_count;    // Number of tokens for this sequence in this batch
+  int32_t kv_base;      // Physical KV row base for this slot (slot_id * slot_stride)
+  int32_t prefix_len;   // Committed logical length of this slot BEFORE this step
+};
+
 // Fast Specialized `head_dim == 128` Online-Softmax Multi-Warp FlashDecoding (`4.7 KiB` SMEM vs `18.5 KiB`,
 // `o_acc[4]` vs `o_acc[16]`, `__expf` Volta SFU, ZERO integer `%` inside KV loop -> 2-3x faster Decode/Tree Attention!):
-template <bool KV_INT8 = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false>
 static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -1045,7 +1053,10 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ prefix_len_ptr = nullptr,
     const int32_t* __restrict__ block_table = nullptr,
-    const int32_t* __restrict__ vision_block_id = nullptr) {
+    const int32_t* __restrict__ vision_block_id = nullptr,
+    const BatchSeqDesc* __restrict__ seqs = nullptr,
+    const int32_t* __restrict__ tok_seq_id = nullptr,
+    int block_table_stride = 0) {
   constexpr int kWarps = 8;
   __shared__ alignas(16) float s_q[128];
   __shared__ alignas(16) int8_t s_q_i8[128];
@@ -1083,11 +1094,13 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
     __syncthreads();
   }
 
-  const int eff_prefix_len = prefix_len_ptr ? prefix_len_ptr[0] : prefix_len;
-  const int pos_m = positions[m];
+  const int eff_prefix_len = (!IS_BATCH && prefix_len_ptr) ? prefix_len_ptr[0] : prefix_len;
+  const BatchSeqDesc sd = IS_BATCH ? seqs[tok_seq_id[m]] : BatchSeqDesc{0, M, 0, eff_prefix_len};
+  const int m_local = IS_BATCH ? (m - sd.tok_offset) : m;
+  const int pos_m = positions ? positions[m] : (sd.prefix_len + m_local);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
-  const int hist_end = min(eff_prefix_len, pos_m + 1);
+  const int hist_end = min(sd.prefix_len, pos_m + 1);
 
   int32_t qp = 0;
   float q_reg[4];
@@ -1152,34 +1165,37 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention_d128(
   };
 
   const int ring_mod = kv_ring_cap;
-  if (block_table != nullptr) {
+  const bool use_bt = (block_table != nullptr) && (!IS_BATCH || block_table_stride > 0);
+  const int32_t* bt_row = use_bt ? (IS_BATCH ? (block_table + sd.kv_base * block_table_stride) : block_table) : nullptr;
+  if (bt_row != nullptr) {
     for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
-      const int bid = block_table[t >> 4];
+      const int bid = bt_row[t >> 4];
       if (bid >= 0) attend_slot((bid << 4) + (t & 15));
     }
   } else if (hist_begin + warp < hist_end) {
-    int slot = is_sliding ? ((hist_begin + warp) % ring_mod) : (hist_begin + warp);
+    int rel = is_sliding ? ((hist_begin + warp) % ring_mod) : (hist_begin + warp);
     for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
-      attend_slot(slot);
-      slot += kWarps;
-      if (is_sliding && slot >= ring_mod) slot -= ring_mod;
+      attend_slot(sd.kv_base + rel);
+      rel += kWarps;
+      if (is_sliding && rel >= ring_mod) rel -= ring_mod;
     }
   }
 
   const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
-  for (int j = warp; j < M; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
-    if (visible && positions[j] >= min_pos) {
+  for (int j = warp; j < sd.tok_count; j += kWarps) {
+    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
+    const int pj = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
+    if (visible && pj >= min_pos) {
       int slot;
       if (kv_slots) {
-        slot = kv_slots[j];
-      } else if (block_table) {
-        const int pj = positions[j];
-        const int bid = block_table[pj >> 4];
+        slot = kv_slots[sd.tok_offset + j];
+      } else if (bt_row) {
+        const int bid = bt_row[pj >> 4];
         if (bid < 0) continue;
         slot = (bid << 4) + (pj & 15);
       } else {
-        slot = is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j);
+        slot = IS_BATCH ? (sd.kv_base + (is_sliding ? (pj % ring_mod) : pj))
+                        : (is_sliding ? ((eff_prefix_len + j) % ring_mod) : (eff_prefix_len + j));
       }
       attend_slot(slot);
     }
@@ -1278,7 +1294,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
   }
 
   const int eff_prefix_len = prefix_len_ptr ? prefix_len_ptr[0] : prefix_len;
-  const int pos_m = positions[m];
+  const int pos_m = positions ? positions[m] : (eff_prefix_len + m);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
   const int hist_end = min(eff_prefix_len, pos_m + 1);
@@ -1424,7 +1440,7 @@ static __global__ void __launch_bounds__(256) k_flash_tree_attention(
   const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
   const int vb_m = (vision_block_id != nullptr && tree_mask == nullptr) ? vision_block_id[m] : -1;
   for (int j = warp; j < M; j += kWarps) {
-    const int pj = positions[j];
+    const int pj = positions ? positions[j] : (eff_prefix_len + j);
     bool visible = false;
     if (tree_mask) {
       visible = (((mask_m >> j) & 1u) != 0u) && (pj >= min_pos);
@@ -1864,14 +1880,6 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m8n8k4_d128_sm7
 __device__ __forceinline__ int fa86_a128_16B(int r, int c8) {
   return r * 128 + ((c8 ^ (r & 7)) << 3);
 }
-
-// Multi-Sequence Batched FlashAttention descriptor (Continuous Batching: Pure AR + Batched SpecDecode + Batched Prefill)
-struct BatchSeqDesc {
-  int32_t tok_offset;   // Start row in flat batch [0 .. total_M)
-  int32_t tok_count;    // Number of tokens for this sequence in this batch
-  int32_t kv_base;      // Physical KV row base for this slot (slot_id * slot_stride)
-  int32_t prefix_len;   // Committed logical length of this slot BEFORE this step
-};
 
 struct alignas(16) FlashPrefillSm86D128Smem {
   __half q[128 * 128];     // 32,768 B (16B XOR-swizzled via fa86_a128_16B)
@@ -4369,7 +4377,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
 }
 
 // Fast Volta (sm_70) / Fallback Register-Pipelined Wide FlashDecoding for `HEAD_DIM == 256` & `HEAD_DIM == 512`
-template <bool KV_INT8, int HEAD_DIM, int WARPS = (HEAD_DIM == 512 ? 4 : 8)>
+template <bool KV_INT8, int HEAD_DIM, int WARPS = (HEAD_DIM == 512 ? 4 : 8), bool IS_BATCH = false>
 static __global__ void __launch_bounds__(WARPS * 32) k_flash_tree_attention_wide(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -4386,7 +4394,10 @@ static __global__ void __launch_bounds__(WARPS * 32) k_flash_tree_attention_wide
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ prefix_len_ptr = nullptr,
     const int32_t* __restrict__ block_table = nullptr,
-    const int32_t* __restrict__ vision_block_id = nullptr) {
+    const int32_t* __restrict__ vision_block_id = nullptr,
+    const BatchSeqDesc* __restrict__ seqs = nullptr,
+    const int32_t* __restrict__ tok_seq_id = nullptr,
+    int block_table_stride = 0) {
   static_assert(HEAD_DIM == 256 || HEAD_DIM == 512, "k_flash_tree_attention_wide requires HEAD_DIM 256 or 512");
   constexpr int kWarps = WARPS;
   constexpr int kN4 = HEAD_DIM / 128;
@@ -4432,11 +4443,13 @@ static __global__ void __launch_bounds__(WARPS * 32) k_flash_tree_attention_wide
     }
   }
 
-  const int eff_prefix_len = prefix_len_ptr ? prefix_len_ptr[0] : prefix_len;
-  const int pos_m = positions[m];
+  const int eff_prefix_len = (!IS_BATCH && prefix_len_ptr) ? prefix_len_ptr[0] : prefix_len;
+  const BatchSeqDesc sd = IS_BATCH ? seqs[tok_seq_id[m]] : BatchSeqDesc{0, M, 0, eff_prefix_len};
+  const int m_local = IS_BATCH ? (m - sd.tok_offset) : m;
+  const int pos_m = positions ? positions[m] : (sd.prefix_len + m_local);
   const int min_pos = is_sliding ? max(0, pos_m - sliding_window + 1) : 0;
   const int hist_begin = max(0, min_pos);
-  const int hist_end = min(eff_prefix_len, pos_m + 1);
+  const int hist_end = min(sd.prefix_len, pos_m + 1);
   const bool has_softcap = (softcap > 0.0f);
 
   float o_acc[kN4 * 4];
@@ -4533,34 +4546,38 @@ static __global__ void __launch_bounds__(WARPS * 32) k_flash_tree_attention_wide
     }
   };
 
+  const bool use_bt = (block_table != nullptr) && (!IS_BATCH || block_table_stride > 0);
+  const int32_t* bt_row = use_bt ? (IS_BATCH ? (block_table + sd.kv_base * block_table_stride) : block_table) : nullptr;
   if (hist_begin + warp < hist_end) {
-    if (block_table) {
+    if (bt_row) {
       for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
-        const int bid = block_table[t >> 4];
+        const int bid = bt_row[t >> 4];
         if (bid >= 0) attend_slot((bid << 4) + (t & 15));
       }
     } else {
-      int slot = is_sliding ? ((hist_begin + warp) % kv_ring_cap) : (hist_begin + warp);
+      int rel = is_sliding ? ((hist_begin + warp) % kv_ring_cap) : (hist_begin + warp);
       for (int t = hist_begin + warp; t < hist_end; t += kWarps) {
-        attend_slot(slot);
-        slot += kWarps;
-        if (is_sliding && slot >= kv_ring_cap) slot -= kv_ring_cap;
+        attend_slot(sd.kv_base + rel);
+        rel += kWarps;
+        if (is_sliding && rel >= kv_ring_cap) rel -= kv_ring_cap;
       }
     }
   }
   const uint32_t mask_m = tree_mask ? tree_mask[m] : 0u;
-  for (int j = warp; j < M; j += kWarps) {
-    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m);
-    if (visible && positions[j] >= min_pos) {
+  for (int j = warp; j < sd.tok_count; j += kWarps) {
+    const bool visible = tree_mask ? (((mask_m >> j) & 1u) != 0u) : (j <= m_local);
+    const int pj = positions ? positions[sd.tok_offset + j] : (sd.prefix_len + j);
+    if (visible && pj >= min_pos) {
       int slot;
       if (kv_slots) {
-        slot = kv_slots[j];
-      } else if (block_table) {
-        const int bid = block_table[positions[j] >> 4];
+        slot = kv_slots[sd.tok_offset + j];
+      } else if (bt_row) {
+        const int bid = bt_row[pj >> 4];
         if (bid < 0) continue;
-        slot = (bid << 4) + (positions[j] & 15);
+        slot = (bid << 4) + (pj & 15);
       } else {
-        slot = is_sliding ? ((eff_prefix_len + j) % kv_ring_cap) : (eff_prefix_len + j);
+        slot = IS_BATCH ? (sd.kv_base + (is_sliding ? (pj % kv_ring_cap) : pj))
+                        : (is_sliding ? ((eff_prefix_len + j) % kv_ring_cap) : (eff_prefix_len + j));
       }
       attend_slot(slot);
     }
@@ -7415,6 +7432,30 @@ inline void launch_flash_attention_batch(
     }
   }
   const dim3 attn_grid(static_cast<unsigned>(n_head), static_cast<unsigned>(total_M));
+  if (head_dim == 128) {
+    k_flash_tree_attention_d128<KV_INT8, true><<<attn_grid, 256, 0, stream>>>(
+        d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
+        attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+        d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+        d_block_tables, nullptr, d_seqs, d_tok_seq_id, block_table_stride);
+    return;
+  }
+  if (head_dim == 256) {
+    k_flash_tree_attention_wide<KV_INT8, 256, 8, true><<<attn_grid, 256, 0, stream>>>(
+        d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
+        attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+        d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+        d_block_tables, nullptr, d_seqs, d_tok_seq_id, block_table_stride);
+    return;
+  }
+  if (head_dim == 512) {
+    k_flash_tree_attention_wide<KV_INT8, 512, 4, true><<<attn_grid, 128, 0, stream>>>(
+        d_q, d_k_cache, d_v_cache, total_M, max_prefix_len, n_head, n_head_kv,
+        attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+        d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+        d_block_tables, nullptr, d_seqs, d_tok_seq_id, block_table_stride);
+    return;
+  }
   k_flash_batch_generic<KV_INT8><<<attn_grid, 256, 0, stream>>>(
       d_q, d_k_cache, d_v_cache, d_seqs, d_tok_seq_id,
       n_head, n_head_kv, head_dim, attn_scale, softcap,

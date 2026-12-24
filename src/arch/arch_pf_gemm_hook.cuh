@@ -117,6 +117,11 @@ inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t sla
 }
 
 inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  if (cc == 70 || cc == 700) {
+    if (volta_pf::try_launch_pf_kcheck_t64(type, a, grid, s, cc)) return true;
+  }
+#endif
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (cc == 120 || cc == 121 || cc == 1200 || cc == 1210) {
     if (blackwell_pf::try_launch_pf_kcheck_t64(type, a, grid, s, cc)) return true;

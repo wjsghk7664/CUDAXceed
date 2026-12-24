@@ -7239,6 +7239,22 @@ inline void dispatch_fitq_linear_typed(cudaStream_t stream, const uint8_t* d_w, 
   }
 }
 
+inline int vtq_sm70_unpack_min_m() {
+  static const int thr = []() {
+    const char* e = std::getenv("VXD_VTQ_SM70_UNPACK_M");
+    if (e && *e) return std::max(32, std::atoi(e));
+    // Empirically optimal Volta sm_70 crossover: M <= 128 uses fused `k_vtq_qp_tc_m64_sm70`
+    // (eliminating the M=64 C=4 strip-unpack cliff: +85% at C=4, +18% at C=8), while M >= 129
+    // uses strip-unpack + cuBLAS Tensor Core (preserving C=16 and 4K-32K prefill throughput).
+    return 129;
+  }();
+  return thr;
+}
+
+inline int vtq_unpack_min_m_for_device(bool is_qp) {
+  return (is_qp && current_device_cc_major() == 7) ? vtq_sm70_unpack_min_m() : 32;
+}
+
 template <int VTYPE>
 inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
                                         const __half* d_x_rot_qp_f16, int M,
@@ -7249,14 +7265,15 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                               cap_st == cudaStreamCaptureStatusNone)) {
+      constexpr int m1_carve = (VTYPE == vx::quant::vtq::kVTQ_T3P5) ? 25 : 0;
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, m1_carve);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, m1_carve);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, false>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, m1_carve);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, false>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 0);
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, m1_carve);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, false, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m8_sm70<VTYPE, OutSeg4, true, true>,
@@ -7280,6 +7297,14 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m32_sm70<VTYPE, OutSeg4, false, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m32_sm70<VTYPE, OutSeg4, true, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, false, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, true, true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, false, false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, true, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, false, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -7353,7 +7378,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   }
   const bool aligned8 = ((N & 7) == 0);
 
-  const int m_step = (cc_maj >= 8) ? 16 : 32;
+  const int m_step = (cc_maj >= 8) ? 16 : 64;
   for (int m0 = 0; m0 < M; m0 += m_step) {
     const int mn = std::min(m_step, M - m0);
     const __half* x_sub = d_x_rot_qp_f16 + static_cast<size_t>(m0) * K;
@@ -7481,7 +7506,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S, d_ws, d_cnt);
         }
       }
-    } else {
+    } else if (mn <= 32) {
       // Single-Pass `M = 17..32` (`2 CTAs/SM = 160 CTAs/wave` on 80-SM V100; wave-aligned batch-invariant Split-K `S32`):
       int S32 = 1;
       const int want_s32 = select_vtq_split_k(N, K, sms, /*tile_rows=*/64, /*ctas_per_sm=*/2, sk_mode);
@@ -7511,6 +7536,38 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
         } else {
           vtq_gpu::k_vtq_qp_tc_m32_sm70<VTYPE, OutSeg4, true, false><<<grid, 256, 0, stream>>>(
               d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S32, d_ws, d_cnt);
+        }
+      }
+    } else {
+      // Single-Pass `M = 33..64` (`32 rows x 64 tokens/CTA`, `2 CTAs/SM = 160 CTAs/wave` on 80-SM V100):
+      int S64 = 1;
+      const int want_s64 = select_vtq_split_k(N, K, sms, /*tile_rows=*/32, /*ctas_per_sm=*/2, sk_mode);
+      if (want_s64 > 1) {
+        if (!d_ws || !d_cnt) {
+          const auto sc = get_volta_splitk_scratch(stream);
+          d_ws = sc.d_ws;
+          d_cnt = sc.d_cnt;
+          ws_elems = sc.ws_elems;
+          sc_max_tiles = sc.max_tiles;
+        }
+        if (fits_ws(want_s64, 64, n_tiles_32)) S64 = want_s64;
+      }
+      if (S64 <= 1) {
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, false, true><<<n_tiles_32, 256, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+        } else {
+          vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, false, false><<<n_tiles_32, 256, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, 1, nullptr, nullptr);
+        }
+      } else {
+        const dim3 grid(static_cast<unsigned>(n_tiles_32), static_cast<unsigned>(S64));
+        if (aligned8) {
+          vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, true, true><<<grid, 256, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S64, d_ws, d_cnt);
+        } else {
+          vtq_gpu::k_vtq_qp_tc_m64_sm70<VTYPE, OutSeg4, true, false><<<grid, 256, 0, stream>>>(
+              d_w_qp, N, K, x_sub, mn, sub_segs, accumulate, S64, d_ws, d_cnt);
         }
       }
     }
@@ -7935,7 +7992,8 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
       return;
     }
     if ((force_wmma_fp16 || cc_maj >= 7) && d_x_rot_qp_f16 != nullptr) {
-      if (M >= 32 && d_w_unpack_scratch != nullptr) {
+      const int unpack_min_m = (cc_maj == 7 && is_qp) ? vtq_sm70_unpack_min_m() : 32;
+      if (M >= unpack_min_m && d_w_unpack_scratch != nullptr) {
         if (!force_wmma_fp16 && device_supports_sm120a_fp4(stream) && bxd_mxfp8_vtq_prefill() && (K & 127) == 0) {
           drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
           if (mxfp8_gpu::launch_vtq_mxfp8_prefill_sm120<VTYPE, OutSeg4>(

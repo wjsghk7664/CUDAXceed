@@ -3448,7 +3448,8 @@ struct GgufTpState {
   void maybe_prefetch_vtq_strip0(int r, uint32_t type, const uint8_t* d_w, int N_total, int K,
                                  int first_seg_rows, bool is_qp, bool is_prefill_chunk, int M) {
     const auto& rs = rk[r];
-    if (!is_prefill_chunk || M < 32 || !is_vtq_type(type) || !rs.use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
+    if (!is_prefill_chunk || !is_vtq_type(type) || !rs.use_wmma_fp16 || cfg.exact_fp32_fitq || !cfg.allow_imma) return;
+    if (M < kern::gpu::vtq_unpack_min_m_for_device(is_qp)) return;
     if (rs.d_w_full_f16 == nullptr || rs.w_full_f16_bytes == 0) return;
     kern::gpu::prefetch_vtq_strip0_cuda(rs.compute_stream, type, d_w, N_total, K, first_seg_rows,
                                         rs.d_w_full_f16, rs.w_full_f16_bytes, is_qp);

@@ -3206,6 +3206,12 @@ struct Prefiller::Impl {
                                                                        w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
       const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
+      const bool vtq_gu_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
+                                 gu_is_vtq && ((D.H % 128) == 0) &&
+                                 (((w.slab_gu / D.ff) & 1) == 0) && ((w.slab_gu & 1) == 0);
+      const bool vtq_dn_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
+                                 dn_is_vtq && ((D.ff % 128) == 0) &&
+                                 ((w.down_row & 1) == 0) && (((2 * w.slab_gu) & 1) == 0);
 #if defined(CX_ARCH_PACK_BLACKWELL)
       const bool bw_vtq_moe =
           !use_hilo && !pf_repro_or_exact() && !dev_shared &&
@@ -3228,6 +3234,9 @@ struct Prefiller::Impl {
         if (fitq_gu_prerot) {
           pf_fitq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
                                                                   PG.h, PG.l, PG.s, PG.sum, n_tiles);
+        } else if (vtq_gu_prerot) {
+          pf_vtq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
+                                                                 PG.h, PG.l, PG.s, PG.sum, n_tiles);
         } else {
           pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
                                                              PG.h, PG.l, PG.s, PG.sum, n_tiles);
@@ -3289,6 +3298,9 @@ struct Prefiller::Impl {
           if (fitq_gu_prerot) {
             pf_fitq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
                                                                     PG.h, PG.l, PG.s, PG.sum, n_tiles);
+          } else if (vtq_gu_prerot) {
+            pf_vtq_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, order, npos, D.H, k_keep, use_hilo,
+                                                                   PG.h, PG.l, PG.s, PG.sum, n_tiles);
           } else {
             pf_gather_x_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(PA.h, PA.l, PA.s, PA.sum, order, npos, D.H, k_keep, use_hilo,
                                                                PG.h, PG.l, PG.s, PG.sum, n_tiles);
@@ -3339,7 +3351,7 @@ struct Prefiller::Impl {
         a.xh = PG.h, a.xl = PG.l, a.xs = PG.s, a.xsum = PG.sum;
         a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
         a.pos_x = 1, a.pos_o = 1;  // the gathered row in, one h row per position out
-        a.fitq_prerot = fitq_gu_prerot ? 1 : 0;
+        a.fitq_prerot = (fitq_gu_prerot || vtq_gu_prerot) ? 1 : 0;
         a.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         if (w.t_gu == T_F32 && a.exact_f32) {
           a.raw_x = PA.raw_x, a.raw_ldx = PA.raw_ldx;
@@ -3350,7 +3362,7 @@ struct Prefiller::Impl {
         a.sm61_dp4a = pf_repro_or_exact() ? 0 : -1;
         a.flags = d_flags;
         const dim3 gu_grid((D.ff + kPfRows - 1) / kPfRows, gy);
-        if (tpep && !fitq_gu_prerot && pf_tpep_launch_moe_gu_silu(w.t_gu, a, w.slab_gu, hbuf, gu_grid, cs)) {
+        if (tpep && !fitq_gu_prerot && !vtq_gu_prerot && pf_tpep_launch_moe_gu_silu(w.t_gu, a, w.slab_gu, hbuf, gu_grid, cs)) {
           PB.raw_x = hbuf;
           PB.raw_ldx = D.ff;
           pf_tpep_prep_x_dyn(hbuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum, cs);
@@ -3365,6 +3377,12 @@ struct Prefiller::Impl {
             PB.raw_x = nullptr;
             PB.raw_ldx = 0;
             pf_fitq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
+                gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
+            VX_CK(cudaGetLastError());
+          } else if (vtq_dn_prerot) {
+            PB.raw_x = nullptr;
+            PB.raw_ldx = 0;
+            pf_vtq_silu_mul_prep_kernel<<<(npos + 7) / 8, 256, 0, cs>>>(
                 gbuf, ubuf, D.ff, npos, n_tiles, order, PB.h, use_hilo ? PB.l : nullptr, PB.s, PB.sum);
             VX_CK(cudaGetLastError());
           } else if (use_tpep_moe_plan) {
@@ -3386,7 +3404,7 @@ struct Prefiller::Impl {
         dn.xh = PB.h, dn.xl = PB.l, dn.xs = PB.s, dn.xsum = PB.sum;
         dn.tiles = tiles, dn.n_tiles = n_tiles, dn.order = order;
         dn.pos_x = 1, dn.o_div = k_keep;  // the position's h in, added into the cell's token row
-        dn.fitq_prerot = fitq_dn_prerot ? 1 : 0;
+        dn.fitq_prerot = (fitq_dn_prerot || vtq_dn_prerot) ? 1 : 0;
         dn.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         dn.mode = PF_OUT_FX;
         dn.yfx = yfx;
