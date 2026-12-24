@@ -805,14 +805,21 @@ class Fitq1EngineBackend final : public EngineBackend {
       AXD_F1_CK(cudaEventCreateWithFlags(&ev_pf_cpu_consumed_[i], cudaEventDisableTiming));
     }
 
-    bool any_cpu_slice = false;
+    bool any_cpu_a8_slice = false;
     for (int l = stage_.l_begin; l < stage_.l_end; ++l) {
-      if (plan_.layers[static_cast<size_t>(l)].cpu_neurons() > 0) {
-        any_cpu_slice = true;
+      if (plan_.layers[static_cast<size_t>(l)].cpu_neurons() <= 0) continue;
+      const auto& ls_l = spec_.layers[static_cast<size_t>(l)];
+      const auto& lw_l = fw.layers[static_cast<size_t>(l)];
+      const bool layer_a16 =
+          use_a16_for_rot(lw_l.ffn_up.rot_in) ||
+          use_a16_for_rot(lw_l.ffn_down.rot_in) ||
+          (ls_l.has_ffn_gate && use_a16_for_rot(lw_l.ffn_gate.rot_in));
+      if (!layer_a16) {
+        any_cpu_a8_slice = true;
         break;
       }
     }
-    if (any_cpu_slice) {
+    if (any_cpu_a8_slice) {
       const int req_t = (cfg_.cpu_threads > 0) ? cfg_.cpu_threads : 0;
       cpu_pool_ = std::make_unique<vx::dense_fitq1_cpu::Fitq1DenseFfnCpuPool>(
           req_t, plan_.hw.active_numa_nodes, vx::dense_fitq1_cpu::select_cpu_isa());
@@ -892,7 +899,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       return e && e[0] == '1';
     }();
     uint64_t unpack_u8_budget = 0;
-    if (!disable_unpack_u8 && !cfg_.exact_fp32_fitq && cpu_pool_ &&
+    if (!disable_unpack_u8 && !fitq1_a16_ && cpu_pool_ &&
         cpu_pool_->isa() == vx::dense_fitq1_cpu::CpuIsa::Avx2) {
       const auto hm = vx::platform::memory_info();
       const uint64_t avail_ram = (hm.available > 0) ? hm.available : plan_.hw.host_ram_avail_bytes;
@@ -1159,9 +1166,10 @@ class Fitq1EngineBackend final : public EngineBackend {
         max_cpu_slab_bytes = std::max(max_cpu_slab_bytes, rt.cpu_lo.total_bytes);
 
         // Pre-unpack compressed FITQ 1.0 tiles into NUMA-local row-major uint8_t for zero-decode AVX2 GEMM!
+        // Skip layers that require A16 (FP32) since their CPU slab streams over PCIe DMA to GPU A16 kernels.
         const size_t u8_mat_bytes = align64(static_cast<size_t>(rt.n_cpu) * static_cast<size_t>(spec_.n_embd));
         const size_t u8_total = u8_mat_bytes * 3u + 64u;
-        if (unpack_u8_budget >= u8_total) {
+        if (cpu_pool_ && !layer_ffn_requires_gpu_a16(ls, rt) && unpack_u8_budget >= u8_total) {
           rt.h_cpu_u8_slab = kern::cpu::alloc_numa_bytes(u8_total, cpu_node);
           if (rt.h_cpu_u8_slab) {
             rt.h_cpu_u8_alloc_bytes = u8_total;
@@ -1437,7 +1445,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                               cudaHostAllocDefault));
       h_embd_stage_cap_ = kMaxSpecWindow;
     }
-    if (any_cpu_slice) {
+    if (cpu_pool_) {
       const size_t cpu_m_cap = static_cast<size_t>((max_slots_ > 1) ? kMaxBatchTokens : kMaxSpecWindow);
       AXD_F1_CK(cudaHostAlloc(&h_cpu_i8_pin_, cpu_m_cap * spec_.n_embd * sizeof(int8_t),
                               cudaHostAllocMapped));
@@ -3065,6 +3073,14 @@ class Fitq1EngineBackend final : public EngineBackend {
     return fitq1_a16_ || (rot_in <= 1);
   }
 
+  bool layer_ffn_requires_gpu_a16(const model::LayerSpec& ls, const Fitq1LayerRuntime& rt) const noexcept {
+    // CPU AVX2 FFN pool is A8-only; any FFN layer requiring A16 (meta.activation_route="a16", --exact, or rot_in<=1)
+    // must execute its offloaded CPU slab on the GPU A16 streaming path instead of quantizing to A8.
+    return use_a16_for_rot(rt.ffn_up_rot_in) ||
+           use_a16_for_rot(rt.dn_rot_in) ||
+           (ls.has_ffn_gate && use_a16_for_rot(rt.ffn_gate_rot_in));
+  }
+
   void rotate_input(const float* d_in, const uint32_t* d_sign_in, int R, int K, int rot_in,
                     int8_t* dst_i8, float* dst_scale, int32_t* dst_sum, float* dst_f32) {
     if (use_a16_for_rot(rot_in)) {
@@ -4067,11 +4083,18 @@ class Fitq1EngineBackend final : public EngineBackend {
       dma_pp_in_use_[pp] = true;
     };
 
+    auto stream_cpu_on_gpu = [&](int l) -> bool {
+      const auto& ls_l = spec_.layers[static_cast<size_t>(l)];
+      const auto& rt_l = layers_[static_cast<size_t>(l)];
+      if (rt_l.n_cpu <= 0 || !rt_l.h_cpu_slab) return false;
+      return is_prefill_chunk || (cpu_pool_ == nullptr) || layer_ffn_requires_gpu_a16(ls_l, rt_l);
+    };
+
     auto enqueue_pf_l = [&](int l) {
-      if (!is_prefill_chunk || l < stage_.l_begin || l >= stage_.l_end || l < next_pf_l) return;
+      if (l < stage_.l_begin || l >= stage_.l_end || l < next_pf_l) return;
       next_pf_l = l + 1;
+      if (!stream_cpu_on_gpu(l)) return;
       const auto& rt = layers_[static_cast<size_t>(l)];
-      if (rt.n_cpu <= 0 || !rt.h_cpu_slab) return;
       const int pp = l & 1;
       if (pf_cpu_pp_in_use_[pp]) {
         if (rt.h_cpu_registered) {
@@ -4095,7 +4118,9 @@ class Fitq1EngineBackend final : public EngineBackend {
     enqueue_dma_l(stage_.l_begin);
     enqueue_dma_l(stage_.l_begin + 1);
     enqueue_pf_l(stage_.l_begin);
-    if (is_prefill_chunk && stage_.l_begin + 1 < stage_.l_end && layers_[static_cast<size_t>(stage_.l_begin + 1)].h_cpu_registered) {
+    if (stage_.l_begin + 1 < stage_.l_end &&
+        stream_cpu_on_gpu(stage_.l_begin + 1) &&
+        layers_[static_cast<size_t>(stage_.l_begin + 1)].h_cpu_registered) {
       enqueue_pf_l(stage_.l_begin + 1);
     }
     if (any_offload_) (void)cudaStreamQuery(dma_stream_);
@@ -4172,7 +4197,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
 
       const bool ffn_in_a16 = use_a16_for_rot(rt.ffn_gate_rot_in);
-      const bool run_cpu_avx2 = (!is_prefill_chunk && rt.n_cpu > 0 && cpu_pool_ != nullptr);
+      const bool use_gpu_cpu_slab = stream_cpu_on_gpu(l);
+      const bool run_cpu_avx2 = (!use_gpu_cpu_slab && rt.n_cpu > 0 && cpu_pool_ != nullptr);
       if (!ffn_in_ready) {
         const bool fused_ffn_nr =
             !ffn_in_a16 && rt.gu_share_rot && spec_.norm_kind == model::NormKind::RMSNorm && !rt.d_ffn_norm_bias &&
@@ -4182,13 +4208,11 @@ class Fitq1EngineBackend final : public EngineBackend {
                 d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, nullptr, compute_stream_);
         if (!fused_ffn_nr) {
           apply_norm(d_x_, rt.d_ffn_norm, rt.d_ffn_norm_bias, M, d_x_norm_);
-          // Note: Even in A16 mode, CPU pool takes A8 (`x_i8/x_scale/x_sum`), so produce A8 when CPU runs!
           if (ffn_in_a16) {
             vx::dense_fitq1::launch_m5_fitq1_rot_f32(
                 d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                 false, 0.0f, d_ffn_in_rot_f32_, compute_stream_);
-          }
-          if (!ffn_in_a16 || run_cpu_avx2) {
+          } else {
             vx::dense_fitq1::launch_m5_fitq1_rot_a8(
                 d_x_norm_, rt.d_ffn_gate_sign_in, M, spec_.n_embd, rt.ffn_gate_rot_in,
                 false, 0.0f, d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_, d_rot_f32_tmp_, compute_stream_);
@@ -4295,8 +4319,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
       dp_toc(dp_dma);
 
-      // Prefill CPU-slab streaming over PCIe DMA -> GPU IMMA
-      if (is_prefill_chunk && rt.n_cpu > 0) {
+      // CPU-slab streaming over PCIe DMA -> GPU (used for prefill, no CPU pool, or any A16/rot_in<=1 FFN layer)
+      if (use_gpu_cpu_slab) {
         AXD_F1_CK(cudaStreamWaitEvent(compute_stream_, ev_pf_cpu_ready_[pp], 0));
         run_gpu_ffn_slab(ls, rt, d_pf_cpu_pingpong_[pp], rt.cpu_lo, rt.n_vram + rt.n_dma, rt.n_cpu, M, d_x_norm_,
                          d_ffn_in_i8_, d_ffn_in_scale_, d_ffn_in_sum_,
@@ -4304,7 +4328,8 @@ class Fitq1EngineBackend final : public EngineBackend {
                          gpu_acc_init, d_ffn_accum_);
         gpu_acc_init = true;
         AXD_F1_CK(cudaEventRecord(ev_pf_cpu_consumed_[pp], compute_stream_));
-        if (l + 2 < stage_.l_end && layers_[static_cast<size_t>(l + 2)].h_cpu_registered) {
+        if (l + 2 < stage_.l_end && stream_cpu_on_gpu(l + 2) &&
+            layers_[static_cast<size_t>(l + 2)].h_cpu_registered) {
           enqueue_pf_l(l + 2);
         }
       }

@@ -1844,7 +1844,7 @@ struct Mistral5Engine::Impl {
         if (s == "0" || s == "off" || s == "false") want_hyb = false;
         else if (s == "1" || s == "on" || s == "true") force_hyb = true;
       }
-      if (any_offload && !cfg.exact_mode && !cfg.reproducible &&
+      if (any_offload && !cfg.exact_mode && !fitq1_force_a16 && !cfg.reproducible &&
           (mf->is_fitq() || (mtp_mf && mtp_mf->is_fitq())) && want_hyb) {
         const auto isa = fitq1_cpu::select_cpu_isa();
         const int n_thr = fitq1_cpu::default_cpu_threads();
