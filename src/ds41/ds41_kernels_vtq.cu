@@ -24,6 +24,7 @@
 #include <mutex>
 
 #include "gpu/cublas_loader.h"
+#include "gpu/launch_bounds.cuh"
 #include "kern/ops.cuh"
 #include "kern/vtq_direct.cuh"
 
@@ -126,7 +127,7 @@ __device__ __forceinline__ float dot_s8x4_f32x4(uint32_t w_s8x4, float e0, float
 // ============================================================================================================
 
 template <int WARPS, bool OUT_F32>
-__global__ void __launch_bounds__(WARPS * 32, 8)
+__global__ void __launch_bounds__(WARPS * 32, VX_CLAMP_MIN_BLOCKS(WARPS * 32, 8))
 k_linear_q8p_m1_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
                      const __half* __restrict__ S, void* __restrict__ C_void,
                      int N, int K) {
@@ -1151,7 +1152,7 @@ __device__ __forceinline__ void top2_push_q8p(float& v1, int32_t& i1, float& v2,
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_add_q8p_k256(const int32_t* __restrict__ d_prev_tok,
                              const __half* __restrict__ markov_embed,
                              const int8_t* __restrict__ W,
@@ -1206,7 +1207,7 @@ __global__ void k_dspark_markov_add_q8p_generic(const int32_t* __restrict__ d_pr
   if (lane == 0) logits_in_out[n] += acc;
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top2_q8p_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                      const __half* __restrict__ markov_embed,
                                      const int8_t* __restrict__ W,
@@ -1393,7 +1394,7 @@ __device__ __forceinline__ bool topk_better_q8p(float va, int32_t ia, float vb, 
   return (va > vb) || (va == vb && ia < ib);
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top4z_q8p_k256_stage1(const GpuTreeSparkState* __restrict__ st,
                                       const __half* __restrict__ markov_embed,
                                       const int8_t* __restrict__ W,
@@ -1609,7 +1610,7 @@ __global__ void k_q8p_top4z_stage2(const float* __restrict__ blk_val6, const int
   }
 }
 
-__global__ void __launch_bounds__(256, 6)
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6))
 k_dspark_markov_top32_q8p_k256_stage1(const int32_t* __restrict__ d_prev_tok,
                                       const __half* __restrict__ markov_embed,
                                       const int8_t* __restrict__ W,
@@ -3034,7 +3035,7 @@ __device__ __forceinline__ void run_vtq_prefill_f16_down_task(
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3)))
 k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
                                  const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                  const HotExpertTask* __restrict__ tasks, float* __restrict__ scratch_inter,
@@ -3045,7 +3046,7 @@ k_moe_vtq_prefill_f16_batched_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3)))
 k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
                                    const int32_t* __restrict__ tok_ids, const HotExpertTask* __restrict__ tasks,
                                    float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {
@@ -3054,7 +3055,7 @@ k_moe_vtq_prefill_f16_batched_down(const __half* __restrict__ mid_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3)))
 k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
                                 const int32_t* __restrict__ tok_ids, const float* __restrict__ tok_weights,
                                 HotExpertTask tk, float* __restrict__ scratch_inter,
@@ -3064,7 +3065,7 @@ k_moe_vtq_prefill_f16_single_gu(const __half* __restrict__ x_rot_f16,
 }
 
 template <int VTYPE, int MAX_NTILES>
-__global__ void __launch_bounds__(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3))
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, (MAX_NTILES == 1) ? 6 : ((MAX_NTILES <= 2) ? 4 : 3)))
 k_moe_vtq_prefill_f16_single_down(const __half* __restrict__ mid_rot_f16,
                                   const int32_t* __restrict__ tok_ids, HotExpertTask tk,
                                   float* __restrict__ y_accum, int dim, int inter_dim, size_t off_w2) {

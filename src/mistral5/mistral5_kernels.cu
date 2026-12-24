@@ -1187,6 +1187,7 @@ __global__ void __launch_bounds__(256, 4) m5_q8_imma_quant_x_kernel(
   }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void stage_m5_q8_row_4blks_async(
     const uint8_t* src, int nbytes, int wi, uint32_t* dst, uint8_t* odd_out) {
   const uintptr_t addr = reinterpret_cast<uintptr_t>(src);
@@ -1223,6 +1224,7 @@ __device__ __forceinline__ int32_t m5_smem_q8_blk_qs(const uint32_t* sm_row, int
   if (!qodd) return static_cast<int32_t>(sm_row[bw]);
   return static_cast<int32_t>(__byte_perm(sm_row[bw], sm_row[bw + 1], 0x5432u));
 }
+#endif
 
 template <bool AddToY>
 __global__ void __launch_bounds__(128, 3) m5_gemm_q8_0_imma_kernel(
@@ -3637,44 +3639,29 @@ __global__ void __launch_bounds__(256) m5_mqa_decode_reduce_kernel(
 //   - Q_sm[16][256] (8 KB) + KV_sm[64][256] (32 KB, shared for K then V with 32/32 conflict-free XOR swizzle)
 //   - S_sm[16][64] (4 KB) + P_sm[16][64] (2 KB) -> 46.5 KB static SMEM (2 CTAs/SM on sm_86, 3 on sm_80)
 //   - Overlaps cp.async.cg.16B V-tile DMA with 256-thread parallel online softmax; ldmatrix.x2.trans on row-major V!
-__device__ __forceinline__ void m5_tc_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void m5_tc_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
-#else
-  if (src_bytes == 16) *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-  else *reinterpret_cast<uint4*>(smem_ptr) = make_uint4(0u, 0u, 0u, 0u);
-#endif
 }
 
 __device__ __forceinline__ void m5_tc_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
                                                   const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = r2 = r3 = 0u;
-#endif
 }
 
 __device__ __forceinline__ void m5_tc_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = 0u;
-#endif
 }
 
 __device__ __forceinline__ void m5_tc_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(saddr));
-#else
-  (void)smem_ptr; r0 = r1 = 0u;
-#endif
 }
+#endif
 
 __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
     const float* __restrict__ q_in, const __half* __restrict__ kv_k_slot, const __half* __restrict__ kv_v_slot,

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "gpu/launch_bounds.cuh"
 
 namespace vx::gpu {
 using namespace vx::kern;
@@ -4993,7 +4994,7 @@ __device__ __forceinline__ uint32_t pf_ld_cs_u32(const uint32_t* p) {
 
 // Fast zero-SMEM, zero-64bit-div, zero-I2F, software-pipelined warp-shuffle FITQ_T5 dequantizer
 // (streaming cs loads preserve L2 for cuBLAS FP16 GEMM, PRMT 2^23+b eliminates I2F bottleneck).
-__global__ void __launch_bounds__(256, 6) pf_deq_fitq_t5_experts_rot_f16_kernel(
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6)) pf_deq_fitq_t5_experts_rot_f16_kernel(
     const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
     int M, int nb, int nb_shift, __half* __restrict__ dst_f16) {
   using Tr = quant::fitq::Traits<quant::fitq::kFITQ_T5>;
@@ -5106,7 +5107,7 @@ __global__ void __launch_bounds__(256, 6) pf_deq_fitq_t5_experts_rot_f16_kernel(
 }
 
 template <int FTYPE>
-__global__ void __launch_bounds__(256, 6) pf_deq_fitq_experts_rot_f16_kernel(
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6)) pf_deq_fitq_experts_rot_f16_kernel(
     const uint64_t* __restrict__ eptr_act, int64_t w_off, int64_t row_bytes,
     int M, int nb, int nb_shift, __half* __restrict__ dst_f16) {
   using Tr = quant::fitq::Traits<FTYPE>;

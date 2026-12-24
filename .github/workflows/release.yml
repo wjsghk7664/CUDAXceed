@@ -88,7 +88,7 @@ jobs:
   build-cuda:
     name: Build Unified Multi-Arch CUDA 12.9 Tarball (sm_70..sm_120a, Linux x86_64, glibc 2.35+)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 300
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
@@ -114,6 +114,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_CUDA_FLAGS="--compress-mode=size" \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
             -DVX_CUDA_ARCH="70-real;75-real;80-real;86-real;89-real;90a-real;120a-real" \
@@ -147,7 +148,15 @@ jobs:
           SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
           PKG="cudaxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-allarch"
           cmake --install build-cuda --prefix "${PWD}/dist/${PKG}"
+          rm -rf build-cuda
           tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          rm -rf "${PWD}/dist"
+          TAR_BYTES="$(stat -c%s "${PKG}.tar.gz")"
+          echo "Packaged ${PKG}.tar.gz (${TAR_BYTES} bytes)"
+          if [ "${TAR_BYTES}" -ge 2147483648 ]; then
+            echo "ERROR: ${PKG}.tar.gz (${TAR_BYTES} bytes) exceeds GitHub Release 2 GiB asset limit" >&2
+            exit 1
+          fi
           sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
 
       - name: Upload Unified CUDA Artifact
