@@ -2,6 +2,9 @@
 #include "arch/rank_route.h"
 #include "core/env_registry.h"
 #include "core/parse_util.h"
+#include "mistral5/mistral5_env.h"
+#include "mistral5/mistral5_spec_plan.h"
+#include "mistral5/vtq_mod/mistral5_pp_plan.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
 #include "serve/bundle_discovery.h"
@@ -892,6 +895,48 @@ void test_parse_util_and_env_registry() {
   }
   check(seen.size() == vx::kPublicEnvVars.size() && seen.size() >= 45, "env registry populated");
   check(api_key_secret, "VX_API_KEY must be marked secret for redaction");
+
+  // Validate VoltaXceed v0.4.5 Mistral 5 Multi-Stage PP VX_M5_PP_* public env var entries & parsers
+  {
+    using namespace vx::mistral5;
+    int pp_checked = 0;
+    for (const auto& ev : vx::kPublicEnvVars) {
+      const std::string def_s(ev.default_val);
+      if (ev.name == "VX_M5_PP_PEER") {
+        std::string host;
+        uint16_t port = 0;
+        check(def_s.empty() && !parse_m5_pp_peer_spec(def_s, &host, &port),
+              "VX_M5_PP_PEER default is empty (disabled)");
+        check(parse_m5_pp_peer_spec("10.254.42.2:19810", &host, &port) &&
+                  host == "10.254.42.2" && port == 19810u,
+              "VX_M5_PP_PEER host:port parses cleanly");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP" || ev.name == "VX_M5_PP_FP32") {
+        const M5TriState ts = parse_m5_tristate_env(ev.name, def_s.c_str());
+        check(ts == M5TriState::Off, "VX_M5_PP / VX_M5_PP_FP32 default parses as Off");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP_MB") {
+        const auto v = parse_m5_auto_positive_int_env(ev.name, def_s.c_str());
+        check(v.has_value() && *v == 512, "VX_M5_PP_MB default parses as 512");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP_STAGES" || ev.name == "VX_M5_PP_REMOTE_STAGES") {
+        std::vector<std::vector<int>> stg;
+        check(def_s.empty() && !parse_m5_pp_stages_spec(def_s, stg),
+              "VX_M5_PP_*STAGES default is empty (auto)");
+        check(parse_m5_pp_stages_spec("0,5|1,2,3,4", stg) && stg.size() == 2,
+              "VX_M5_PP_*STAGES sample parses cleanly");
+        ++pp_checked;
+      } else if (ev.name == "VX_M5_PP_CUTS") {
+        std::vector<int> cuts;
+        check(def_s.empty() && !parse_m5_pp_cuts_spec(def_s, cuts),
+              "VX_M5_PP_CUTS default is empty (DP)");
+        check(parse_m5_pp_cuts_spec("8,24,32", cuts) && cuts.size() == 3,
+              "VX_M5_PP_CUTS sample parses cleanly");
+        ++pp_checked;
+      }
+    }
+    check(pp_checked == 7, "all 7 v0.4.5 public VX_M5_PP_* env vars registered and parsed");
+  }
 }
 
 void test_grammar_fast_helpers_exact_parity() {
@@ -7658,6 +7703,22 @@ void test_v100_wave2_serve_convergence() {
     check(found.size() == 2, "bundle_discovery: multi-root scan retains both colliding bundles");
     check(found[0].model_id != found[1].model_id, "bundle_discovery: colliding IDs across roots are deterministically disambiguated");
     std::filesystem::remove_all(root, ec);
+  }
+  // 5. VoltaXceed v0.4.5 Mistral 5 C=8 / 32-row fused MTP wave planner
+  {
+    using namespace vx::mistral5;
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3}, 16) == 3, "resolve_m5_fused_wave_depth accepts 4x d=3 (16 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects 5x d=3 (20 rows)");
+    check(resolve_m5_fused_wave_depth({3, 3, 3, 3, 3, 3, 3, 3}, 32) == 3,
+          "resolve_m5_fused_wave_depth accepts 8x d=3 (32 rows)");
+    check(resolve_m5_fused_wave_depth({3, 2, 3}, 16) == 0, "resolve_m5_fused_wave_depth rejects non-uniform depths");
+    check(resolve_m5_fused_wave_depth({0, 0}, 16) == 0, "resolve_m5_fused_wave_depth rejects zero depth");
+    const std::vector<int> slots8 = {0, 1, 2, 3, 4, 5, 6, 7};
+    const std::vector<int> pos8(8, 100);
+    const std::vector<uint8_t> act8(8, 1u);
+    const auto p8 = plan_m5_fused_verify_batch(slots8, pos8, act8, 3, 0, 32, 8, 8, 640, 10, 128, 8192, 2048, false);
+    check(p8.eligible && p8.batch_size == 8 && p8.total_rows == 32,
+          "plan_m5_fused_verify_batch supports C=8 (32 rows) in v0.4.5");
   }
 }
 

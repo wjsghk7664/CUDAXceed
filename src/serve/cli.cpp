@@ -59,6 +59,8 @@ extern char** environ;
 #include "kern/registry.h"
 #include "lora/lora.h"
 #include "core/kv_mode.h"
+#include "mistral5/mistral5_remote_aux.h"
+#include "mistral5/vtq_mod/mistral5_pp_plan.h"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "platform/ram_probe.h"
@@ -215,7 +217,8 @@ const std::set<std::string> kValueOpts = {
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold", "vision-max-tokens", "vision-quant", "dflash2-dir",
-    "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split"};
+    "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split",
+    "aux-peer", "pp-peer", "remote-aux"};
 
 std::vector<std::string> all_serve_option_names() {
   std::vector<std::string> out;
@@ -1060,9 +1063,24 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       auto_devs.push_back(std::to_string(g.index));
     }
   }
+  const bool m5_ra_active =
+      !m.is_ds41 && (!m.mb.has_value() || m.mb->hp.is_mistral5()) &&
+      !mistral5::resolve_m5_remote_aux_spec(
+           a.has("remote-aux") ? a.get("remote-aux") : std::string{},
+           a.has("aux-peer") ? a.get("aux-peer") : std::string{},
+           platform::env_utf8("VX_M5_REMOTE_AUX")).empty();
+  const bool ra_single_session = m5_ra_active ||
+      (!m.is_ds41 && m.mb.has_value() && m.mb->hp.is_mistral5() &&
+       !mistral5::resolve_m5_pp_peer_spec(a.has("pp-peer") ? a.get("pp-peer") : std::string{},
+                                          platform::env_utf8("VX_M5_PP_PEER")).empty());
   if (p.stages_opt.find(';') != std::string::npos) {
     const auto groups = split_ch(p.stages_opt, ';');
     p.n_rep = std::max(1, static_cast<int>(groups.size()));
+    if (ra_single_session && p.n_rep > 1) {
+      fail("mistral5: --remote-aux / --pp-peer connects to a single-session worker and does not support multiple replicas "
+           "({} replica groups in --stages); use a single replica (--replicas 1)",
+           p.n_rep);
+    }
     for (const auto& grp : groups) {
       for (const auto& dv : split_ch(grp, ',')) p.all_devs.push_back(dv);
     }
@@ -1137,7 +1155,7 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       else if (c == '-') s.push_back('_');
       else s.push_back(c);
     }
-    return s == "auto" || s == "pp" || s == "pipeline" || s == "split" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
+    return s == "auto" || s == "pp" || s == "pp_pure" || s == "pure_pp" || s == "pipeline" || s == "split" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
            s == "tensor" || s == "hybrid" || s == "pp_tpep" || s == "hybrid_tpep" || s == "peer" || s == "peer_tier" || s == "pool";
   };
   const bool has_num_parallel = a.has("parallel") && !is_parallel_mode_str(a.get("parallel"));
@@ -1193,12 +1211,17 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
           dense_b, routed_b, link_gbs, host_bw_gbs, phys_cores, hbm_gbs, req_slots, max_stages,
           card_vrams.size() == static_cast<size_t>(n_cards) ? card_vrams.data() : nullptr,
           card_vrams.size());
-      p.n_rep = choice.n_rep;
+      p.n_rep = ra_single_session ? 1 : choice.n_rep;
       p.ram_ok = choice.ram_ok;
     }
   } else {
     const int rep_v = parse_strict_int(rep_str, "--replicas");
     if (rep_v < 1 || rep_v > 64) fail("--replicas {}: expected 'auto' or integer in [1, 64]", rep_str);
+    if (ra_single_session && rep_v > 1) {
+      fail("mistral5: --remote-aux / --pp-peer connects to a single-session worker and does not support --replicas {} "
+           "(use --replicas 1)",
+           rep_v);
+    }
     p.n_rep = rep_v;
   }
   return p;

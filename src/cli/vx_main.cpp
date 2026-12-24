@@ -46,6 +46,7 @@
 #include "ds41/vxds_format.h"
 #endif
 #include "mistral5/mistral5_remote_aux.h"
+#include "mistral5/vtq_mod/mistral5_pp_remote.h"
 #if defined(CX_ENABLE_DENSE_MODELS)
 #include "dense/cli/axd_cli.h"
 #endif
@@ -131,7 +132,8 @@ const std::set<std::string> kMainValueOpts = {
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
     "stages", "split", "parallel", "gpu-mode", "gpu-share", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
-    "lang-guard", "lang-profile"};
+    "lang-guard", "lang-profile",
+    "bind", "port", "gpus", "aux-peer", "pp-peer", "remote-aux", "listen", "vram-reserve-mb"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
@@ -2329,6 +2331,7 @@ void usage() {
       "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
       "  vx ds41-pp-worker [--bind 0.0.0.0] [--port 29420] [--gpus 0,1,2] [--model <dir>] [--once]\n"
       "  vx m5-aux-worker <model.gguf> [--listen HOST:PORT] [--gpus 0,1,2] [--once]\n"
+      "  vx m5-pp-worker <model.gguf> [--listen 0.0.0.0:19810] [--gpus 0,1,2] [--load-threads N] [--once]\n"
       "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
       "  vx arch-matrix [--live] [--json FILE|-]        show compiled Architecture x Model support matrix & live GPU routes\n"
       "  vx version | --version | -V\n");
@@ -2477,6 +2480,61 @@ int cmd_m5_aux_worker(const Args& a) {
   std::string err;
   if (!mistral5::run_m5_aux_worker(wcfg, &err)) {
     std::fprintf(stderr, "vx m5-aux-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
+}
+
+int cmd_m5_pp_worker(const Args& a) {
+  if (a.pos.empty()) {
+    fail("usage: vx m5-pp-worker <model.gguf> [--listen HOST:PORT] [--bind IP] [--port PORT] [--gpus 0,1,2] [--drafter FILE] [--load-threads N] [--once]");
+  }
+  if (a.pos.size() > 1) {
+    fail("vx m5-pp-worker: unexpected positional argument '{}'", a.pos[1]);
+  }
+  for (const auto& [k, _] : a.opt) {
+    if (k != "listen" && k != "bind" && k != "port" && k != "gpus" && k != "drafter" && k != "load-threads" && k != "once" && k != "help") {
+      fail("vx m5-pp-worker: unsupported option '--{}'", k);
+    }
+  }
+  mistral5::vtq_mod::M5PpWorkerConfig wcfg;
+  wcfg.model_path = a.pos[0];
+  if (a.has("drafter")) wcfg.drafter_path = a.get("drafter");
+  if (a.has("listen")) {
+    if (!mistral5::parse_m5_pp_peer_spec(a.get("listen"), &wcfg.bind_ip, &wcfg.port, mistral5::kM5PpDefaultPort)) {
+      fail("vx m5-pp-worker: invalid --listen '{}'", a.get("listen"));
+    }
+  }
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx m5-pp-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx m5-pp-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("load-threads")) {
+    const int lt = parse_strict_int(a.get("load-threads"), "--load-threads");
+    if (lt < 0 || lt > 256) fail("vx m5-pp-worker: --load-threads {} out of range [0, 256]", lt);
+    wcfg.load_threads = lt;
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!mistral5::vtq_mod::run_m5_pp_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx m5-pp-worker: %s\n", err.empty() ? "failed" : err.c_str());
     return 1;
   }
   return 0;
@@ -2730,7 +2788,7 @@ int main(int argc, char** argv) {
   try {
     static const std::set<std::string> known_cmds = {
         "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "arch-matrix",
-        "ds41-aux-worker", "ds41-pp-worker", "m5-aux-worker", "version"
+        "ds41-aux-worker", "ds41-pp-worker", "m5-aux-worker", "m5-pp-worker", "version"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2778,6 +2836,7 @@ int main(int argc, char** argv) {
     if (cmd == "ds41-aux-worker") return cmd_ds41_aux_worker(a);
     if (cmd == "ds41-pp-worker") return cmd_ds41_pp_worker(a);
     if (cmd == "m5-aux-worker") return cmd_m5_aux_worker(a);
+    if (cmd == "m5-pp-worker") return cmd_m5_pp_worker(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);
