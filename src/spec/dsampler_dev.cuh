@@ -187,6 +187,56 @@ struct DevExec {
     __syncthreads();
     return r;
   }
+  // Fused single-pass sum_d + first_cum(u * total): bit-exact to calling sum_d then first_cum, halving vocab passes.
+  template <class F> __device__ __noinline__ int pick_cum(int n, const F& f, double u) {
+    int lo, hi;
+    seg(n, warp(), &lo, &hi);
+    const double a = seg_sum(lo, hi, f);
+    if (lane() == 0) s.wd[warp()] = a;
+    if (threadIdx.x == 0) s.bi = kIntMax;
+    __syncthreads();
+    double total = 0;
+    for (int w = 0; w < NW; ++w) total += s.wd[w];
+    const double target = u * total;
+    double acc = 0;
+    int W = -1;
+    for (int w = 0; w < NW; ++w) {
+      if (s.wd[w] > 0 && target < acc + s.wd[w]) {
+        W = w;
+        break;
+      }
+      acc += s.wd[w];
+    }
+    if (warp() == W) {
+      double run = acc;
+      int last = -1;
+      bool done = false;
+      for (int base = lo; base < hi && !done; base += 32) {
+        const int i = base + lane();
+        const double v = i < hi ? f(i) : 0.0;
+        double incl = v;
+        for (int o = 1; o < 32; o <<= 1) {
+          const double up = __shfl_up_sync(0xffffffffu, incl, o);
+          if (lane() >= o) incl += up;
+        }
+        const uint32_t bal = __ballot_sync(0xffffffffu, v > 0 && target < run + incl);
+        const uint32_t pos = __ballot_sync(0xffffffffu, v > 0);
+        if (bal) {
+          const int L = __ffs(bal) - 1;
+          if (lane() == 0) s.bi = base + L;
+          done = true;
+        } else {
+          if (pos) last = base + (31 - __clz(pos));
+          run += __shfl_sync(0xffffffffu, incl, 31);
+        }
+      }
+      if (!done && lane() == 0) s.bi = last >= 0 ? last : kIntMax;
+    }
+    __syncthreads();
+    const int r = s.bi;
+    __syncthreads();
+    return r;
+  }
   template <class P, class O> __device__ void compact(int n, const P& pred, const O& out) {
     int lo, hi;
     seg(n, warp(), &lo, &hi);
@@ -253,6 +303,7 @@ struct BuildJob {
   int32_t out;      // RowDist / list slot
   int32_t reserved;
 };
+#ifndef VX_DSAMPLER_DEV_NO_GLOBALS
 __global__ void __launch_bounds__(kBuildBlock) ds_build(const BuildJob* jobs, const Params* params, float* rows, int V, const uint32_t* masks,
                                                    const int32_t* pen_tok, const int32_t* pen_cnt, RowDist* dists, int32_t* list_ids, double* list_e,
                                                    int cap) {
@@ -362,4 +413,5 @@ __global__ void __launch_bounds__(kBlock) ds_walk(const WalkJob* jobs, const WNo
   }
 }
 
+#endif  // !VX_DSAMPLER_DEV_NO_GLOBALS
 }  // namespace vx::spec::ds
