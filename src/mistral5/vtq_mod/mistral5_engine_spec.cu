@@ -1211,7 +1211,7 @@ bool Mistral5Engine::Impl::dflash2_draft_batch(const std::vector<DFlash2DraftReq
     o.eos_token = r.eos_token;
     o.allow_suffix = r.allow_suffix;
     o.prose_now = r.prose_now;
-    o.relax_on = r.relax_on;
+    o.relaxed_now = r.relax_on;
     o.greedy_unshaped = r.greedy_unshaped;
     o.has_grammar = r.has_grammar;
     valid_idx.push_back(i);

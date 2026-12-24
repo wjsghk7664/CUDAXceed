@@ -1797,8 +1797,14 @@ __device__ __forceinline__ void m5_nm_epilogue_emit_128(
 //   - AtomicOut==true: sleek v2 4-step/lane HFMA2 + outer k_seg+=32 (<= 8 terms/lane, ZERO branch inside k0, pure FP32
 //     mask=8 & mask=16 flush -> fast_l2 << 5e-4 AND <= 44 us, >= 1.30x vs Output-Major!).
 //   - AtomicOut==false: deterministic exact FP32 accumulation (det_l2 < 1e-6).
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870)
+inline constexpr int kM5VtqNmMinCtaPerSm = 16;
+#else
+inline constexpr int kM5VtqNmMinCtaPerSm = 24;
+#endif
+
 template <int VTYPE, bool AtomicOut, bool Aligned8>
-__global__ void __launch_bounds__(32, 24) m5_vtq_nm_down_sparse_kernel(
+__global__ void __launch_bounds__(32, kM5VtqNmMinCtaPerSm) m5_vtq_nm_down_sparse_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, int ng_host,
     const int* __restrict__ d_counts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,

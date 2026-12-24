@@ -56,10 +56,15 @@ struct Mistral5Config {
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
 };
 
-// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
+// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break),
+// plus optional exact global FP64 softmax statistics across all vocab shards when temperature > 0.
 struct TopKRow {
   std::vector<int32_t> ids;
   std::vector<float> vals;
+  double z_sum = 0.0;
+  float max_scaled = -1e38f;
+  int32_t total_valid = -1;  // >= 0 when total finite allowed count across all shards is known
+  bool has_z_sum = false;
 };
 
 // Per-slot isolated FIFO ring for out-of-shortlist Q4 draft LM tail candidates (snapshot/restore preserves cursor).

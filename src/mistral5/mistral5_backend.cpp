@@ -1732,8 +1732,8 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
     if (low == "ampere" || low == "fitq" || low == "primary" || low == "blackwell" || low == "ada") return false;
   }
   // VTQ / VTQ_NM GGUF tensors are natively executed by vtq_mod.
-  for (const auto& t : mf.tensors()) {
-    if (quant::vtq::is_vtq(static_cast<int>(t.type))) return true;
+  for (const auto* t : mf.tensors()) {
+    if (t && quant::vtq::is_vtq(static_cast<int>(t->type))) return true;
   }
   // 40GbE RemoteAux, LoRA adapters, and DFlash2/DMTP Mistral 5 features live in vtq_mod.
   if (has_opt(opt, "remote-aux") || has_opt(opt, "lora")) return true;

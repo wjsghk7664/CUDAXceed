@@ -1547,7 +1547,7 @@ struct SpecEngine::Impl {
               model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
             }
             const auto vp = dflash2::make_env_engine_vram_params(
-                *d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
+                d2m, d2_shape, gguf_dir, emb_type, mb.hp.n_vocab, eff_slots, eff_ctx,
                 d1_phys, {}, out_type, cc_maj, emb_rows, out_rows, exec_phys, model_hint, sc.dflash2_plan);
             cfg.dflash2_reserve_bytes = dflash2::estimate_engine_vram_bytes(d2_shape, vp);
           }

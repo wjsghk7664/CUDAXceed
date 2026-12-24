@@ -12971,8 +12971,9 @@ bool Ds41StagePipeline::run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& g
         vg[r] = kern::dev_vtq_scratch_generation(stp[r]->dev);
       }
       return ds41_combine_ranks_scratch_gen(qg, vg);
+    } else {
+      return 1ULL;
     }
-    return 1ULL;
   };
   [[maybe_unused]] auto copy_zc_ffn_flag_async = [](StageGpu& st, uint32_t flag_val, uint32_t coll_gen_val) -> cudaError_t {
     static_assert(offsetof(kern::BackboneLayerGraphArgs, coll_gen) ==

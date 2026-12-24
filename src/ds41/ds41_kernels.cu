@@ -1,4 +1,5 @@
 #include "ds41/ds41_kernels.cuh"
+#include <math_constants.h>
 #include "ds41/ds41_cpu_moe.h"
 
 #include <algorithm>
@@ -2169,7 +2170,7 @@ k_csa2_indexer_score_tc_sm70(const __half* __restrict__ q_idx, const __half* __r
   const int visible = (start_pos + m + 1) / compress_ratio;
   if (t0 >= visible) {
     if (tid < 32 && (t0 + tid) < compress_len) {
-      scores_out[static_cast<size_t>(m) * compress_len + (t0 + tid)] = -INFINITY;
+      scores_out[static_cast<size_t>(m) * compress_len + (t0 + tid)] = -CUDART_INF_F;
     }
     return;
   }
@@ -2281,12 +2282,12 @@ k_csa2_indexer_score_tc_sm70(const __half* __restrict__ q_idx, const __half* __r
     if (t_out0 < compress_len) {
       const bool ok0 = (t_out0 < visible) &&
                        (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_out0] != 0);
-      scores_out[static_cast<size_t>(m) * compress_len + t_out0] = ok0 ? sum_r0 : -INFINITY;
+      scores_out[static_cast<size_t>(m) * compress_len + t_out0] = ok0 ? sum_r0 : -CUDART_INF_F;
     }
     if (t_out1 < compress_len) {
       const bool ok1 = (t_out1 < visible) &&
                        (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_out1] != 0);
-      scores_out[static_cast<size_t>(m) * compress_len + t_out1] = ok1 ? sum_r1 : -INFINITY;
+      scores_out[static_cast<size_t>(m) * compress_len + t_out1] = ok1 ? sum_r1 : -CUDART_INF_F;
     }
   }
 }
@@ -2354,7 +2355,7 @@ k_csa2_indexer_score_prefill_tc_sm70(const __half* __restrict__ q_idx, const __h
       for (int qm = wid; qm < nm; qm += 8) {
         const int t = t0 + lane;
         if (t < compress_len) {
-          scores_out[static_cast<size_t>(m0 + qm) * compress_len + t] = -INFINITY;
+          scores_out[static_cast<size_t>(m0 + qm) * compress_len + t] = -CUDART_INF_F;
         }
       }
       continue;
@@ -2388,7 +2389,7 @@ k_csa2_indexer_score_prefill_tc_sm70(const __half* __restrict__ q_idx, const __h
       const int vis_m = (start_pos + m + 1) / compress_ratio;
       if (t_base >= vis_m) {
         if (lane < 8 && (t_base + lane) < compress_len) {
-          scores_out[static_cast<size_t>(m) * compress_len + (t_base + lane)] = -INFINITY;
+          scores_out[static_cast<size_t>(m) * compress_len + (t_base + lane)] = -CUDART_INF_F;
         }
         continue;
       }
@@ -2397,7 +2398,7 @@ k_csa2_indexer_score_prefill_tc_sm70(const __half* __restrict__ q_idx, const __h
                           (cand_mask[static_cast<size_t>(m) * compress_len + (t_base + lane)] != 0);
         if (!__any_sync(0xffffffffu, c_ok)) {
           if (lane < 8 && (t_base + lane) < compress_len) {
-            scores_out[static_cast<size_t>(m) * compress_len + (t_base + lane)] = -INFINITY;
+            scores_out[static_cast<size_t>(m) * compress_len + (t_base + lane)] = -CUDART_INF_F;
           }
           continue;
         }
@@ -2441,12 +2442,12 @@ k_csa2_indexer_score_prefill_tc_sm70(const __half* __restrict__ q_idx, const __h
         if (t_out0 < compress_len) {
           const bool ok0 = (t_out0 < vis_m) &&
                            (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_out0] != 0);
-          scores_out[static_cast<size_t>(m) * compress_len + t_out0] = ok0 ? sum_r0 : -INFINITY;
+          scores_out[static_cast<size_t>(m) * compress_len + t_out0] = ok0 ? sum_r0 : -CUDART_INF_F;
         }
         if (t_out1 < compress_len) {
           const bool ok1 = (t_out1 < vis_m) &&
                            (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * compress_len + t_out1] != 0);
-          scores_out[static_cast<size_t>(m) * compress_len + t_out1] = ok1 ? sum_r1 : -INFINITY;
+          scores_out[static_cast<size_t>(m) * compress_len + t_out1] = ok1 ? sum_r1 : -CUDART_INF_F;
         }
       }
     }
@@ -2474,11 +2475,11 @@ __global__ void k_csa2_indexer_score(const __half* __restrict__ q_idx, const __h
   const int q_pos = start_pos + m;
   const int visible = (q_pos + 1) / compress_ratio;
   if (t >= visible) {
-    if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = -INFINITY;
+    if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = -CUDART_INF_F;
     return;
   }
   if (cand_mask != nullptr && cand_mask[static_cast<size_t>(m) * compress_len + t] == 0) {
-    if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = -INFINITY;
+    if (lane == 0) scores_out[static_cast<size_t>(m) * compress_len + t] = -CUDART_INF_F;
     return;
   }
 
@@ -2776,7 +2777,7 @@ k_csa2_select_candidates(const float* __restrict__ scores, uint8_t* __restrict__
   }
 
   auto compute_bmax = [&](int b) -> float {
-    float bmax = -INFINITY;
+    float bmax = -CUDART_INF_F;
     const int base = b * block_size;
     for (int j = 0; j < block_size; ++j) {
       const int pos = base + j;
@@ -4724,9 +4725,9 @@ k_verify_relaxed_stage1(const float* __restrict__ logits,
   const float* z = logits + static_cast<size_t>(pos) * vocab_size;
   const int32_t tk = (draft_next != nullptr) ? draft_next[pos] : -1;
   const bool check_tk = (relax_r > 0.0f) && (tk > special_lo) && (tk < special_hi) && (tk < vocab_size);
-  const float zt = check_tk ? __ldg(z + tk) : INFINITY;
+  const float zt = check_tk ? __ldg(z + tk) : CUDART_INF_F;
 
-  float bv = -INFINITY;
+  float bv = -CUDART_INF_F;
   int32_t bi = 0;
   int32_t lc = 0;
 
@@ -4766,7 +4767,7 @@ k_verify_relaxed_stage1(const float* __restrict__ logits,
   if (lane == 0) { s_val[wid] = bv; s_idx[wid] = bi; s_cnt[wid] = lc; }
   __syncthreads();
   if (wid == 0) {
-    float v = (lane < nw) ? s_val[lane] : -INFINITY;
+    float v = (lane < nw) ? s_val[lane] : -CUDART_INF_F;
     int32_t id = (lane < nw) ? s_idx[lane] : 0;
     int32_t ct = (lane < nw) ? s_cnt[lane] : 0;
     for (int off = 16; off > 0; off >>= 1) {
@@ -4795,7 +4796,7 @@ __global__ void k_verify_relaxed_stage2(const float* __restrict__ logits,
   const int pos = blockIdx.x;
   const int lane = threadIdx.x;
   const int base = pos * SK;
-  float v = (lane < SK) ? part_val[base + lane] : -INFINITY;
+  float v = (lane < SK) ? part_val[base + lane] : -CUDART_INF_F;
   int32_t id = (lane < SK) ? part_idx[base + lane] : 0;
   int32_t ct = (lane < SK) ? part_cnt[base + lane] : 0;
   for (int off = 16; off > 0; off >>= 1) {
@@ -9948,11 +9949,11 @@ __global__ void k_csa2_indexer_score_tree(const __half* __restrict__ q_idx, cons
     }
   }
   if (!vis) {
-    if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = -INFINITY;
+    if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = -CUDART_INF_F;
     return;
   }
   if (cand_mask != nullptr && cand_mask[static_cast<size_t>(m) * eff_comp_len + t] == 0) {
-    if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = -INFINITY;
+    if (lane == 0) scores_out[static_cast<size_t>(m) * eff_comp_len + t] = -CUDART_INF_F;
     return;
   }
 
@@ -10082,12 +10083,12 @@ k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half
     if (t_out0 < eff_comp_len) {
       const bool ok0 = is_vis(t_out0) &&
                        (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * eff_comp_len + t_out0] != 0);
-      scores_out[static_cast<size_t>(m) * eff_comp_len + t_out0] = ok0 ? sum_r0 : -INFINITY;
+      scores_out[static_cast<size_t>(m) * eff_comp_len + t_out0] = ok0 ? sum_r0 : -CUDART_INF_F;
     }
     if (t_out1 < eff_comp_len) {
       const bool ok1 = is_vis(t_out1) &&
                        (cand_mask == nullptr || cand_mask[static_cast<size_t>(m) * eff_comp_len + t_out1] != 0);
-      scores_out[static_cast<size_t>(m) * eff_comp_len + t_out1] = ok1 ? sum_r1 : -INFINITY;
+      scores_out[static_cast<size_t>(m) * eff_comp_len + t_out1] = ok1 ? sum_r1 : -CUDART_INF_F;
     }
   }
 }
@@ -10371,7 +10372,7 @@ __global__ void k_verify_tree_relaxed_stage1(const float* __restrict__ logits,
   __syncthreads();
   if (tid < kMaxCh) {
     s_tks[tid] = -1;
-    s_zt[tid] = INFINITY;
+    s_zt[tid] = CUDART_INF_F;
     s_chk[tid] = 0u;
     if (relax_r > 0.0f && tid < n_ch) {
       const int32_t tk = meta.child[pos][tid];
@@ -10386,7 +10387,7 @@ __global__ void k_verify_tree_relaxed_stage1(const float* __restrict__ logits,
   __syncthreads();
   const bool any_chk = (s_any_chk != 0);
 
-  float bv = -INFINITY;
+  float bv = -CUDART_INF_F;
   int32_t bi = 0;
   int32_t lc[kMaxCh];
 #pragma unroll
@@ -10446,7 +10447,7 @@ __global__ void k_verify_tree_relaxed_stage1(const float* __restrict__ logits,
   }
   __syncthreads();
   if (wid == 0) {
-    float v = (lane < nw) ? s_val[lane] : -INFINITY;
+    float v = (lane < nw) ? s_val[lane] : -CUDART_INF_F;
     int32_t id = (lane < nw) ? s_idx[lane] : 0;
     int32_t ct[kMaxCh] = {};
     if (any_chk) {
@@ -10482,7 +10483,7 @@ __global__ void k_verify_tree_relaxed_stage2(const float* __restrict__ logits,
   const int lane = threadIdx.x;
   const int base = pos * SK;
   const int n_ch = min(static_cast<int>(meta.n_child[pos]), kMaxCh);
-  float v = (lane < SK) ? part_val[base + lane] : -INFINITY;
+  float v = (lane < SK) ? part_val[base + lane] : -CUDART_INF_F;
   int32_t id = (lane < SK) ? part_idx[base + lane] : 0;
   int32_t ct[kMaxCh] = {};
   if (relax_r > 0.0f) {
@@ -10512,7 +10513,7 @@ __global__ void k_verify_tree_relaxed_stage2(const float* __restrict__ logits,
     // 2. Relaxed greedy: check children in priority order (primary child k=0 first; else highest-logit valid alternate)
     const float* z = logits + static_cast<size_t>(pos) * vocab_size;
     int32_t best_tk = -1;
-    float best_zt = -INFINITY;
+    float best_zt = -CUDART_INF_F;
     for (int k = 0; k < n_ch; ++k) {
       const int32_t tk = meta.child[pos][k];
       if (tk <= special_lo || tk >= special_hi || tk >= vocab_size) continue;
@@ -10821,7 +10822,7 @@ __global__ void k_verify_tree_relaxed_shard_stage1(LogitsPtr4 p4, int my_rank, i
   __syncthreads();
   if (tid < kMaxCh) {
     s_tks[tid] = -1;
-    s_zt[tid] = INFINITY;
+    s_zt[tid] = CUDART_INF_F;
     s_chk[tid] = 0u;
     if (relax_r > 0.0f && tid < n_ch) {
       const int32_t tk = meta.child[pos][tid];
@@ -10840,7 +10841,7 @@ __global__ void k_verify_tree_relaxed_shard_stage1(LogitsPtr4 p4, int my_rank, i
   __syncthreads();
   const bool any_chk = (s_any_chk != 0);
 
-  float bv = -INFINITY;
+  float bv = -CUDART_INF_F;
   int32_t bi = g_base;
   int32_t lc[kMaxCh];
 #pragma unroll
@@ -10901,7 +10902,7 @@ __global__ void k_verify_tree_relaxed_shard_stage1(LogitsPtr4 p4, int my_rank, i
   }
   __syncthreads();
   if (wid == 0) {
-    float v = (lane < nw) ? s_val[lane] : -INFINITY;
+    float v = (lane < nw) ? s_val[lane] : -CUDART_INF_F;
     int32_t id = (lane < nw) ? s_idx[lane] : g_base;
     int32_t ct[kMaxCh] = {};
     if (any_chk) {
@@ -10937,7 +10938,7 @@ __global__ void k_verify_tree_relaxed_shard_stage2(LogitsPtr4 p4, int v_shard, i
   const int lane = threadIdx.x;
   const int base = pos * SK;
   const int n_ch = min(static_cast<int>(meta.n_child[pos]), kMaxCh);
-  float v = (lane < SK) ? part_val[base + lane] : -INFINITY;
+  float v = (lane < SK) ? part_val[base + lane] : -CUDART_INF_F;
   int32_t id = (lane < SK) ? part_idx[base + lane] : 0;
   int32_t ct[kMaxCh] = {};
   if (relax_r > 0.0f) {
@@ -10957,7 +10958,7 @@ __global__ void k_verify_tree_relaxed_shard_stage2(LogitsPtr4 p4, int v_shard, i
     res.max_idx = id;
     for (int k = 0; k < kMaxCh; ++k) {
       res.cnt[k] = (relax_r > 0.0f && k < n_ch) ? ct[k] : 0;
-      res.cand_zt[k] = -INFINITY;
+      res.cand_zt[k] = -CUDART_INF_F;
       if (relax_r > 0.0f && k < n_ch) {
         const int32_t tk = meta.child[pos][k];
         if (tk > special_lo && tk < special_hi && tk < vocab_total) {
@@ -11005,7 +11006,7 @@ __global__ void k_verify_tree_relaxed_p2p4_merge(const VerifyShardPart* __restri
     return;
   }
   int32_t best_tk = -1;
-  float best_zt = -INFINITY;
+  float best_zt = -CUDART_INF_F;
   for (int k = 0; k < n_ch; ++k) {
     const int32_t tk = meta.child[pos][k];
     if (tk <= special_lo || tk >= special_hi || tk >= vocab_total) continue;

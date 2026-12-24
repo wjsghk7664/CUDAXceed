@@ -12,6 +12,7 @@
 
 #include "core/kv_mode.h"
 #include "lora/lora.h"
+#include "mistral5/mistral5_engine.h"
 
 namespace vx::gguf {
 class ModelFiles;
@@ -46,16 +47,8 @@ struct Mistral5Config {
   std::vector<std::string> lora_specs;  // --lora <path.gguf>[:scale] runtime LoRA adapters
 };
 
-// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break),
-// plus optional exact global FP64 softmax statistics across all vocab shards when temperature > 0.
-struct TopKRow {
-  std::vector<int32_t> ids;
-  std::vector<float> vals;
-  double z_sum = 0.0;
-  float max_scaled = -1e38f;
-  int32_t total_valid = -1;  // >= 0 when total finite allowed count across all shards is known
-  bool has_z_sum = false;
-};
+// Shared TopKRow definition (unified across vx::mistral5, vx::mistral5::vtq_mod, and vx::gemma4).
+using TopKRow = vx::mistral5::TopKRow;
 
 // Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties
 // + optional temperature for exact GPU FP64 Z_sum reduction) so full-vocab [R, V] logits never cross PCIe.

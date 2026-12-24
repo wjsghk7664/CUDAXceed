@@ -851,11 +851,11 @@ int cmd_plan(const Args& a) {
     const int ng = static_cast<int>(tcards.size());
 #ifdef VX_HAVE_CUDA
     if (ng >= 2) {
-      const auto mp = probe::probe_multi_topology(devs, probed_res->gpus, solo_h2d);
-      for (size_t i = 0; i < tcards.size() && i < mp.has_nvlink.size(); ++i) {
-        tcards[i].has_nvlink = mp.has_nvlink[i];
+      const auto mtopo = probe::probe_multi_topology(devs, probed_res->gpus, solo_h2d);
+      for (size_t i = 0; i < tcards.size() && i < mtopo.has_nvlink.size(); ++i) {
+        tcards[i].has_nvlink = mtopo.has_nvlink[i];
       }
-      for (const auto& pr_p : mp.pairs) {
+      for (const auto& pr_p : mtopo.pairs) {
         if (pr_p.topo == probe::PairTopo::Sys) any_sys = true;
         if (pr_p.nvlink_active || pr_p.topo == probe::PairTopo::NvLink) { any_nv = true; ++nv_pairs; }
         if (pr_p.acs_warning) any_acs = true;
@@ -2408,8 +2408,8 @@ int cmd_ds41_pp_worker(const Args& a) {
       p = q + 1;
     }
   }
-  if (a.has("model")) wcfg.model_dir = a.get("model");
-  else if (!a.pos.empty()) wcfg.model_dir = a.pos[0];
+  if (a.has("model")) wcfg.model_path = a.get("model");
+  else if (!a.pos.empty()) wcfg.model_path = a.pos[0];
   wcfg.once = a.has("once");
   std::string err;
   if (!ds41::run_remote_pp_worker(wcfg, &err)) {

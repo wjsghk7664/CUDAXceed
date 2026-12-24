@@ -117,9 +117,15 @@ struct TreePolicy {
   float l1_w3_conf = -99.f;                     // per-policy L1 wave-3 confidence override (<= -50 = unset)
   double l1_relax_g_scale = -1.0;               // per-policy L1 relaxed root scale override (< 0 = unset)
   int l1_relax_g_rank = -1;                     // per-policy L1 relaxed root rank override (< 0 = unset)
+  int32_t hard_max_draft = -1;                  // optional hard ceiling on drafted tokens (< 0 = unbounded)
   bool chain() const { return kind == ProposalMode::Deterministic && branch == 1; }
   std::string describe() const;
 };
+
+inline int clamp_draft_cap(int cap, const TreePolicy& pol) {
+  if (pol.hard_max_draft >= 0) cap = std::min<int>(cap, pol.hard_max_draft);
+  return std::max(0, cap);
+}
 
 // Drafter candidates per node an engine reads back (SpecConfig::draft_topk) for the policies it will serve: a chain uses
 // only the best candidate and its q, a deterministic tree its `branch` best, a sampled tree keeps `cap`; no drafting

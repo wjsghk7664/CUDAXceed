@@ -993,8 +993,8 @@ class Ds41Backend final : public Backend {
     // post-decode slots leak KV computed under a different prompt length.
     info_.exact_prompt_reuse_only = (pcfg.pf_far_topk > 0);
     info_.logprobs = false;
-    info_.vision = (pipeline_.vision() != nullptr && pipeline_.vision()->is_loaded());
-    if (info_.vision) {
+    info_.has_vision = (pipeline_.vision() != nullptr && pipeline_.vision()->is_loaded());
+    if (info_.has_vision) {
       info_.image_token_id = image_token_id_;
       info_.image_placeholder = "<\xEF\xBD\x9C" "deepseek_image" "\xEF\xBD\x9C>";
     }
@@ -1051,7 +1051,7 @@ class Ds41Backend final : public Backend {
     out_spans.clear();
     if (images.empty()) return true;
     ds41::VisionEngine* vis = pipeline_.vision();
-    if (!info_.vision || !vis || !vis->is_loaded()) {
+    if (!info_.has_vision || !vis || !vis->is_loaded()) {
       return fail_mm(400, "DeepSeek-V4.1 vision encoder is not loaded (start server with --vision)");
     }
     const int32_t img_tid = info_.image_token_id;

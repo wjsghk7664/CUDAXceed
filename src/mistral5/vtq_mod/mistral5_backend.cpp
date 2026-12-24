@@ -787,7 +787,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     for (size_t i = 0; i < items.size(); ++i) {
       auto& it = items[i];
       it.out.clear();
-      it.out_logprobs.clear();
+      it.logprobs.clear();
       it.drafted = 0;
       it.relaxed = 0;
       it.flags = 0;
@@ -888,7 +888,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           row_lg_code[k] = lg_code;
           const bool hard_lg = (lg_code != 0) && spec::decode_lang_guard_hard(lg_code) && !lg_allow_hard_bits_.empty();
           const bool soft_lg = (lg_code != 0) && (spec::decode_lang_guard_en_soft(lg_code) > 0.0f);
-          const bool want_lp = (it.top_logprobs >= 0);
+          const bool want_lp = (it.want_top_logprobs >= 0);
           const bool fg = !want_lp && (lg_code == 0) && is_unconstrained_greedy(cfg);
           fast_greedy[k] = fg ? 1 : 0;
           StepRowIn row{};
@@ -1061,11 +1061,11 @@ class Mistral5GpuBackend final : public serve::Backend {
                 const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
                 next_tok = dist.tok[static_cast<size_t>(idx)];
               }
-              if (it.top_logprobs >= 0) {
+              if (it.want_top_logprobs >= 0) {
                 std::vector<float> z_lp = (row_lg_code[k] != 0) ? z_work : so.logits[k];
                 spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
-                it.out_logprobs.push_back(
-                    serve::compute_sampling_logprob(z_lp, cfg.temperature, next_tok, it.top_logprobs));
+                it.logprobs.push_back(
+                    serve::compute_sampling_logprob(z_lp, cfg.temperature, next_tok, it.want_top_logprobs));
               }
             }
             commit_sampler_state(it.st, cfg, it.root, {});
@@ -1181,7 +1181,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           // Only triggers on strong verbatim k>=6-gram matches yielding >=3 continuation tokens, with per-slot cooldown.
           if (cur_wb == 1 && k == 0 && mtp_suffix_fast_on && forced_jumps[0].empty() &&
               !eng_->has_dflash2() && eng_->info().has_mtp && !cfg_.exact_mode && !cfg_.reproducible &&
-              d >= 3 && it.top_logprobs < 0 && it.policy.q_conf <= 0.0f && cfgs[0].dry_multiplier <= 0.0f &&
+              d >= 3 && it.want_top_logprobs < 0 && it.policy.q_conf <= 0.0f && cfgs[0].dry_multiplier <= 0.0f &&
               it.st && it.st->base && it.st->nbase >= static_cast<size_t>(mtp_suffix_fast_min_k)) {
             const auto& ast = slot_adapt_mtp_[it.slot];
             if (ast.suffix_cooldown <= 0) {
@@ -1467,7 +1467,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           for (size_t k = 0; k < cur_wb; ++k) {
             const auto& it = items[cur_wave[k]];
             wave_roots[k] = it.root;
-            if (it.top_logprobs >= 0 ||
+            if (it.want_top_logprobs >= 0 ||
                 !m5_fused_policy_eligible(fast_greedy[k], !forced_jumps[k].empty() || !suffix_jumps[k].empty(),
                                           d2_done[k] != 0,
                                           it.policy.q_conf, it.policy.depth_rule != nullptr,
@@ -1516,7 +1516,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         if (!fused_mv_done && cur_wb == 1 && !use_dmtp_single && !use_mtp_adapt &&
             eng_->info().has_mtp && !eng_->has_dflash2() && fast_greedy[0] &&
             forced_jumps[0].empty() && suffix_jumps[0].empty() && !d2_done[0] &&
-            items[cur_wave[0]].top_logprobs < 0 &&
+            items[cur_wave[0]].want_top_logprobs < 0 &&
             m5_fused_policy_eligible(fast_greedy[0], false, false,
                                      items[cur_wave[0]].policy.q_conf,
                                      items[cur_wave[0]].policy.depth_rule != nullptr,
@@ -2086,7 +2086,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           for (const auto& nd : trees[k].nodes) vin[k].tokens.push_back(nd.token);
           st_.decode_rows += vin[k].tokens.size();
 
-          const bool want_lp = (it.top_logprobs >= 0);
+          const bool want_lp = (it.want_top_logprobs >= 0);
           int vtk = 0;
           if (!want_lp && (fused_mv_done || (fast_greedy[k] && !use_relax))) {
             vin[k].want_logits = false;
@@ -2242,7 +2242,7 @@ class Mistral5GpuBackend final : public serve::Backend {
             }
 
             auto& pc = pending[k];
-            if (it.top_logprobs >= 0) {
+            if (it.want_top_logprobs >= 0) {
               spec::SamplerState lp_s = it.st ? *it.st : spec::SamplerState{};
               lp_s = spec::advance(lp_s, cfgs[k], t.nodes[0].token);
               pc.out_logprobs.reserve(ar.tokens.size());
@@ -2256,7 +2256,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 if (wave_lg_code[k] != 0) spec::apply_lang_guard_logits(z_lp, lg_mask_, wave_lg_code[k]);
                 spec::apply_mask_and_penalties(z_lp, cfgs[k], lp_s);
                 pc.out_logprobs.push_back(
-                    serve::compute_sampling_logprob(z_lp, cfgs[k].temperature, ar.tokens[j], it.top_logprobs));
+                    serve::compute_sampling_logprob(z_lp, cfgs[k].temperature, ar.tokens[j], it.want_top_logprobs));
                 if (j < ar.path.size()) lp_s = spec::advance(lp_s, cfgs[k], ar.tokens[j]);
               }
             }
@@ -2326,7 +2326,7 @@ class Mistral5GpuBackend final : public serve::Backend {
             }
             it.relaxed = pc.relaxed;
             it.out = std::move(pc.out);
-            it.out_logprobs = std::move(pc.out_logprobs);
+            it.logprobs = std::move(pc.out_logprobs);
             it.drafted = pc.drafted;
             it.flags = pc.flags;
           } else {
@@ -2345,7 +2345,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[*it_bad].error_status = re.http_status > 0 ? re.http_status : 503;
                 items[*it_bad].error_msg = re.what();
                 items[*it_bad].out.clear();
-                items[*it_bad].out_logprobs.clear();
+                items[*it_bad].logprobs.clear();
                 cur_wave.erase(it_bad);
                 continue;
               }
@@ -2354,7 +2354,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               items[idx].error_status = re.http_status > 0 ? re.http_status : 503;
               items[idx].error_msg = re.what();
               items[idx].out.clear();
-              items[idx].out_logprobs.clear();
+              items[idx].logprobs.clear();
             }
             return;
           } catch (const RequestError& re) {
@@ -2365,7 +2365,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[*it_bad].error_status = re.http_status > 0 ? re.http_status : 400;
                 items[*it_bad].error_msg = re.what();
                 items[*it_bad].out.clear();
-                items[*it_bad].out_logprobs.clear();
+                items[*it_bad].logprobs.clear();
                 cur_wave.erase(it_bad);
                 continue;
               }
@@ -2374,7 +2374,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               items[idx].error_status = re.http_status > 0 ? re.http_status : 400;
               items[idx].error_msg = re.what();
               items[idx].out.clear();
-              items[idx].out_logprobs.clear();
+              items[idx].logprobs.clear();
             }
             return;
           } catch (const std::bad_alloc& ba) {
@@ -2382,7 +2382,7 @@ class Mistral5GpuBackend final : public serve::Backend {
               items[idx].error_status = 503;
               items[idx].error_msg = std::string("mistral5 decode out of host memory: ") + ba.what();
               items[idx].out.clear();
-              items[idx].out_logprobs.clear();
+              items[idx].logprobs.clear();
             }
             return;
           } catch (const std::runtime_error& e) {
@@ -2395,7 +2395,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[idx].error_status = re.http_status > 0 ? re.http_status : 503;
                 items[idx].error_msg = re.what();
                 items[idx].out.clear();
-              items[idx].out_logprobs.clear();
+              items[idx].logprobs.clear();
               }
               return;
             } catch (const RequestError& re) {
@@ -2403,7 +2403,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                 items[idx].error_status = re.http_status > 0 ? re.http_status : 500;
                 items[idx].error_msg = re.what();
                 items[idx].out.clear();
-              items[idx].out_logprobs.clear();
+              items[idx].logprobs.clear();
               }
               return;
             }
