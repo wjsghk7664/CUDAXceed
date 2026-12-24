@@ -4782,7 +4782,8 @@ int run_gpu_kcheck(int device) {
           kern::gpu::launch_dense_linear_cuda(s_nocap, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
                                               d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yref_sk, N_sk,
                                               false, /*exact_fp32=*/true, /*allow_tc=*/false,
-                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
+                                              nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                              /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/false);
           (void)cudaStreamSynchronize(s_nocap);
           cudaGraph_t gr_fb = nullptr;
           cudaGraphExec_t gre_fb = nullptr;
@@ -4792,7 +4793,8 @@ int run_gpu_kcheck(int device) {
             kern::gpu::launch_dense_linear_cuda(s_nocap, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
                                                 d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yfb_sk, N_sk,
                                                 false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/true);
             d_fb = kern::gpu::fitq_sp_last_dispatch();
             fb_ok = (cudaStreamEndCapture(s_nocap, &gr_fb) == cudaSuccess) && (gr_fb != nullptr) &&
                     !d_fb.used_imma4 && (d_fb.tile_n == 64) && (d_fb.tile_m == 128) && (d_fb.split_k == 1);
@@ -4827,18 +4829,21 @@ int run_gpu_kcheck(int device) {
             kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
                                                 d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yref_sk, N_sk,
                                                 false, /*exact_fp32=*/true, /*allow_tc=*/false,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/false);
             kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
                                                 d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygot_sk, N_sk,
                                                 false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/true);
             const auto d_sk = kern::gpu::fitq_sp_last_dispatch();
             std::vector<float> h_init_sk(y_elems, 0.25f);
             (void)cudaMemcpyAsync(d_yacc_sk, h_init_sk.data(), y_elems * sizeof(float), cudaMemcpyHostToDevice, s_nb);
             kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
                                                 d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_yacc_sk, N_sk,
                                                 true, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/true);
             const auto d_ska = kern::gpu::fitq_sp_last_dispatch();
             (void)cudaStreamSynchronize(s_nb);
 
@@ -4850,7 +4855,8 @@ int run_gpu_kcheck(int device) {
               kern::gpu::launch_dense_linear_cuda(s_nb, ftype_sk, d_w_sk, rb_sk, N_sk, K_sk, d_x_sk, K_sk,
                                                   d_xq_sk, d_xr_sk, d_xs_sk, mt_sk, d_ygr_sk, N_sk,
                                                   false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                  nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+                                                  nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                  /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/true);
               d_gr = kern::gpu::fitq_sp_last_dispatch();
               gr_ok = (cudaStreamEndCapture(s_nb, &gr) == cudaSuccess) && (gr != nullptr);
             }
@@ -5024,11 +5030,13 @@ int run_gpu_kcheck(int device) {
             kern::gpu::launch_dense_linear_cuda(nullptr, ftype, d_w_sp, rb_f, N_f, K_f, d_x, K_f,
                                                 d_xq, d_x_rot, d_x_sum, mt4, d_y_ref, N_f,
                                                 false, /*exact_fp32=*/true, /*allow_tc=*/false,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/false);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/false);
             kern::gpu::launch_dense_linear_cuda(nullptr, ftype, d_w_sp, rb_f, N_f, K_f, d_x, K_f,
                                                 d_xq, d_x_rot, d_x_sum, mt4, d_y_got, N_f,
                                                 false, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/true);
             const auto d4 = kern::gpu::fitq_sp_last_dispatch();
             (void)cudaDeviceSynchronize();
             std::vector<float> h_ref4(static_cast<size_t>(mt4) * N_f), h_got4(static_cast<size_t>(mt4) * N_f);
@@ -5046,7 +5054,8 @@ int run_gpu_kcheck(int device) {
             kern::gpu::launch_dense_linear_cuda(nullptr, ftype, d_w_sp, rb_f, N_f, K_f, d_x, K_f,
                                                 d_xq, d_x_rot, d_x_sum, mt4, d_y_got, N_f,
                                                 true, /*exact_fp32=*/false, /*allow_tc=*/true,
-                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true, /*allow_imma4=*/true);
+                                                nullptr, false, nullptr, 0, /*fitq_sp=*/true,
+                                                /*allow_adapair=*/false, /*out_scale=*/1.0f, /*allow_imma4=*/true);
             const auto d4a = kern::gpu::fitq_sp_last_dispatch();
             (void)cudaDeviceSynchronize();
             std::vector<float> h_acc4(h_got4.size());
@@ -5131,7 +5140,7 @@ int run_gpu_kcheck(int device) {
             for (int w = 0; w < 2; ++w) {
               kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
                                                   d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
-                                                  false, false, true, nullptr, false, nullptr, 0, true, false);
+                                                  false, false, true, nullptr, false, nullptr, 0, true, false, 1.0f, false);
             }
             (void)cudaDeviceSynchronize();
             (void)cudaEventRecord(ev0, nullptr);
@@ -5139,7 +5148,7 @@ int run_gpu_kcheck(int device) {
             for (int it = 0; it < kSpIters; ++it) {
               kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
                                                   d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
-                                                  false, false, true, nullptr, false, nullptr, 0, true, false);
+                                                  false, false, true, nullptr, false, nullptr, 0, true, false, 1.0f, false);
             }
             (void)cudaEventRecord(ev1, nullptr);
             (void)cudaEventSynchronize(ev1);
@@ -5152,7 +5161,7 @@ int run_gpu_kcheck(int device) {
             for (int w = 0; w < 2; ++w) {
               kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
                                                   d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
-                                                  false, false, true, nullptr, false, nullptr, 0, true, true);
+                                                  false, false, true, nullptr, false, nullptr, 0, true, false, 1.0f, true);
               const auto bd = kern::gpu::fitq_sp_last_dispatch();
               bench_used_i4 = bench_used_i4 && bd.used_imma4;
               bench_sk = bd.split_k;
@@ -5162,7 +5171,7 @@ int run_gpu_kcheck(int device) {
             for (int it = 0; it < kSpIters; ++it) {
               kern::gpu::launch_dense_linear_cuda(nullptr, bc.ftype, d_wb, rb_b, bc.N, bc.K, nullptr, bc.K,
                                                   d_xqb, nullptr, nullptr, bc.M, d_yb, bc.N,
-                                                  false, false, true, nullptr, false, nullptr, 0, true, true);
+                                                  false, false, true, nullptr, false, nullptr, 0, true, false, 1.0f, true);
             }
             (void)cudaEventRecord(ev1, nullptr);
             (void)cudaEventSynchronize(ev1);

@@ -1097,8 +1097,9 @@ static __global__ void __launch_bounds__(256, 4) k_unpack_mxfp4_strip_f16_sm120(
     const float2 fv = __half22float2(fp4x2_to_half2(__ldg(blk + 1 + b_lane)));
     const float y0 = fminf(65504.0f, fmaxf(-65504.0f, fv.x * sc));
     const float y1 = fminf(65504.0f, fmaxf(-65504.0f, fv.y * sc));
-    *reinterpret_cast<__half2*>(w_f16_out + static_cast<size_t>(r) * K + b * 32 + b_lane * 2) =
-        __floats2half2_rn(y0, y1);
+    __half* dst_blk = w_f16_out + static_cast<size_t>(r) * K + b * 32;
+    dst_blk[b_lane]      = __float2half_rn(y0);
+    dst_blk[b_lane + 16] = __float2half_rn(y1);
   }
 }
 
@@ -1126,13 +1127,13 @@ __global__ void __launch_bounds__(256, 4) k_mxfp4_gemv_sm120(
         const float2 fv = __half22float2(fp4x2_to_half2(__ldg(blk + 1 + b_byte)));
         const float w0 = fv.x * sc;
         const float w1 = fv.y * sc;
-        const int col = b * 32 + b_byte * 2;
+        const int col0 = b * 32 + b_byte;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
           if (m0 + r < M) {
-            const float* xm = x + static_cast<size_t>(m0 + r) * ldx + col;
+            const float* xm = x + static_cast<size_t>(m0 + r) * ldx + col0;
             acc[r] = __fmaf_rn(w0, xm[0], acc[r]);
-            acc[r] = __fmaf_rn(w1, xm[1], acc[r]);
+            acc[r] = __fmaf_rn(w1, xm[16], acc[r]);
           }
         }
       }

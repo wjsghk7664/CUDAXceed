@@ -8463,14 +8463,15 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           bool pre_quant_nvfp4 = false, bool allow_adapair = true,
                                           bool allow_imma4 = false) {
   if (N <= 0 || M <= 0) return;
-  if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
+  if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4) &&
+      (fitq_sp || d_x_rot_f16 != nullptr || pre_quant_nvfp4)) {
     dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
                                 exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
                                 prefer_two_term, pre_quant_nvfp4, force_wmma_fp16);
     return;
   }
-  if (type == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||
-      type == static_cast<uint32_t>(vx::GgmlType::MXFP8)) {
+  if (type == static_cast<uint32_t>(vx::GgmlType::MXFP8) ||
+      (type == static_cast<uint32_t>(vx::GgmlType::MXFP4) && d_x_rot_f16 != nullptr)) {
     dispatch_mxfp_linear_sm120(stream, type, d_w, rb, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
                                exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, force_wmma_fp16);
     return;
