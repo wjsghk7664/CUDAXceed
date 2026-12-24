@@ -2528,19 +2528,27 @@ class GpuBackend final : public Backend {
           st_.prefill_tokens += it.tokens.size();
         }
       } catch (const ResourceExhaustedError& e) {
+        if (ws_lend_on_ && !ws_lent_) (void)release_prefill_workspace();
         refresh_residency_info();
         if (e.slot < 0) fail_resource(it.slot, "{}", e.what());
         throw;
       } catch (const RequestError& e) {
+        if (ws_lend_on_ && !ws_lent_) (void)release_prefill_workspace();
         refresh_residency_info();
         if (e.slot < 0) throw RequestError(it.slot, e.what(), e.http_status);
         throw;
       } catch (const std::bad_alloc& e) {
+        if (ws_lend_on_ && !ws_lent_) (void)release_prefill_workspace();
         refresh_residency_info();
         fail_resource(it.slot, "prefill out of host memory: {}", e.what());
       }
     }
-    if (ran_s4 && ws_lend_on_) ws_lent_ = true;
+    if (ws_lend_on_ && !ws_lent_) {
+      // Idempotent if S4 already re-lent via ws_lend_now(); recovers cleanly if prefill fell back off S4!
+      (void)release_prefill_workspace();
+    } else if (ran_s4 && ws_lend_on_) {
+      ws_lent_ = true;
+    }
     refresh_residency_info();
     {
       std::lock_guard lk(stat_mu_);

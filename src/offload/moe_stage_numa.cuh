@@ -272,6 +272,16 @@ struct MoeStage::Impl {
   bool sh_reg = false;
   gpu::HostCtl *ctl = nullptr, *ctl_dev = nullptr;
   gpu::HostRep *rep = nullptr, *rep_dev = nullptr;
+  struct RestRepSnap {
+    gpu::LayerStatDev st[64];
+    uint32_t used_bits[64][16];
+    uint32_t cnt_bad = 0;
+    uint32_t mrh[64][32];
+    uint32_t dstat[64][8];
+    uint32_t lstat[64][4];
+    unsigned long long dtime[64][4];
+  };
+  std::unique_ptr<RestRepSnap> pend_rep_snap;
   void* pool = nullptr;
   size_t pool_size = 0;
   bool pool_reg = false;

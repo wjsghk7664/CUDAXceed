@@ -844,11 +844,15 @@ struct Fitq1LayerRuntime {
   FfnSlabLayout cpu_lo{};
 
   // Pre-unpacked row-major uint8_t CPU FFN weights (eliminates 100% of runtime SyAv/split-trellis decode!)
+  // Striped across all active DRAM-owning NUMA nodes (e.g. Nodes {0, 2} on 2970WX) for full aggregate DDR4 bandwidth!
   uint8_t* h_cpu_u8_slab = nullptr;
   size_t h_cpu_u8_alloc_bytes = 0;
   size_t off_u8_gate = 0;
   size_t off_u8_up = 0;
   size_t off_u8_dn = 0;
+  std::vector<uint8_t*> h_cpu_u8_stripe_slabs;
+  std::vector<size_t> h_cpu_u8_stripe_bytes;
+  std::vector<vx::dense_fitq1_cpu::DenseFfnNumaStripe> cpu_u8_stripes;
 
   // Optional Runtime LoRA adapter pairs per target projection (`y += scale * B(Ax)`)
   std::vector<DevFitq1LoraPair> lora[static_cast<size_t>(model::LoraTarget::Count)];
@@ -1424,30 +1428,102 @@ class Fitq1EngineBackend final : public EngineBackend {
         max_cpu_slab_bytes = std::max(max_cpu_slab_bytes, rt.cpu_lo.total_bytes);
 
         // Pre-unpack compressed FITQ 1.0 tiles into NUMA-local row-major uint8_t for zero-decode AVX2 GEMM!
+        // Stripe across all DRAM-owning NUMA nodes when >= 2 active nodes exist (doubles aggregate DDR4 bandwidth on 2970WX!).
         // Skip layers that require A16 (FP32) since their CPU slab streams over PCIe DMA to GPU A16 kernels.
         const size_t u8_mat_bytes = align64(static_cast<size_t>(rt.n_cpu) * static_cast<size_t>(spec_.n_embd));
-        const size_t u8_total = u8_mat_bytes * 3u + 64u;
+        const int n_numa_nodes = static_cast<int>(plan_.hw.active_numa_nodes.size());
+        const int p2_align = std::max(128, rt.dn_rot_out);
+        const bool can_stripe_numa =
+            (n_numa_nodes >= 2) && (n_numa_nodes <= 8) &&
+            (rt.n_cpu >= 16 * n_numa_nodes) && ((rt.n_cpu & 15) == 0) &&
+            (spec_.n_embd >= p2_align * n_numa_nodes) && ((spec_.n_embd % p2_align) == 0);
+        const size_t u8_total = u8_mat_bytes * 3u + static_cast<size_t>(std::max(1, n_numa_nodes)) * 256u;
         if (cpu_pool_ && !layer_ffn_requires_gpu_a16(ls, rt) && unpack_u8_budget >= u8_total) {
-          rt.h_cpu_u8_slab = kern::cpu::alloc_numa_bytes(u8_total, cpu_node);
-          if (rt.h_cpu_u8_slab) {
-            rt.h_cpu_u8_alloc_bytes = u8_total;
-            rt.off_u8_gate = 0;
-            rt.off_u8_up = u8_mat_bytes;
-            rt.off_u8_dn = u8_mat_bytes * 2u;
-            vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
-                rt.gate_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams),
-                rt.n_cpu, spec_.n_embd, rt.h_cpu_u8_slab + rt.off_u8_gate,
-                cpu_pool_->isa(), unpack_threads);
-            vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
-                rt.up_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_streams),
-                rt.n_cpu, spec_.n_embd, rt.h_cpu_u8_slab + rt.off_u8_up,
-                cpu_pool_->isa(), unpack_threads);
-            vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
-                rt.dn_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_streams),
-                spec_.n_embd, rt.n_cpu, rt.h_cpu_u8_slab + rt.off_u8_dn,
-                cpu_pool_->isa(), unpack_threads);
-            unpack_u8_budget -= u8_total;
-            ++stats_.unpacked_i8_layers;
+          if (can_stripe_numa) {
+            const int p1_blks = rt.n_cpu / 16;
+            const int p2_blks = spec_.n_embd / p2_align;
+            bool ok_all = true;
+            size_t total_alloc = 0;
+            rt.h_cpu_u8_stripe_slabs.assign(static_cast<size_t>(n_numa_nodes), nullptr);
+            rt.h_cpu_u8_stripe_bytes.assign(static_cast<size_t>(n_numa_nodes), 0);
+            rt.cpu_u8_stripes.resize(static_cast<size_t>(n_numa_nodes));
+            for (int s = 0; s < n_numa_nodes; ++s) {
+              const int node = plan_.hw.active_numa_nodes[static_cast<size_t>(s)];
+              const int p1_r0 = ((p1_blks * s) / n_numa_nodes) * 16;
+              const int p1_r1 = ((p1_blks * (s + 1)) / n_numa_nodes) * 16;
+              const int p2_r0 = ((p2_blks * s) / n_numa_nodes) * p2_align;
+              const int p2_r1 = ((p2_blks * (s + 1)) / n_numa_nodes) * p2_align;
+              const int p1_len = p1_r1 - p1_r0;
+              const int p2_len = p2_r1 - p2_r0;
+              const size_t g_b = align64(static_cast<size_t>(p1_len) * static_cast<size_t>(spec_.n_embd));
+              const size_t u_b = g_b;
+              const size_t d_b = align64(static_cast<size_t>(p2_len) * static_cast<size_t>(rt.n_cpu));
+              const size_t s_tot = g_b + u_b + d_b + 64u;
+              uint8_t* slab = kern::cpu::alloc_numa_bytes(s_tot, node);
+              if (!slab) {
+                ok_all = false;
+                break;
+              }
+              rt.h_cpu_u8_stripe_slabs[static_cast<size_t>(s)] = slab;
+              rt.h_cpu_u8_stripe_bytes[static_cast<size_t>(s)] = s_tot;
+              total_alloc += s_tot;
+              uint8_t* g_dst = slab;
+              uint8_t* u_dst = slab + g_b;
+              uint8_t* d_dst = slab + g_b + u_b;
+              vx::dense_fitq1_cpu::unpack_packed_rows_to_u8_mt(
+                  rt.gate_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams),
+                  p1_r0, p1_len, spec_.n_embd, g_dst, cpu_pool_->isa(), unpack_threads);
+              vx::dense_fitq1_cpu::unpack_packed_rows_to_u8_mt(
+                  rt.up_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_streams),
+                  p1_r0, p1_len, spec_.n_embd, u_dst, cpu_pool_->isa(), unpack_threads);
+              vx::dense_fitq1_cpu::unpack_packed_rows_to_u8_mt(
+                  rt.dn_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_streams),
+                  p2_r0, p2_len, rt.n_cpu, d_dst, cpu_pool_->isa(), unpack_threads);
+              auto& st = rt.cpu_u8_stripes[static_cast<size_t>(s)];
+              st.numa_node = node;
+              st.p1_r0 = p1_r0;
+              st.p1_r1 = p1_r1;
+              st.p2_r0 = p2_r0;
+              st.p2_r1 = p2_r1;
+              st.gate_u8 = g_dst;
+              st.up_u8 = u_dst;
+              st.dn_u8 = d_dst;
+            }
+            if (ok_all) {
+              unpack_u8_budget = (unpack_u8_budget > total_alloc) ? (unpack_u8_budget - total_alloc) : 0ull;
+              ++stats_.unpacked_i8_layers;
+            } else {
+              for (size_t s = 0; s < rt.h_cpu_u8_stripe_slabs.size(); ++s) {
+                if (rt.h_cpu_u8_stripe_slabs[s]) {
+                  kern::cpu::free_numa_bytes(rt.h_cpu_u8_stripe_slabs[s], rt.h_cpu_u8_stripe_bytes[s]);
+                }
+              }
+              rt.h_cpu_u8_stripe_slabs.clear();
+              rt.h_cpu_u8_stripe_bytes.clear();
+              rt.cpu_u8_stripes.clear();
+            }
+          } else {
+            rt.h_cpu_u8_slab = kern::cpu::alloc_numa_bytes(u8_total, cpu_node);
+            if (rt.h_cpu_u8_slab) {
+              rt.h_cpu_u8_alloc_bytes = u8_total;
+              rt.off_u8_gate = 0;
+              rt.off_u8_up = u8_mat_bytes;
+              rt.off_u8_dn = u8_mat_bytes * 2u;
+              vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
+                  rt.gate_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams),
+                  rt.n_cpu, spec_.n_embd, rt.h_cpu_u8_slab + rt.off_u8_gate,
+                  cpu_pool_->isa(), unpack_threads);
+              vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
+                  rt.up_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_streams),
+                  rt.n_cpu, spec_.n_embd, rt.h_cpu_u8_slab + rt.off_u8_up,
+                  cpu_pool_->isa(), unpack_threads);
+              vx::dense_fitq1_cpu::unpack_packed_to_u8_mt(
+                  rt.dn_code, reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_streams),
+                  spec_.n_embd, rt.n_cpu, rt.h_cpu_u8_slab + rt.off_u8_dn,
+                  cpu_pool_->isa(), unpack_threads);
+              unpack_u8_budget -= u8_total;
+              ++stats_.unpacked_i8_layers;
+            }
           }
         }
       }
@@ -1803,6 +1879,14 @@ class Fitq1EngineBackend final : public EngineBackend {
         kern::cpu::free_numa_bytes(rt.h_cpu_u8_slab, rt.h_cpu_u8_alloc_bytes);
         rt.h_cpu_u8_slab = nullptr;
       }
+      for (size_t s = 0; s < rt.h_cpu_u8_stripe_slabs.size(); ++s) {
+        if (rt.h_cpu_u8_stripe_slabs[s]) {
+          kern::cpu::free_numa_bytes(rt.h_cpu_u8_stripe_slabs[s], rt.h_cpu_u8_stripe_bytes[s]);
+        }
+      }
+      rt.h_cpu_u8_stripe_slabs.clear();
+      rt.h_cpu_u8_stripe_bytes.clear();
+      rt.cpu_u8_stripes.clear();
       for (auto& vec : rt.lora) {
         for (auto& lp : vec) { cf(lp.d_A); cf(lp.d_B); }
         vec.clear();
@@ -4732,64 +4816,8 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
       dp_toc(dp_vram);
 
-      // Launch 24-Core AVX2 CPU FFN slice IN PARALLEL with GPU VRAM + Stream-1 PCIe DMA!
-      if (run_cpu_avx2) {
-        const auto tw0 = std::chrono::steady_clock::now();
-        host_spin_wait_flag(h_x_ready_flag_, expected_tag, compute_stream_);
-        const auto tw1 = std::chrono::steady_clock::now();
-        step_xw_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
-
-        vx::dense_fitq1_cpu::DenseFfnJob job;
-        job.gate_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams);
-        job.gate_s_row = reinterpret_cast<const uint16_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_srow);
-        job.gate_out_signs = rt.gate_has_osigns
-                                 ? reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_osigns)
-                                 : nullptr;
-        job.gate_unit = rt.gate_unit;
-        job.gate_c256 = rt.gate_c256;
-        job.gate_code = rt.gate_code;
-        job.gate_rot_out = static_cast<uint16_t>(rt.gate_rot_out);
-
-        job.up_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_streams);
-        job.up_s_row = reinterpret_cast<const uint16_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_srow);
-        job.up_out_signs = rt.up_has_osigns
-                               ? reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_osigns)
-                               : nullptr;
-        job.up_unit = rt.up_unit;
-        job.up_c256 = rt.up_c256;
-        job.up_code = rt.up_code;
-        job.up_rot_out = static_cast<uint16_t>(rt.up_rot_out);
-
-        job.dn_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_streams);
-        job.dn_s_row = rt.h_dn_s_row.data();
-        job.dn_out_signs = rt.h_dn_out_signs.empty() ? nullptr : rt.h_dn_out_signs.data();
-        job.dn_sign_in = rt.dn_has_signin
-                             ? reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_signin)
-                             : nullptr;
-        job.dn_unit = rt.dn_unit;
-        job.dn_c256 = rt.dn_c256;
-        job.dn_code = rt.dn_code;
-        job.dn_rot_in = static_cast<uint16_t>(rt.dn_rot_in);
-        job.dn_rot_out = static_cast<uint16_t>(rt.dn_rot_out);
-
-        job.x_i8 = h_cpu_i8_pin_;
-        job.x_scale = h_cpu_scale_pin_;
-        job.x_sum = h_cpu_sum_pin_;
-        if (rt.h_cpu_u8_slab) {
-          job.gate_u8 = rt.h_cpu_u8_slab + rt.off_u8_gate;
-          job.up_u8 = rt.h_cpu_u8_slab + rt.off_u8_up;
-          job.dn_u8 = rt.h_cpu_u8_slab + rt.off_u8_dn;
-        }
-        job.R = M;
-        job.n_embd = spec_.n_embd;
-        job.n_cpu = rt.n_cpu;
-        job.is_geglu = (spec_.act == model::ActKind::GeGLU);
-        job.y_out = h_y_cpu_pin_;
-        job.ld_y = spec_.n_embd;
-        cpu_pool_->submit(job);
-      }
-
-      // Async PCIe DMA FFN slice [n_vram .. n_vram + n_dma)
+      // Queue ALL GPU FFN work (DMA slab + next-layer l+2 DMA prefetch + inv_rot_out + bias) and flush WDDM
+      // BEFORE spinning on `h_x_ready_flag_` so GPU compute and PCIe DMA NEVER stall behind CPU wait/launch!
       dp_tic();
       if (rt.n_dma > 0) {
         AXD_F1_CK(cudaStreamWaitEvent(compute_stream_, ev_dma_ready_[pp], 0));
@@ -4834,7 +4862,64 @@ class Fitq1EngineBackend final : public EngineBackend {
         (void)cudaStreamQuery(compute_stream_);
       }
 
+      // Launch Dual-NUMA AVX2 CPU FFN slice IN PARALLEL with GPU VRAM + DMA FFN + Stream-1 PCIe DMA!
       if (run_cpu_avx2) {
+        const auto tw0 = std::chrono::steady_clock::now();
+        host_spin_wait_flag(h_x_ready_flag_, expected_tag, compute_stream_);
+        const auto tw1 = std::chrono::steady_clock::now();
+        step_xw_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+
+        vx::dense_fitq1_cpu::DenseFfnJob job;
+        job.gate_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_streams);
+        job.gate_s_row = reinterpret_cast<const uint16_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_srow);
+        job.gate_out_signs = rt.gate_has_osigns
+                                 ? reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_gate_osigns)
+                                 : nullptr;
+        job.gate_unit = rt.gate_unit;
+        job.gate_c256 = rt.gate_c256;
+        job.gate_code = rt.gate_code;
+        job.gate_rot_out = static_cast<uint16_t>(rt.gate_rot_out);
+
+        job.up_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_streams);
+        job.up_s_row = reinterpret_cast<const uint16_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_srow);
+        job.up_out_signs = rt.up_has_osigns
+                               ? reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_up_osigns)
+                               : nullptr;
+        job.up_unit = rt.up_unit;
+        job.up_c256 = rt.up_c256;
+        job.up_code = rt.up_code;
+        job.up_rot_out = static_cast<uint16_t>(rt.up_rot_out);
+
+        job.dn_streams = reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_streams);
+        job.dn_s_row = rt.h_dn_s_row.data();
+        job.dn_out_signs = rt.h_dn_out_signs.empty() ? nullptr : rt.h_dn_out_signs.data();
+        job.dn_sign_in = rt.dn_has_signin
+                             ? reinterpret_cast<const uint32_t*>(rt.h_cpu_slab + rt.cpu_lo.off_dn_signin)
+                             : nullptr;
+        job.dn_unit = rt.dn_unit;
+        job.dn_c256 = rt.dn_c256;
+        job.dn_code = rt.dn_code;
+        job.dn_rot_in = static_cast<uint16_t>(rt.dn_rot_in);
+        job.dn_rot_out = static_cast<uint16_t>(rt.dn_rot_out);
+
+        job.x_i8 = h_cpu_i8_pin_;
+        job.x_scale = h_cpu_scale_pin_;
+        job.x_sum = h_cpu_sum_pin_;
+        if (!rt.cpu_u8_stripes.empty()) {
+          job.u8_stripes = rt.cpu_u8_stripes.data();
+          job.num_u8_stripes = static_cast<int>(rt.cpu_u8_stripes.size());
+        } else if (rt.h_cpu_u8_slab) {
+          job.gate_u8 = rt.h_cpu_u8_slab + rt.off_u8_gate;
+          job.up_u8 = rt.h_cpu_u8_slab + rt.off_u8_up;
+          job.dn_u8 = rt.h_cpu_u8_slab + rt.off_u8_dn;
+        }
+        job.R = M;
+        job.n_embd = spec_.n_embd;
+        job.n_cpu = rt.n_cpu;
+        job.is_geglu = (spec_.act == model::ActKind::GeGLU);
+        job.y_out = h_y_cpu_pin_;
+        job.ld_y = spec_.n_embd;
+        cpu_pool_->submit(job);
         step_cpu_ms += cpu_pool_->wait();
         if (!gpu_acc_init && rt.d_b_ffn_down) {
           add_bias(d_y_cpu_mapped_, spec_.n_embd, rt.d_b_ffn_down, M, spec_.n_embd);

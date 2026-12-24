@@ -1189,10 +1189,18 @@ struct GgufEngineImpl {
         total_comp_stripe_bytes += static_cast<uint64_t>(align64(off_dt + s_dt) + 64);
       }
     }
-    const uint64_t est_wddm_commit = plan.hw.is_wddm ? plan.total_vram_used_bytes : 0ull;
+    // `hm_live` is queried AFTER `h_token_embd`, `h_ple_table`, and `d_output_head` are already allocated,
+    // so only count REMAINING unallocated VRAM commit (`total_vram - head`) and host slabs + a safe commit cushion
+    // (1.5 GiB on WDDM / 2 GiB on Linux), avoiding the double-counting that forced `i8_unpacked=0/60` on Gemma 4 31B!
+    const uint64_t already_vram_bytes = stage.is_last ? plan.pinned_head_vram_bytes : 0ull;
+    const uint64_t rem_vram_bytes = (plan.total_vram_used_bytes > already_vram_bytes)
+                                        ? (plan.total_vram_used_bytes - already_vram_bytes)
+                                        : 0ull;
+    const uint64_t est_wddm_commit = plan.hw.is_wddm ? rem_vram_bytes : 0ull;
+    const uint64_t host_guard_bytes = plan.hw.is_wddm ? (1536ull << 20) : (2048ull << 20);
     const uint64_t baseline_host_bytes = est_wddm_commit + plan.host_pinned_dma_bytes +
                                          total_pf_cpu_bytes + total_comp_stripe_bytes +
-                                         plan.host_embd_ple_bytes + (4ull << 30);
+                                         host_guard_bytes;
     uint64_t unpack_i8_budget = (avail_host_ram > baseline_host_bytes)
                                     ? (avail_host_ram - baseline_host_bytes)
                                     : 0ull;
@@ -1528,7 +1536,13 @@ struct GgufEngineImpl {
           }
           extra_unpack_bytes = (layer_unpack_bytes > layer_comp_bytes) ? (layer_unpack_bytes - layer_comp_bytes) : 0ull;
         }
-        const bool unpack_cpu_i8 = can_unpack_i8 && (unpack_i8_budget >= extra_unpack_bytes);
+        bool unpack_cpu_i8 = can_unpack_i8 && (unpack_i8_budget >= extra_unpack_bytes);
+        if (unpack_cpu_i8 && plan.hw.is_wddm) {
+          const auto hm_step = vx::platform::memory_info();
+          if (hm_step.commit_limit > 0 && hm_step.commit_avail < extra_unpack_bytes + (1024ull << 20)) {
+            unpack_cpu_i8 = false;
+          }
+        }
         if (unpack_cpu_i8) unpack_i8_budget -= extra_unpack_bytes;
 
         if (rt.cpu_gate_in_vram) {
