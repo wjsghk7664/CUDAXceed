@@ -109,6 +109,7 @@ inline int g4_device_cc() {
   return 0;
 }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ uint32_t g4_pack_h2_f32(float a, float b) {
   const uint32_t lo = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(a)));
   const uint32_t hi = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(b)));
@@ -121,7 +122,6 @@ __device__ __forceinline__ uint32_t g4_pack_h2_raw(__half a, __half b) {
   return lo | (hi << 16);
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
 __device__ __forceinline__ void g4_mma_m16n8k16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
