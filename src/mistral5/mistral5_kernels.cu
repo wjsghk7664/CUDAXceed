@@ -9161,6 +9161,14 @@ void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream
 int run_synthetic_kcheck(int dev) {
   int fails = 0;
   VX_CK(cudaSetDevice(dev));
+  int cc_maj = 0, cc_min = 0;
+  VX_CK(cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev));
+  VX_CK(cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev));
+  if (cc_maj < 8) {
+    std::printf("skip  mistral5-ampere synthetic suite requires sm_80+ (device %d is sm_%d%d; Volta suite runs in mistral5 vtq_mod)\n",
+                dev, cc_maj, cc_min);
+    return 0;
+  }
   cudaStream_t s = nullptr;
   VX_CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
 
