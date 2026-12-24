@@ -3380,7 +3380,7 @@ struct Engine::Impl {
       const char* env_drg = std::getenv("VX_DENSE_R_GEMM");
       const bool drg_allow = (env_drg && *env_drg)
           ? (std::atoi(env_drg) != 0)
-          : (cfg.card.cc_major >= 8 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
+          : ((cfg.card.cc_major * 10 + cfg.card.cc_minor) >= 75 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance);
       const bool has_s2 = cfg.spec_stage != nullptr || cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0;
       pf_r_max_rows = std::max(R, has_s2 ? kMaxWindowRows : R);
       size_t drg_free_b = 0, drg_tot_b = 0;

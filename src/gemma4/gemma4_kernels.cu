@@ -12,6 +12,7 @@
 #include <cstdio>
 
 #include "core/error.h"
+#include "gpu/arch_policy.cuh"
 #include "gpu/cublas_loader.h"
 #include "kern/deq.cuh"
 #include "kern/kv_q4.cuh"
@@ -109,7 +110,7 @@ inline int g4_device_cc() {
   return 0;
 }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
 __device__ __forceinline__ uint32_t g4_pack_h2_f32(float a, float b) {
   const uint32_t lo = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(a)));
   const uint32_t hi = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(b)));
@@ -126,11 +127,7 @@ __device__ __forceinline__ void g4_mma_m16n8k16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 #endif
 
@@ -413,7 +410,7 @@ __global__ void __launch_bounds__(128, 4) k_g4_gemm_q8_0_tc_sm86(
     const uint8_t* __restrict__ W, size_t row_bytes,
     const float* __restrict__ X, float* __restrict__ Y,
     int R, int M, int K, int ld_x, int ld_y, bool add_to_y) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   const int m0 = static_cast<int>(blockIdx.x) * 64;
   if (m0 >= M) return;
 
@@ -868,7 +865,7 @@ __global__ void __launch_bounds__(128, 4) k_g4_moe_gate_up_geglu_tc_sm86(
     const uint64_t* __restrict__ ptrs_gate, const uint64_t* __restrict__ ptrs_up,
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ e_in, float* __restrict__ h_act_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   constexpr int GPB = vx::kern::Fmt<T>::BE / 32;
   constexpr int BB = vx::kern::Fmt<T>::BB;
   const int g = static_cast<int>(blockIdx.y);
@@ -991,7 +988,7 @@ __global__ void __launch_bounds__(128, 4) k_g4_moe_group_proj_tc_sm86(
     const uint64_t* __restrict__ ptrs,
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ x_in, float* __restrict__ y_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   constexpr int GPB = vx::kern::Fmt<T>::BE / 32;
   constexpr int BB = vx::kern::Fmt<T>::BB;
   const int g = static_cast<int>(blockIdx.y);
@@ -1108,7 +1105,7 @@ __global__ void __launch_bounds__(128, 4) k_g4_moe_down_tc_sm86(
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ cell_w,
     const float* __restrict__ h_act, float* __restrict__ z_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   constexpr int GPB = vx::kern::Fmt<T>::BE / 32;
   constexpr int BB = vx::kern::Fmt<T>::BB;
   const int g = static_cast<int>(blockIdx.y);
@@ -1229,7 +1226,7 @@ __global__ void __launch_bounds__(128, 3) k_g4_moe_gate_up_geglu_q4_k_tc_sm86(
     const uint64_t* __restrict__ ptrs_gate, const uint64_t* __restrict__ ptrs_up,
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ e_in, float* __restrict__ h_act_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   const int g = static_cast<int>(blockIdx.y);
   if (g >= ng) return;
   const int c_beg = starts[g];
@@ -1412,7 +1409,7 @@ __global__ void __launch_bounds__(128, 6) k_g4_moe_down_q5_1_tc_sm86(
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ cell_w,
     const float* __restrict__ h_act, float* __restrict__ z_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   const int g = static_cast<int>(blockIdx.y);
   if (g >= ng) return;
   const int c_beg = starts[g];
@@ -2431,7 +2428,7 @@ __global__ void __launch_bounds__(128) k_g4_flash_prefill_sm86(
     int slot, int pos0, int R, int n_head_q, int n_head_kv,
     float attn_scale, bool is_swa, int sliding_window, int kv_cap,
     float* __restrict__ attn_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static_assert(HD == 128 || HD == 256 || HD == 512, "HD must be 128, 256, or 512");
   constexpr int W_D = HD / 128;
   constexpr int W_M = 4 / W_D;
@@ -3397,7 +3394,7 @@ void launch_g4_linear(CublasCtx* cb, uint32_t w_type, const void* W, size_t row_
   }
 
   // 1b) Fused Zero-Temp Ampere+ Q8_0 Tensor Core GEMM (R = 12..32: eliminates 412ms dequant_to_f16 + temp FP16 DRAM!)
-  if (is_q8_0 && R >= 12 && R <= 32 && !exact_mode && !det_mode && g4_device_cc() >= 80 &&
+  if (is_q8_0 && R >= 12 && R <= 32 && !exact_mode && !det_mode && g4_device_cc() >= 75 &&
       (K & 63) == 0 && (row_bytes & 3u) == 0u && ((reinterpret_cast<uintptr_t>(W) & 3u) == 0u)) {
     k_g4_gemm_q8_0_tc_sm86<<<static_cast<unsigned>((M + 63) / 64), 128, 0, s>>>(
         reinterpret_cast<const uint8_t*>(W), row_bytes, X, Y, R, M, K, ld_x, ld_y, add_to_y);
@@ -3571,7 +3568,7 @@ void launch_g4_attention(
     int contig_slot, int contig_pos0) {
   if (R <= 0) return;
   if (!det_mode && !bidirectional_block && img_bidir_end_opt == nullptr &&
-      kv_mode == KvMode::F16 && contig_slot >= 0 && R >= 16 && g4_device_cc() >= 80) {
+      kv_mode == KvMode::F16 && contig_slot >= 0 && R >= 16 && g4_device_cc() >= 75) {
     const __half* k_f16 = static_cast<const __half*>(kv_k_pool);
     const __half* v_f16 = static_cast<const __half*>(kv_v_pool);
     if (head_dim == 128) {
@@ -3687,7 +3684,7 @@ void launch_g4_moe_gate_up_geglu(
     float* tmp_up_scratch, bool det_mode) {
   if (ng <= 0 || n_cells <= 0) return;
   const bool x_align16 = ((reinterpret_cast<uintptr_t>(e_in) & 15u) == 0u) && ((H & 31) == 0);
-  const bool use_tc = !det_mode && x_align16 && g4_device_cc() >= 80 && (n_cells >= 4 * ng);
+  const bool use_tc = !det_mode && x_align16 && g4_device_cc() >= 75 && (n_cells >= 4 * ng);
   if (gate_type == up_type) {
     if (use_tc) {
       if (static_cast<int>(gate_type) == vx::kern::T_Q4_K && (H & 255) == 0 &&
@@ -3748,7 +3745,7 @@ void launch_g4_moe_down(
     const float* h_act, float* cell_out_opt, float* z_out, cudaStream_t s) {
   if (ng <= 0 || n_cells <= 0) return;
   const bool x_align16 = ((reinterpret_cast<uintptr_t>(h_act) & 15u) == 0u) && ((exp_ff & 31) == 0);
-  if (atomic_out && x_align16 && g4_device_cc() >= 80 && (n_cells >= 4 * ng)) {
+  if (atomic_out && x_align16 && g4_device_cc() >= 75 && (n_cells >= 4 * ng)) {
     if (static_cast<int>(down_type) == vx::kern::T_Q5_1 && (down_row_bytes & 3u) == 0u) {
       const int nz = (n_cells >= 2048) ? 8 : 4;
       const dim3 grid(static_cast<unsigned>((H + 63) / 64), static_cast<unsigned>(ng), static_cast<unsigned>(nz));

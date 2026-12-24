@@ -949,7 +949,7 @@ struct Gemma4Engine::Impl {
       (void)cudaGetLastError();
       rk_free_vram[static_cast<size_t>(rk)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
       const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
-                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : 0.75)));
+                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : (dinfo.cc >= 75 ? 0.90 : 0.75))));
       rk_speed[static_cast<size_t>(rk)] = spd;
       min_vram = std::min(min_vram, static_cast<uint64_t>(tot_b));
       max_vram = std::max(max_vram, static_cast<uint64_t>(tot_b));

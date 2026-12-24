@@ -199,6 +199,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/ada/adapair_s8_imma_sm89.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
+    "arch/turing/turingq_imma4_sm75.cuh",
     "core/cuda_arch_compat.h",
     "core/error.h",
     "core/ggml_types.cpp",

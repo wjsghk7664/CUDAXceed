@@ -4436,8 +4436,8 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_fitq1_exp_i8, static_cast<size_t>(Rk.max_cells_cap) * static_cast<size_t>(max_exp_ff)));
       VX_CK_ALLOC(cudaMalloc(&Rk.d_fitq1_exp_scale, static_cast<size_t>(Rk.max_cells_cap) * sizeof(float)));
       VX_CK_ALLOC(cudaMalloc(&Rk.d_fitq1_exp_sum, static_cast<size_t>(Rk.max_cells_cap) * sizeof(int32_t)));
-      // Fused 128x64 & 128x128 MoE IMMA kernels (sm_80+) never touch d_fitq1_cell_tmp when !need_fitq1_a16 && !reproducible && (D_lat%128==0).
-      const bool rk_sm80_ok = vx::gpu::device_arch_traits(Rk.dev).cc >= 80;
+      // Fused 128x64 & 128x128 MoE IMMA kernels (sm_75+) never touch d_fitq1_cell_tmp when !need_fitq1_a16 && !reproducible && (D_lat%128==0).
+      const bool rk_sm80_ok = vx::gpu::device_arch_traits(Rk.dev).cc >= 75;
       const int cell_tmp_cap =
           (!rk_sm80_ok || need_fitq1_a16 || cfg.reproducible || (D_lat & 127) != 0) ? Rk.max_cells_cap : Rk.det_cells_cap;
       VX_CK_ALLOC(cudaMalloc(&Rk.d_fitq1_cell_tmp,

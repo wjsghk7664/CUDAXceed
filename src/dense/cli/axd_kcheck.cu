@@ -6179,6 +6179,159 @@ int run_gpu_kcheck(int device) {
     }
   }
 
+#if defined(CX_ARCH_PACK_TURING)
+  // ---- TuringQ (TQ4) Bit-Sliced W4xA8 (IMMA.8832) Parity (cos >= 0.9999) + Throughput Microbench ----
+  if (prop.major * 10 + prop.minor >= 75) {
+    using namespace vx::arch::turingq;
+    std::mt19937 tq_rng(20261225u);
+    std::normal_distribution<float> tq_nd(0.0f, 1.0f);
+    std::uniform_int_distribution<int> tq_s4(-7, 7);
+
+    // 1. Exact dequantized TQ4 W4xA8 parity on non-aligned tail shape (M=135, N=37, K=512) & aligned (M=512, N=64, K=1024)
+    auto run_tq4_parity = [&](int M_t, int N_t, int K_t, bool apply_fwht) -> VecMatchStats {
+      const int nb128 = K_t / 128;
+      std::vector<float> h_x(static_cast<size_t>(N_t) * K_t);
+      for (float& v : h_x) v = tq_nd(tq_rng) * 2.0f;
+
+      std::vector<Tq4Block16x128> h_wblk(tq4_num_blocks(M_t, K_t));
+      std::vector<float> h_w_deq(static_cast<size_t>(M_t) * K_t, 0.0f);
+      if (apply_fwht) {
+        std::vector<float> h_wf(static_cast<size_t>(M_t) * K_t);
+        for (float& v : h_wf) v = tq_nd(tq_rng) * 0.5f;
+        pack_turingq_tq4_weights(h_wf.data(), M_t, K_t, h_wblk.data(), /*apply_fwht=*/true);
+        // Reconstruct exact quantized rotated weights for golden CPU dot product against FWHT(x)
+        for (int r = 0; r < M_t; ++r) {
+          for (int b = 0; b < nb128; ++b) {
+            float tmp[128];
+            std::memcpy(tmp, h_wf.data() + static_cast<size_t>(r) * K_t + static_cast<size_t>(b) * 128, 128 * sizeof(float));
+            fwht128_sign_host(tmp);
+            float amax = 0.0f;
+            for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(tmp[i]));
+            const float sc = (amax > 0.0f) ? __half2float(__float2half_rn(amax / 7.0f)) : 0.0f;
+            const float inv = (amax > 0.0f) ? (7.0f / amax) : 0.0f;
+            for (int i = 0; i < 128; ++i) {
+              const int qi = std::max(-7, std::min(7, static_cast<int>(std::lrintf(tmp[i] * inv))));
+              h_w_deq[static_cast<size_t>(r) * K_t + static_cast<size_t>(b) * 128 + i] = static_cast<float>(qi) * sc;
+            }
+          }
+        }
+      } else {
+        std::vector<int8_t> h_qs4(static_cast<size_t>(M_t) * K_t);
+        std::vector<float> h_sc(static_cast<size_t>(M_t) * nb128);
+        for (int8_t& v : h_qs4) v = static_cast<int8_t>(tq_s4(tq_rng));
+        for (float& s : h_sc) s = 0.02f + 0.08f * std::fabs(tq_nd(tq_rng));
+        pack_turingq_tq4_from_s4(h_qs4.data(), h_sc.data(), M_t, K_t, h_wblk.data());
+        for (int r = 0; r < M_t; ++r) {
+          for (int b = 0; b < nb128; ++b) {
+            const float sc = __half2float(__float2half_rn(h_sc[static_cast<size_t>(r) * nb128 + b]));
+            for (int i = 0; i < 128; ++i) {
+              h_w_deq[static_cast<size_t>(r) * K_t + static_cast<size_t>(b) * 128 + i] =
+                  static_cast<float>(h_qs4[static_cast<size_t>(r) * K_t + static_cast<size_t>(b) * 128 + i]) * sc;
+            }
+          }
+        }
+      }
+
+      std::vector<float> h_x_rot = h_x;
+      if (apply_fwht) {
+        for (int n = 0; n < N_t; ++n) {
+          for (int b = 0; b < nb128; ++b) {
+            float tmp[128];
+            std::memcpy(tmp, h_x_rot.data() + static_cast<size_t>(n) * K_t + static_cast<size_t>(b) * 128, 128 * sizeof(float));
+            fwht128_sign_host(tmp);
+            std::memcpy(h_x_rot.data() + static_cast<size_t>(n) * K_t + static_cast<size_t>(b) * 128, tmp, 128 * sizeof(float));
+          }
+        }
+      }
+      std::vector<float> h_ref(static_cast<size_t>(N_t) * M_t, 0.0f);
+      for (int n = 0; n < N_t; ++n) {
+        for (int r = 0; r < M_t; ++r) {
+          double acc = 0.0;
+          const float* xr = h_x_rot.data() + static_cast<size_t>(n) * K_t;
+          const float* wr = h_w_deq.data() + static_cast<size_t>(r) * K_t;
+          for (int k = 0; k < K_t; ++k) acc += static_cast<double>(xr[k]) * wr[k];
+          h_ref[static_cast<size_t>(n) * M_t + r] = static_cast<float>(acc);
+        }
+      }
+
+      Tq4Block16x128* d_w = nullptr;
+      Tq4Act128BS* d_act = nullptr;
+      float *d_x = nullptr, *d_y = nullptr;
+      (void)cudaMalloc(&d_w, h_wblk.size() * sizeof(Tq4Block16x128));
+      (void)cudaMalloc(&d_act, static_cast<size_t>(N_t) * nb128 * sizeof(Tq4Act128BS));
+      (void)cudaMalloc(&d_x, h_x.size() * sizeof(float));
+      (void)cudaMalloc(&d_y, h_ref.size() * sizeof(float));
+      (void)cudaMemcpy(d_w, h_wblk.data(), h_wblk.size() * sizeof(Tq4Block16x128), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemset(d_y, 0, h_ref.size() * sizeof(float));
+
+      launch_turingq_tq4_gemm(d_w, d_x, K_t, d_act, M_t, N_t, K_t, d_y, M_t, nullptr,
+                              /*force_w4a4=*/false, apply_fwht);
+      const cudaError_t err = cudaDeviceSynchronize();
+      std::vector<float> h_got(h_ref.size(), 0.0f);
+      if (err == cudaSuccess) {
+        (void)cudaMemcpy(h_got.data(), d_y, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      }
+      (void)cudaFree(d_w); (void)cudaFree(d_act); (void)cudaFree(d_x); (void)cudaFree(d_y);
+      return (err == cudaSuccess) ? eval_vec_match(h_ref, h_got) : VecMatchStats{};
+    };
+
+    const auto st_tail = run_tq4_parity(135, 37, 512, /*apply_fwht=*/false);
+    const auto st_fwht = run_tq4_parity(512, 64, 1024, /*apply_fwht=*/true);
+
+    // 2. TuringQ TQ4 W4xA8 & W4xA4 throughput microbench (M=4096, N=512, K=4096)
+    const int Mb = 4096, Nb = 512, Kb = 4096;
+    const size_t wb_cnt = tq4_num_blocks(Mb, Kb);
+    Tq4Block16x128* d_wb = nullptr;
+    Tq4Act128BS* d_ab = nullptr;
+    float *d_xb = nullptr, *d_yb = nullptr;
+    double tops_w4a8 = 0.0, tops_w4a4 = 0.0;
+    bool bench_ok = false;
+    if (cudaMalloc(&d_wb, wb_cnt * sizeof(Tq4Block16x128)) == cudaSuccess &&
+        cudaMalloc(&d_ab, static_cast<size_t>(Nb) * (Kb / 128) * sizeof(Tq4Act128BS)) == cudaSuccess &&
+        cudaMalloc(&d_xb, static_cast<size_t>(Nb) * Kb * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(&d_yb, static_cast<size_t>(Nb) * Mb * sizeof(float)) == cudaSuccess) {
+      (void)cudaMemset(d_wb, 0x35, wb_cnt * sizeof(Tq4Block16x128));
+      (void)cudaMemset(d_xb, 0, static_cast<size_t>(Nb) * Kb * sizeof(float));
+      cudaEvent_t ev0{}, ev1{};
+      (void)cudaEventCreate(&ev0);
+      (void)cudaEventCreate(&ev1);
+      const double ops = 2.0 * static_cast<double>(Mb) * Nb * Kb;
+      auto bench_mode = [&](bool w4a4) -> double {
+        for (int i = 0; i < 3; ++i) {
+          launch_turingq_tq4_gemm(d_wb, d_xb, Kb, d_ab, Mb, Nb, Kb, d_yb, Mb, nullptr, w4a4, true);
+        }
+        (void)cudaEventRecord(ev0, nullptr);
+        constexpr int kIters = 10;
+        for (int i = 0; i < kIters; ++i) {
+          launch_turingq_tq4_gemm(d_wb, d_xb, Kb, d_ab, Mb, Nb, Kb, d_yb, Mb, nullptr, w4a4, true);
+        }
+        (void)cudaEventRecord(ev1, nullptr);
+        if (cudaEventSynchronize(ev1) != cudaSuccess) return 0.0;
+        float ms = 0.0f;
+        (void)cudaEventElapsedTime(&ms, ev0, ev1);
+        return (ms > 0.0f) ? (ops * kIters / (static_cast<double>(ms) * 1e9)) : 0.0;
+      };
+      tops_w4a8 = bench_mode(false);
+      tops_w4a4 = bench_mode(true);
+      bench_ok = (tops_w4a8 > 0.0) && (tops_w4a4 > 0.0) && (cudaGetLastError() == cudaSuccess);
+      (void)cudaEventDestroy(ev0);
+      (void)cudaEventDestroy(ev1);
+    }
+    if (d_wb) (void)cudaFree(d_wb);
+    if (d_ab) (void)cudaFree(d_ab);
+    if (d_xb) (void)cudaFree(d_xb);
+    if (d_yb) (void)cudaFree(d_yb);
+
+    const bool ok_tq4 = vec_match_ok(st_tail, 0.9999, 2e-2) &&
+                        vec_match_ok(st_fwht, 0.9999, 2e-2) && bench_ok;
+    if (!ok_tq4) ++failures;
+    std::printf(
+        " [%s] TuringQ TQ4 Bit-Sliced W4xA8 (IMMA.8832): tail(135x37x512) cos=%.6f relL2=%.2e | FWHT(512x64x1024) cos=%.6f relL2=%.2e | microbench(4096x512x4096): W4A8=%.1f TOPS, W4A4=%.1f TOPS\n",
+        ok_tq4 ? "PASS" : "FAIL", st_tail.cos, st_tail.rel_l2, st_fwht.cos, st_fwht.rel_l2, tops_w4a8, tops_w4a4);
+  }
+#endif
+
   failures += axd::spec::run_dflash_svd_and_ddtree_kcheck(device);
 
   std::printf("================================================================================\n");

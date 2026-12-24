@@ -2010,12 +2010,12 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     const __half* __restrict__ k_scale_cache = nullptr,
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ block_table = nullptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static constexpr int kBQ = 128;
   static constexpr int kBK = 32;
   static constexpr int kD = 128;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
+#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
@@ -2147,14 +2147,10 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
       const bool valid = (t < cta_t_end) && (!block_table || bid >= 0);
       const int slot = valid ? (block_table ? ((bid << 4) + (t & 15)) : (is_sliding ? (t % kv_ring_cap) : t)) : 0;
       const size_t elem_off = (static_cast<size_t>(slot) * n_head_kv + hkv) * kD + kv_d8;
-      const uint32_t dst_sm = static_cast<uint32_t>(__cvta_generic_to_shared(
-          sm.kv[stage] + fa86_a128_16B(k, kv_c8)));
       const uint4* src_ptr = reinterpret_cast<const uint4*>(static_cast<const __half*>(raw_ptr) + elem_off);
-      const int cbytes = valid ? 16 : 0;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(dst_sm), "l"(src_ptr), "r"(cbytes) : "memory");
+      vx::gpu::cp_async_ca_16B_pred(sm.kv[stage] + fa86_a128_16B(k, kv_c8), src_ptr, valid);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    vx::gpu::cp_async_commit();
   };
 
   if (t_begin < cta_t_end) {
@@ -2164,7 +2160,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
       store_kv_i8(0, t_begin, k0);
     } else {
       issue_kv_f16_async(0, t_begin, k_cache_raw);
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
   }
@@ -2339,7 +2335,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
     row_m_hi = new_m_hi; row_l_hi = row_l_hi * alpha_hi + pb_sum;
 
     if constexpr (!KV_INT8 && !KV_FP4) {
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();  // Barrier #1: V[t0] ready in sm.kv[1], and all warps done reading sm.kv[0]!
 
@@ -2397,7 +2393,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_prefill_m16n8k16_d128_s
       if constexpr (KV_INT8 || KV_FP4) {
         store_kv_i8(0, t0 + kBK, k_raw);
       } else {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        vx::gpu::cp_async_wait<0>();
       }
       __syncthreads();  // Barrier #2: K[t0+kBK] ready in sm.kv[0], and all warps done reading sm.kv[1]!
     }
@@ -2467,12 +2463,12 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_m16n8k16_d256_s
     const int32_t* __restrict__ block_tables = nullptr,
     int block_table_stride = 0,
     const int32_t* __restrict__ vision_block_id = nullptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static constexpr int kBQ = 64;
   static constexpr int kBK = 32;
   static constexpr int kD = 256;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
+#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
@@ -3275,6 +3271,423 @@ static __global__ void __launch_bounds__(256, 1) k_flash_prefill_m16n8k16_d512_s
 #endif
 }
 
+
+// Turing sm_75 48 KiB (<= 50 KiB) Split-D `m16n8k16` FlashPrefill for Gemma 4 Global `D=512` (128T, kBQ=32, kBK=16)
+struct alignas(16) FlashPrefillSm75D512Smem {
+  __half q[32 * 512];              // 32,768 B (fa80_off512)
+  union {
+    __half kv[16 * 512];           // 16,384 B (fa80_off512; K or V tile)
+    float qk_half[2][2][32][8];    //  4,096 B (Split-D QK partial sum exchange)
+  } u;
+};
+static_assert(sizeof(FlashPrefillSm75D512Smem) == 49152, "FlashPrefillSm75D512Smem must be exact 48 KiB (<= 50 KiB sm_75)");
+
+template <bool KV_INT8 = false, bool HEAD_GROUPED = false, bool IS_BATCH = false, bool KV_FP4 = false>
+static __global__ void __launch_bounds__(128, 1) k_flash_prefill_m16n8k16_d512_sm75(
+    const float* __restrict__ q,
+    const void* __restrict__ k_cache_raw,
+    const void* __restrict__ v_cache_raw,
+    int M_or_nseqs, int prefix_or_tps,
+    const BatchSeqDesc* __restrict__ seqs,
+    int n_head, int n_head_kv,
+    float attn_scale, float softcap,
+    bool is_sliding, int sliding_window, int kv_ring_cap,
+    float* __restrict__ attn_out,
+    const __half* __restrict__ k_scale_cache = nullptr,
+    const __half* __restrict__ v_scale_cache = nullptr,
+    const int32_t* __restrict__ block_tables = nullptr,
+    int block_table_stride = 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  static constexpr int kBQ = 32;
+  static constexpr int kBK = 16;
+  static constexpr int kD = 512;
+  static constexpr float kLog2e = 1.4426950408889634f;
+#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
+  static constexpr bool kFastF16Acc = true;
+#else
+  static constexpr bool kFastF16Acc = false;
+#endif
+
+  extern __shared__ __align__(16) uint8_t raw_d512_smem[];
+  auto& sm = *reinterpret_cast<FlashPrefillSm75D512Smem*>(raw_d512_smem);
+
+  const int hkv = static_cast<int>(HEAD_GROUPED ? blockIdx.y : blockIdx.x);
+  const int gqa = n_head / n_head_kv;
+  int m0 = 0, M = M_or_nseqs, prefix_len = prefix_or_tps, kv_base = 0;
+  int rev_q = 0;
+  const int32_t* bt_ptr = block_tables;
+  if constexpr (IS_BATCH) {
+    const int tiles_per_seq = prefix_or_tps;
+    const int by = static_cast<int>(blockIdx.y);
+    const int seq = by / tiles_per_seq;
+    const int q_tile = by - seq * tiles_per_seq;
+    if (seq >= M_or_nseqs) return;
+    const BatchSeqDesc sd = seqs[seq];
+    m0 = sd.tok_offset;
+    M = sd.tok_count;
+    prefix_len = sd.prefix_len;
+    kv_base = sd.kv_base;
+    rev_q = tiles_per_seq - 1 - q_tile;
+    bt_ptr = (block_table_stride > 0 && block_tables != nullptr)
+                 ? (block_tables + static_cast<size_t>(kv_base) * block_table_stride)
+                 : nullptr;
+  } else {
+    rev_q = HEAD_GROUPED ? (static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x))
+                         : (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y));
+  }
+  const int total_q = M * gqa;
+  const int base_flat_q = rev_q * kBQ;
+  if (base_flat_q >= total_q) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int q_warp = warp >> 1;    // 0..1 (16 Q rows each)
+  const int d_half = warp & 1;     // 0: [0..255], 1: [256..511]
+  const int d_base = d_half * 256;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t4 = lane & 3;
+
+  const float q_pre_sc = kFastF16Acc ? (0.25f * attn_scale) : 1.0f;
+  const float kPostScale = kFastF16Acc ? 4.0f : attn_scale;
+  const float kPostLog2 = kPostScale * kLog2e;
+
+  for (int idx = tid; idx < kBQ * (kD / 8); idx += 128) {
+    const int rq = idx >> 6;
+    const int d8 = (idx & 63) << 3;
+    const int flat_q = base_flat_q + rq;
+    union { uint4 u4; __half2 h2[4]; } dst;
+    dst.u4 = make_uint4(0u, 0u, 0u, 0u);
+    if (flat_q < total_q) {
+      const int q_m = flat_q / gqa;
+      const int q_h = hkv * gqa + (flat_q - q_m * gqa);
+      const float* qp = q + (static_cast<size_t>(m0 + q_m) * n_head + q_h) * kD + d8;
+      const float4 q0 = __ldg(reinterpret_cast<const float4*>(qp));
+      const float4 q1 = __ldg(reinterpret_cast<const float4*>(qp + 4));
+      dst.h2[0] = __floats2half2_rn(q0.x * q_pre_sc, q0.y * q_pre_sc);
+      dst.h2[1] = __floats2half2_rn(q0.z * q_pre_sc, q0.w * q_pre_sc);
+      dst.h2[2] = __floats2half2_rn(q1.x * q_pre_sc, q1.y * q_pre_sc);
+      dst.h2[3] = __floats2half2_rn(q1.z * q_pre_sc, q1.w * q_pre_sc);
+    }
+    *reinterpret_cast<uint4*>(sm.q + fa80_off512(rq, d8)) = dst.u4;
+  }
+
+  const int first_pos = prefix_len + (base_flat_q / gqa);
+  const int last_flat_q = min(total_q - 1, base_flat_q + kBQ - 1);
+  const int last_pos = prefix_len + (last_flat_q / gqa);
+  const int cta_t_start = is_sliding ? max(0, first_pos - sliding_window + 1) : 0;
+  const int cta_t_end = min(prefix_len + M, last_pos + 1);
+  const int cta_full_min_t = is_sliding ? max(0, last_pos - sliding_window + 1) : 0;
+  const int warp_flat_base = base_flat_q + q_warp * 16;
+  const bool all_valid_warp = (warp_flat_base + 15 < total_q);
+  const bool no_softcap = (softcap <= 0.0f);
+
+  const int fq0 = warp_flat_base + g;
+  const int fq1 = warp_flat_base + 8 + g;
+  const bool vq0 = (fq0 < total_q);
+  const bool vq1 = (fq1 < total_q);
+  const int pq0 = vq0 ? (prefix_len + (fq0 / gqa)) : -1;
+  const int pq1 = vq1 ? (prefix_len + (fq1 / gqa)) : -1;
+  const int mp0 = is_sliding ? max(0, pq0 - sliding_window + 1) : 0;
+  const int mp1 = is_sliding ? max(0, pq1 - sliding_window + 1) : 0;
+
+  const int a_mat = lane >> 3;
+  const int a_row_off = (lane & 7) + ((a_mat & 1) << 3);
+  const int a_col_h = (a_mat >> 1) * 8;
+  const int b_row_off = lane & 7;
+  const int b_col_h = ((lane >> 3) & 1) * 8;
+
+  float o_acc[32][4];
+#pragma unroll
+  for (int n = 0; n < 32; ++n) {
+    o_acc[n][0] = 0.0f; o_acc[n][1] = 0.0f; o_acc[n][2] = 0.0f; o_acc[n][3] = 0.0f;
+  }
+  float row_m0 = -1e30f, row_l0 = 0.0f;
+  float row_m1 = -1e30f, row_l1 = 0.0f;
+
+  const int t_begin = (cta_t_start / kBK) * kBK;
+  const int v_d8 = (tid & 63) << 3;
+  const int k_base_tid = tid >> 6;
+
+  auto resolve_slot = [&](int t) -> int {
+    if (t < cta_t_start || t >= cta_t_end) return -1;
+    if (bt_ptr != nullptr) {
+      const int bid = bt_ptr[t >> 4];
+      return (bid >= 0) ? ((bid << 4) + (t & 15)) : -1;
+    }
+    return kv_base + (is_sliding ? (t % kv_ring_cap) : t);
+  };
+
+  for (int t0 = t_begin; t0 < cta_t_end; t0 += kBK) {
+#pragma unroll 2
+    for (int u = 0; u < 8; ++u) {
+      const int k = k_base_tid + u * 2;
+      const int slot = resolve_slot(t0 + k);
+      uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
+      if (slot >= 0) {
+        const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[sc_idx]));
+          const uint32_t rk = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(k_cache_raw) + byte_off));
+          kv4 = fp4x8_to_half8_scaled(rk, ks2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
+          const __half2 ks2 = __half2half2(__ldg(&k_scale_cache[head_idx]));
+          const uint2 rk = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(k_cache_raw) + elem_off));
+          kv4 = int8x8_to_half8_scaled(rk, ks2);
+        } else {
+          const size_t elem_off = head_idx * kD + v_d8;
+          kv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(k_cache_raw) + elem_off));
+        }
+      }
+      *reinterpret_cast<uint4*>(sm.u.kv + fa80_off512(k, v_d8)) = kv4;
+    }
+    __syncthreads();
+
+    float s_acc[2][4];
+    if constexpr (kFastF16Acc) {
+      uint32_t s_h2[2][2] = {};
+#pragma unroll 2
+      for (int ks = 0; ks < 16; ++ks) {
+        const int kd = d_base + ks * 16;
+        uint32_t qa[4];
+        vx::gpu::ldmatrix_m8n8_x4_b16(qa, sm.q + fa80_off512(q_warp * 16 + a_row_off, kd + a_col_h));
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          uint32_t kb[2];
+          vx::gpu::ldmatrix_m8n8_x2_b16(kb, sm.u.kv + fa80_off512(nt * 8 + b_row_off, kd + b_col_h));
+          vx::gpu::mma_m16n8k16_f16_f16(s_h2[nt][0], s_h2[nt][1], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][0]));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][1]));
+        s_acc[nt][0] = f0.x; s_acc[nt][1] = f0.y;
+        s_acc[nt][2] = f1.x; s_acc[nt][3] = f1.y;
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        s_acc[nt][0] = 0.0f; s_acc[nt][1] = 0.0f; s_acc[nt][2] = 0.0f; s_acc[nt][3] = 0.0f;
+      }
+#pragma unroll 2
+      for (int ks = 0; ks < 16; ++ks) {
+        const int kd = d_base + ks * 16;
+        uint32_t qa[4];
+        vx::gpu::ldmatrix_m8n8_x4_b16(qa, sm.q + fa80_off512(q_warp * 16 + a_row_off, kd + a_col_h));
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          uint32_t kb[2];
+          vx::gpu::ldmatrix_m8n8_x2_b16(kb, sm.u.kv + fa80_off512(nt * 8 + b_row_off, kd + b_col_h));
+          vx::gpu::mma_m16n8k16_f32_f16(s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3],
+                                        qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      *reinterpret_cast<float4*>(&sm.u.qk_half[q_warp][d_half][lane][nt * 4]) =
+          make_float4(s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3]);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const float4 p = *reinterpret_cast<const float4*>(&sm.u.qk_half[q_warp][1 - d_half][lane][nt * 4]);
+      s_acc[nt][0] += p.x; s_acc[nt][1] += p.y; s_acc[nt][2] += p.z; s_acc[nt][3] += p.w;
+    }
+    __syncthreads();
+
+#pragma unroll 2
+    for (int u = 0; u < 8; ++u) {
+      const int k = k_base_tid + u * 2;
+      const int slot = resolve_slot(t0 + k);
+      uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
+      if (slot >= 0) {
+        const size_t head_idx = static_cast<size_t>(slot) * n_head_kv + hkv;
+        if constexpr (KV_FP4) {
+          const size_t byte_off = head_idx * (kD >> 1) + (v_d8 >> 1);
+          const size_t sc_idx = head_idx * (kD >> 5) + (v_d8 >> 5);
+          const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[sc_idx]));
+          const uint32_t rv = __ldg(reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(v_cache_raw) + byte_off));
+          vv4 = fp4x8_to_half8_scaled(rv, vs2);
+        } else if constexpr (KV_INT8) {
+          const size_t elem_off = head_idx * kD + v_d8;
+          const __half2 vs2 = __half2half2(__ldg(&v_scale_cache[head_idx]));
+          const uint2 rv = __ldg(reinterpret_cast<const uint2*>(static_cast<const int8_t*>(v_cache_raw) + elem_off));
+          vv4 = int8x8_to_half8_scaled(rv, vs2);
+        } else {
+          const size_t elem_off = head_idx * kD + v_d8;
+          vv4 = __ldg(reinterpret_cast<const uint4*>(static_cast<const __half*>(v_cache_raw) + elem_off));
+        }
+      }
+      *reinterpret_cast<uint4*>(sm.u.kv + fa80_off512(k, v_d8)) = vv4;
+    }
+
+    const bool all_in_win = no_softcap && (t0 >= cta_full_min_t) && (t0 + kBK <= first_pos) && all_valid_warp;
+    float lm0 = -1e30f, lm1 = -1e30f;
+    if (all_in_win) {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        s_acc[nt][0] *= kPostLog2; s_acc[nt][1] *= kPostLog2;
+        s_acc[nt][2] *= kPostLog2; s_acc[nt][3] *= kPostLog2;
+        lm0 = fmaxf(lm0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+        lm1 = fmaxf(lm1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int t = t0 + nt * 8 + 2 * t4 + e;
+          if (vq0 && t < cta_t_end && t >= mp0 && t <= pq0) {
+            float v = s_acc[nt][e] * kPostScale;
+            if (!no_softcap) v = softcap * fast_tanhf(v / softcap);
+            v *= kLog2e;
+            s_acc[nt][e] = v;
+            lm0 = fmaxf(lm0, v);
+          } else {
+            s_acc[nt][e] = -1e30f;
+          }
+          if (vq1 && t < cta_t_end && t >= mp1 && t <= pq1) {
+            float v = s_acc[nt][2 + e] * kPostScale;
+            if (!no_softcap) v = softcap * fast_tanhf(v / softcap);
+            v *= kLog2e;
+            s_acc[nt][2 + e] = v;
+            lm1 = fmaxf(lm1, v);
+          } else {
+            s_acc[nt][2 + e] = -1e30f;
+          }
+        }
+      }
+    }
+    lm0 = fmaxf(lm0, __shfl_xor_sync(0xFFFFFFFFu, lm0, 1));
+    lm0 = fmaxf(lm0, __shfl_xor_sync(0xFFFFFFFFu, lm0, 2));
+    lm1 = fmaxf(lm1, __shfl_xor_sync(0xFFFFFFFFu, lm1, 1));
+    lm1 = fmaxf(lm1, __shfl_xor_sync(0xFFFFFFFFu, lm1, 2));
+
+    const float new_m0 = fmaxf(row_m0, lm0);
+    const float new_m1 = fmaxf(row_m1, lm1);
+    const float alpha0 = (new_m0 > row_m0 && row_l0 > 0.0f) ? exp2f(row_m0 - new_m0) : 1.0f;
+    const float alpha1 = (new_m1 > row_m1 && row_l1 > 0.0f) ? exp2f(row_m1 - new_m1) : 1.0f;
+    if (alpha0 != 1.0f || alpha1 != 1.0f) {
+#pragma unroll
+      for (int n = 0; n < 32; ++n) {
+        o_acc[n][0] *= alpha0; o_acc[n][1] *= alpha0;
+        o_acc[n][2] *= alpha1; o_acc[n][3] *= alpha1;
+      }
+    }
+
+    float p_sum0 = 0.0f, p_sum1 = 0.0f;
+    uint32_t pa[1][4];
+#pragma unroll
+    for (int k16 = 0; k16 < 1; ++k16) {
+      float pv[2][4];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int nt = k16 * 2 + j;
+        if (all_in_win) {
+          pv[j][0] = exp2f(s_acc[nt][0] - new_m0); pv[j][1] = exp2f(s_acc[nt][1] - new_m0);
+          pv[j][2] = exp2f(s_acc[nt][2] - new_m1); pv[j][3] = exp2f(s_acc[nt][3] - new_m1);
+        } else {
+          pv[j][0] = (s_acc[nt][0] > -1e29f && new_m0 > -1e29f) ? exp2f(s_acc[nt][0] - new_m0) : 0.0f;
+          pv[j][1] = (s_acc[nt][1] > -1e29f && new_m0 > -1e29f) ? exp2f(s_acc[nt][1] - new_m0) : 0.0f;
+          pv[j][2] = (s_acc[nt][2] > -1e29f && new_m1 > -1e29f) ? exp2f(s_acc[nt][2] - new_m1) : 0.0f;
+          pv[j][3] = (s_acc[nt][3] > -1e29f && new_m1 > -1e29f) ? exp2f(s_acc[nt][3] - new_m1) : 0.0f;
+        }
+        p_sum0 += pv[j][0] + pv[j][1];
+        p_sum1 += pv[j][2] + pv[j][3];
+      }
+      const __half2 h0 = __floats2half2_rn(pv[0][0], pv[0][1]);
+      const __half2 h1 = __floats2half2_rn(pv[0][2], pv[0][3]);
+      const __half2 h2 = __floats2half2_rn(pv[1][0], pv[1][1]);
+      const __half2 h3 = __floats2half2_rn(pv[1][2], pv[1][3]);
+      pa[k16][0] = *reinterpret_cast<const uint32_t*>(&h0);
+      pa[k16][1] = *reinterpret_cast<const uint32_t*>(&h1);
+      pa[k16][2] = *reinterpret_cast<const uint32_t*>(&h2);
+      pa[k16][3] = *reinterpret_cast<const uint32_t*>(&h3);
+    }
+    p_sum0 += __shfl_xor_sync(0xFFFFFFFFu, p_sum0, 1);
+    p_sum0 += __shfl_xor_sync(0xFFFFFFFFu, p_sum0, 2);
+    p_sum1 += __shfl_xor_sync(0xFFFFFFFFu, p_sum1, 1);
+    p_sum1 += __shfl_xor_sync(0xFFFFFFFFu, p_sum1, 2);
+    row_m0 = new_m0; row_l0 = row_l0 * alpha0 + p_sum0;
+    row_m1 = new_m1; row_l1 = row_l1 * alpha1 + p_sum1;
+
+    __syncthreads();
+
+    if constexpr (kFastF16Acc) {
+#pragma unroll
+      for (int dg = 0; dg < 16; ++dg) {
+        uint32_t ot0_0 = 0u, ot0_1 = 0u, ot1_0 = 0u, ot1_1 = 0u;
+#pragma unroll
+        for (int k16 = 0; k16 < 1; ++k16) {
+          uint32_t vb[4];
+          vx::gpu::ldmatrix_m8n8_x4_trans_b16(vb, sm.u.kv + fa80_off512(k16 * 16 + a_row_off, d_base + dg * 16 + a_col_h));
+          vx::gpu::mma_m16n8k16_f16_f16(ot0_0, ot0_1, pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[0], vb[1]);
+          vx::gpu::mma_m16n8k16_f16_f16(ot1_0, ot1_1, pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[2], vb[3]);
+        }
+        const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&ot0_0));
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&ot0_1));
+        const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&ot1_0));
+        const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&ot1_1));
+        o_acc[dg * 2 + 0][0] += f00.x; o_acc[dg * 2 + 0][1] += f00.y;
+        o_acc[dg * 2 + 0][2] += f01.x; o_acc[dg * 2 + 0][3] += f01.y;
+        o_acc[dg * 2 + 1][0] += f10.x; o_acc[dg * 2 + 1][1] += f10.y;
+        o_acc[dg * 2 + 1][2] += f11.x; o_acc[dg * 2 + 1][3] += f11.y;
+      }
+    } else {
+#pragma unroll
+      for (int k16 = 0; k16 < 1; ++k16) {
+#pragma unroll
+        for (int dg = 0; dg < 16; ++dg) {
+          uint32_t vb[4];
+          vx::gpu::ldmatrix_m8n8_x4_trans_b16(vb, sm.u.kv + fa80_off512(k16 * 16 + a_row_off, d_base + dg * 16 + a_col_h));
+          vx::gpu::mma_m16n8k16_f32_f16(
+              o_acc[dg * 2 + 0][0], o_acc[dg * 2 + 0][1], o_acc[dg * 2 + 0][2], o_acc[dg * 2 + 0][3],
+              pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[0], vb[1]);
+          vx::gpu::mma_m16n8k16_f32_f16(
+              o_acc[dg * 2 + 1][0], o_acc[dg * 2 + 1][1], o_acc[dg * 2 + 1][2], o_acc[dg * 2 + 1][3],
+              pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[2], vb[3]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const float inv_l0 = (row_l0 > 0.0f) ? (1.0f / row_l0) : 0.0f;
+  const float inv_l1 = (row_l1 > 0.0f) ? (1.0f / row_l1) : 0.0f;
+  if (vq0) {
+    const int q_m0 = fq0 / gqa;
+    const int q_h0 = hkv * gqa + (fq0 - q_m0 * gqa);
+    float* out0 = attn_out + (static_cast<size_t>(m0 + q_m0) * n_head + q_h0) * kD + d_base;
+#pragma unroll
+    for (int n = 0; n < 32; ++n) {
+      *reinterpret_cast<float2*>(out0 + n * 8 + 2 * t4) =
+          make_float2(o_acc[n][0] * inv_l0, o_acc[n][1] * inv_l0);
+    }
+  }
+  if (vq1) {
+    const int q_m1 = fq1 / gqa;
+    const int q_h1 = hkv * gqa + (fq1 - q_m1 * gqa);
+    float* out1 = attn_out + (static_cast<size_t>(m0 + q_m1) * n_head + q_h1) * kD + d_base;
+#pragma unroll
+    for (int n = 0; n < 32; ++n) {
+      *reinterpret_cast<float2*>(out1 + n * 8 + 2 * t4) =
+          make_float2(o_acc[n][2] * inv_l1, o_acc[n][3] * inv_l1);
+    }
+  }
+#else
+  (void)q; (void)k_cache_raw; (void)v_cache_raw; (void)M_or_nseqs; (void)prefix_or_tps; (void)seqs;
+  (void)n_head; (void)n_head_kv; (void)attn_scale; (void)softcap;
+  (void)is_sliding; (void)sliding_window; (void)kv_ring_cap; (void)attn_out;
+  (void)k_scale_cache; (void)v_scale_cache; (void)block_tables; (void)block_table_stride;
+#endif
+}
+
 // ---- 3a-spec. Ampere sm_80/sm_86 Tensor-Core GQA SpecDecode/Tree FlashAttention + GQA-Shared M=1 FlashDecoding ----
 // 100% CUDA-Graph safe (`d_prefix_len_ptr`, `d_positions`, `d_kv_slots`, `d_tree_mask`, SWA ring wrap, INT8 & FP16 KV)!
 struct FlashSpecScratch {
@@ -3468,13 +3881,13 @@ static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86
     float* __restrict__ part_l,
     const int32_t* __restrict__ block_tables = nullptr,
     int block_table_stride = 0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static constexpr int kBQ = 64;
   static constexpr int kBK = 32;
   static constexpr int kD = 256;
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
+#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
@@ -3944,19 +4357,24 @@ static __global__ void __launch_bounds__(128, 2) k_flash_tc_spec_batch_d256_sm86
 // Unified Ampere sm_80/sm_86 Split-D 2x Full-Rate `m16n8k16` GQA-Shared Split-KV Decode/SpecDecode (`IS_BATCH=false`)
 // AND Continuous Batching (`IS_BATCH=true`, C=1..32) for Gemma 4 Global `head_dim == 512` (`64.4 KiB` dyn SMEM, ZERO spills!)
 // 4 warps = 2 Q-warpgroups x 2 D-halves (`d=[0..255]` and `d=[256..511]`) -> `kBQ=32` Q rows/CTA, 8x-32x KV reuse!
-struct alignas(16) FlashSpecSm86D512Smem {
-  __half q[32 * 512];              // 32,768 B (fa80_off512)
+template <int BK = 32>
+struct alignas(16) FlashSpecSm86D512SmemT {
+  static_assert(BK == 16 || BK == 32, "FlashSpecSm86D512SmemT requires BK == 16 or 32");
+  __half q[32 * 512];                   // 32,768 B (fa80_off512)
   union {
-    __half kv[32 * 512];           // 32,768 B (fa80_off512)
-    float qk_half[2][2][32][16];   //  8,192 B (Split-D QK peer sum exchange)
+    __half kv[BK * 512];                // 16,384 B (BK=16) or 32,768 B (BK=32)
+    float qk_half[2][2][32][(BK/8)*4];  //  4,096 B (BK=16) or  8,192 B (BK=32)
   } u;
-  int32_t s_pos[32];               //    128 B
-  int32_t s_slot[32];              //    128 B
-  uint32_t s_mask[32];             //    128 B
+  int32_t s_pos[32];                    //    128 B
+  int32_t s_slot[32];                   //    128 B
+  uint32_t s_mask[32];                  //    128 B
 };
+using FlashSpecSm86D512Smem = FlashSpecSm86D512SmemT<32>;
+using FlashSpecSm75D512Smem = FlashSpecSm86D512SmemT<16>;
 static_assert(sizeof(FlashSpecSm86D512Smem) == 65920, "FlashSpecSm86D512Smem must be 65,920 B (<= 99 KiB sm_86 opt-in)");
+static_assert(sizeof(FlashSpecSm75D512Smem) == 49536, "FlashSpecSm75D512Smem must be 49,536 B (<= 64 KiB sm_75 opt-in)");
 
-template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false>
+template <bool KV_INT8 = false, bool IS_BATCH = false, bool KV_FP4 = false, int kBK = 32>
 static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86(
     const float* __restrict__ q,
     const void* __restrict__ k_cache_raw,
@@ -3979,20 +4397,25 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
     float* __restrict__ part_l,
     const int32_t* __restrict__ block_tables = nullptr,
     int block_table_stride = 0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if (__CUDA_ARCH__ < 800)
+  if constexpr (kBK > 16) return;
+#endif
   static constexpr int kBQ = 32;
-  static constexpr int kBK = 32;
+  static constexpr int kNT = kBK / 8;
+  static constexpr int kK16 = kBK / 16;
+  static constexpr int kU = kBK / 2;
   static constexpr int kD = 512;
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
+#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ >= 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
 #endif
 
   extern __shared__ __align__(16) uint8_t raw_sd512_smem[];
-  auto& sm = *reinterpret_cast<FlashSpecSm86D512Smem*>(raw_sd512_smem);
+  auto& sm = *reinterpret_cast<FlashSpecSm86D512SmemT<kBK>*>(raw_sd512_smem);
 
   const int hkv = static_cast<int>(blockIdx.x);
   const int by = static_cast<int>(blockIdx.y);
@@ -4136,7 +4559,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
 
   auto run_kv_tile = [&](auto&& slot_fn, auto&& vis0_fn, auto&& vis1_fn, bool fast_all_in_win) {
 #pragma unroll 2
-    for (int u = 0; u < 16; ++u) {
+    for (int u = 0; u < kU; ++u) {
       const int k = k_base_tid + u * 2;
       const int slot = slot_fn(k);
       uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
@@ -4162,24 +4585,24 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
     }
     __syncthreads();
 
-    float s_acc[4][4] = {};
+    float s_acc[kNT][4] = {};
     if (warp_active) {
       if constexpr (kFastF16Acc) {
-        uint32_t s_h2[4][2] = {};
+        uint32_t s_h2[kNT][2] = {};
 #pragma unroll 2
         for (int ks = 0; ks < 16; ++ks) {
           const int kd = d_base + ks * 16;
           uint32_t qa[4];
           vx::gpu::ldmatrix_m8n8_x4_b16(qa, sm.q + fa80_off512(q_warp * 16 + a_row_off, kd + a_col_h));
 #pragma unroll
-          for (int nt = 0; nt < 4; ++nt) {
+          for (int nt = 0; nt < kNT; ++nt) {
             uint32_t kb[2];
             vx::gpu::ldmatrix_m8n8_x2_b16(kb, sm.u.kv + fa80_off512(nt * 8 + b_row_off, kd + b_col_h));
             vx::gpu::mma_m16n8k16_f16_f16(s_h2[nt][0], s_h2[nt][1], qa[0], qa[1], qa[2], qa[3], kb[0], kb[1]);
           }
         }
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < kNT; ++nt) {
           const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][0]));
           const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s_h2[nt][1]));
           s_acc[nt][0] = f0.x; s_acc[nt][1] = f0.y;
@@ -4192,7 +4615,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
           uint32_t qa[4];
           vx::gpu::ldmatrix_m8n8_x4_b16(qa, sm.q + fa80_off512(q_warp * 16 + a_row_off, kd + a_col_h));
 #pragma unroll
-          for (int nt = 0; nt < 4; ++nt) {
+          for (int nt = 0; nt < kNT; ++nt) {
             uint32_t kb[2];
             vx::gpu::ldmatrix_m8n8_x2_b16(kb, sm.u.kv + fa80_off512(nt * 8 + b_row_off, kd + b_col_h));
             vx::gpu::mma_m16n8k16_f32_f16(s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3],
@@ -4204,7 +4627,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
     __syncthreads();
     if (warp_active) {
 #pragma unroll
-      for (int nt = 0; nt < 4; ++nt) {
+      for (int nt = 0; nt < kNT; ++nt) {
         *reinterpret_cast<float4*>(&sm.u.qk_half[q_warp][d_half][lane][nt * 4]) =
             make_float4(s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3]);
       }
@@ -4212,7 +4635,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
     __syncthreads();
     if (warp_active) {
 #pragma unroll
-      for (int nt = 0; nt < 4; ++nt) {
+      for (int nt = 0; nt < kNT; ++nt) {
         const float4 p = *reinterpret_cast<const float4*>(&sm.u.qk_half[q_warp][1 - d_half][lane][nt * 4]);
         s_acc[nt][0] += p.x; s_acc[nt][1] += p.y; s_acc[nt][2] += p.z; s_acc[nt][3] += p.w;
       }
@@ -4220,7 +4643,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
     __syncthreads();
 
 #pragma unroll 2
-    for (int u = 0; u < 16; ++u) {
+    for (int u = 0; u < kU; ++u) {
       const int k = k_base_tid + u * 2;
       const int slot = slot_fn(k);
       uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
@@ -4245,12 +4668,12 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
       *reinterpret_cast<uint4*>(sm.u.kv + fa80_off512(k, v_d8)) = vv4;
     }
 
-    uint32_t pa[2][4] = {};
+    uint32_t pa[kK16][4] = {};
     if (warp_active) {
       float lm0 = -1e30f, lm1 = -1e30f;
       if (fast_all_in_win) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < kNT; ++nt) {
           s_acc[nt][0] *= kPostLog2; s_acc[nt][1] *= kPostLog2;
           s_acc[nt][2] *= kPostLog2; s_acc[nt][3] *= kPostLog2;
           lm0 = fmaxf(lm0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
@@ -4258,7 +4681,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
         }
       } else {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < kNT; ++nt) {
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             const int c = nt * 8 + 2 * t4 + e;
@@ -4302,7 +4725,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
 
       float p_sum0 = 0.0f, p_sum1 = 0.0f;
 #pragma unroll
-      for (int k16 = 0; k16 < 2; ++k16) {
+      for (int k16 = 0; k16 < kK16; ++k16) {
         float pv[2][4];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -4344,7 +4767,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
         for (int dg = 0; dg < 16; ++dg) {
           uint32_t ot0_0 = 0u, ot0_1 = 0u, ot1_0 = 0u, ot1_1 = 0u;
 #pragma unroll
-          for (int k16 = 0; k16 < 2; ++k16) {
+          for (int k16 = 0; k16 < kK16; ++k16) {
             uint32_t vb[4];
             vx::gpu::ldmatrix_m8n8_x4_trans_b16(vb, sm.u.kv + fa80_off512(k16 * 16 + a_row_off, d_base + dg * 16 + a_col_h));
             vx::gpu::mma_m16n8k16_f16_f16(ot0_0, ot0_1, pa[k16][0], pa[k16][1], pa[k16][2], pa[k16][3], vb[0], vb[1]);
@@ -4361,7 +4784,7 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
         }
       } else {
 #pragma unroll
-        for (int k16 = 0; k16 < 2; ++k16) {
+        for (int k16 = 0; k16 < kK16; ++k16) {
 #pragma unroll
           for (int dg = 0; dg < 16; ++dg) {
             uint32_t vb[4];
@@ -4399,19 +4822,23 @@ static __global__ void __launch_bounds__(128, 1) k_flash_tc_spec_batch_d512_sm86
   }
 
   if (sp == 0) {
-    run_kv_tile(
-        [&](int j) -> int { return (j < m_cnt) ? sm.s_slot[j] : -1; },
-        [&](int j) -> bool {
-          if (!vq0 || j >= m_cnt) return false;
-          const bool vis = tree_mask ? (((mask0 >> j) & 1u) != 0u) : (j <= qm0);
-          return vis && (sm.s_pos[j] >= mp0);
-        },
-        [&](int j) -> bool {
-          if (!vq1 || j >= m_cnt) return false;
-          const bool vis = tree_mask ? (((mask1 >> j) & 1u) != 0u) : (j <= qm1);
-          return vis && (sm.s_pos[j] >= mp1);
-        },
-        false);
+    for (int j0 = 0; j0 < m_cnt; j0 += kBK) {
+      run_kv_tile(
+          [&](int j) -> int { const int jj = j0 + j; return (jj < m_cnt) ? sm.s_slot[jj] : -1; },
+          [&](int j) -> bool {
+            const int jj = j0 + j;
+            if (!vq0 || jj >= m_cnt) return false;
+            const bool vis = tree_mask ? (((mask0 >> jj) & 1u) != 0u) : (jj <= qm0);
+            return vis && (sm.s_pos[jj] >= mp0);
+          },
+          [&](int j) -> bool {
+            const int jj = j0 + j;
+            if (!vq1 || jj >= m_cnt) return false;
+            const bool vis = tree_mask ? (((mask1 >> jj) & 1u) != 0u) : (jj <= qm1);
+            return vis && (sm.s_pos[jj] >= mp1);
+          },
+          false);
+    }
   }
 
   if (n_splits == 1) {
@@ -5208,7 +5635,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_spec_m16n8k16_d128_sm86
     float* __restrict__ part_m,
     float* __restrict__ part_l,
     const int32_t* __restrict__ block_table = nullptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static constexpr int kBQ = 64;
   static constexpr int kBK = 32;
   static constexpr int kD = 128;
@@ -5280,7 +5707,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_spec_m16n8k16_d128_sm86
   // Stage Q[64][128] into 16B XOR-swizzled sm.q (8 uint4/thread).
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
@@ -5972,6 +6399,7 @@ inline void launch_flash_attention(
   const AxdGpuDevInfo ginfo = axd_current_gpu_info();
   const int cached_cc = ginfo.cc_major;
   const int cached_cc_min = ginfo.cc_minor;
+  const int cached_cc_full = cached_cc * 10 + cached_cc_min;
   const int cached_sms = ginfo.sms;
   const int cached_max_smem = ginfo.max_smem;
   const size_t cached_l2_bytes = ginfo.l2_bytes;
@@ -6028,8 +6456,34 @@ inline void launch_flash_attention(
       return;
     }
   }
-  // 2) Ampere/Ada/Blackwell 2x Full-Rate `m16n8k16` FlashPrefill for Gemma 4 Local `D=256` (+ Bidirectional Vision Blocks!)
-  if (prefill_eligible && cached_cc >= 8 && head_dim == 256 &&
+  // 1b) Turing sm_75 (<= 64 KiB SMEM) `m16n8k16` FlashPrefill for Gemma 4 Global `D=512` (48 KiB XOR SMEM, Split-D)
+  if (prefill_eligible && cached_cc_full >= 75 && head_dim == 512 && d_vision_block_id == nullptr &&
+      cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
+    static AxdSmemAttrCache pf_d512_sm75_ng{}, pf_d512_sm75_hg{};
+    const int gqa = n_head / n_head_kv;
+    const unsigned n_qt = static_cast<unsigned>((M * gqa + 31) / 32);
+    if (use_head_grouped &&
+        axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, true, false>,
+                                static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), pf_d512_sm75_hg, stream)) {
+      const dim3 sm75_grid(n_qt, static_cast<unsigned>(n_head_kv));
+      k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, true, false><<<sm75_grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
+      return;
+    }
+    if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, false>,
+                                static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), pf_d512_sm75_ng, stream)) {
+      const dim3 sm75_grid(static_cast<unsigned>(n_head_kv), n_qt);
+      k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, false><<<sm75_grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+          d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+          attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+          d_attn_out, d_k_scale, d_v_scale, d_block_table, 0);
+      return;
+    }
+  }
+  // 2) Turing/Ampere/Ada/Blackwell 2x Full-Rate `m16n8k16` FlashPrefill for Gemma 4 Local `D=256` (+ Bidirectional Vision Blocks!)
+  if (prefill_eligible && cached_cc_full >= 75 && head_dim == 256 &&
       cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
     static AxdSmemAttrCache pf_d256_ng{}, pf_d256_hg{};
     const int gqa = n_head / n_head_kv;
@@ -6060,7 +6514,7 @@ inline void launch_flash_attention(
     const int total_q = M * gqa;
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
-    if (cached_cc >= 8 && head_dim == 128) {
+    if (cached_cc_full >= 75 && head_dim == 128) {
       static AxdSmemAttrCache sm86_attr_ng{}, sm86_attr_hg{};
       const unsigned n_qt = static_cast<unsigned>((total_q + 127) / 128);
       if (use_head_grouped) {
@@ -6116,7 +6570,7 @@ inline void launch_flash_attention(
   }
   // 4) Unified Ampere sm_80/sm_86 Tensor-Core GQA Decode/SpecDecode/Tree FlashAttention (`1 <= M <= 32`, `D=128/256/512`):
   // Exact M=1 vs M=16 parity + 4x-32x GQA KV reuse + Split-KV (up to 16 splits) + Paged KV + 100% CUDA-Graph safe!
-  if (d_vision_block_id == nullptr && cached_cc >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
+  if (d_vision_block_id == nullptr && cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       M >= 1 && M <= 32 && d_positions != nullptr && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
@@ -6195,11 +6649,35 @@ inline void launch_flash_attention(
         return;
       }
     }
-    if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
+    if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
       static AxdSmemAttrCache spec_d512_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false>,
+      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 32>,
                                   static_cast<int>(sizeof(FlashSpecSm86D512Smem)), spec_d512_attr, stream)) {
-        k_flash_tc_spec_batch_d512_sm86<KV_INT8, false><<<spec_grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
+        k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 32><<<spec_grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_tree_mask, d_attn_out,
+            d_k_scale, d_v_scale, d_prefix_len_ptr,
+            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l, d_block_table, 0);
+        if (n_splits > 1) {
+          if (defer_combine != nullptr) {
+            defer_combine->part_o = sc.d_part_o;
+            defer_combine->part_m = sc.d_part_m;
+            defer_combine->part_l = sc.d_part_l;
+            defer_combine->n_splits = n_splits;
+          } else {
+            k_flash_spec_combine_wide<512><<<static_cast<unsigned>((M * n_head + 7) / 8), 256, 0, stream>>>(
+                sc.d_part_o, sc.d_part_m, sc.d_part_l, M * n_head, n_splits, d_attn_out);
+          }
+        }
+        return;
+      }
+    }
+    if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem))) {
+      static AxdSmemAttrCache spec_d512_sm75_attr{};
+      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 16>,
+                                  static_cast<int>(sizeof(FlashSpecSm75D512Smem)), spec_d512_sm75_attr, stream)) {
+        k_flash_tc_spec_batch_d512_sm86<KV_INT8, false, false, 16><<<spec_grid, 128, sizeof(FlashSpecSm75D512Smem), stream>>>(
             d_q, d_k_cache, d_v_cache, M, prefix_len, nullptr, n_head, n_head_kv,
             attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
             d_positions, d_kv_slots, d_tree_mask, d_attn_out,
@@ -6274,7 +6752,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_batch_m16n8k16_d128_sm8
     float* __restrict__ part_l,
     const int32_t* __restrict__ block_tables = nullptr,
     int block_table_stride = 0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static constexpr int kBQ = 64;
   static constexpr int kBK = 32;
   static constexpr int kD = 128;
@@ -6352,7 +6830,7 @@ static __global__ void __launch_bounds__(128, 3) k_flash_batch_m16n8k16_d128_sm8
 
   static constexpr float kLog2e = 1.4426950408889634f;
   static constexpr float kLn2 = 0.6931471805599453f;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
@@ -6911,12 +7389,12 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
     const __half* __restrict__ v_scale_cache = nullptr,
     const int32_t* __restrict__ block_tables = nullptr,
     int block_table_stride = 0) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static constexpr int kBQ = 128;
   static constexpr int kBK = 32;
   static constexpr int kD = 128;
   static constexpr float kLog2e = 1.4426950408889634f;
-#if (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ == 890)
+#if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 860) || (__CUDA_ARCH__ == 890)
   static constexpr bool kFastF16Acc = true;
 #else
   static constexpr bool kFastF16Acc = false;
@@ -7050,14 +7528,10 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
       const bool valid = (t < cta_t_end) && (!seq_bt || bid >= 0);
       const int slot = valid ? (seq_bt ? ((bid << 4) + (t & 15)) : (kv_base + (is_sliding ? (t % kv_ring_cap) : t))) : 0;
       const size_t elem_off = (static_cast<size_t>(slot) * n_head_kv + hkv) * kD + kv_d8;
-      const uint32_t dst_sm = static_cast<uint32_t>(__cvta_generic_to_shared(
-          sm.kv[stage] + fa86_a128_16B(k, kv_c8)));
       const uint4* src_ptr = reinterpret_cast<const uint4*>(static_cast<const __half*>(raw_ptr) + elem_off);
-      const int cbytes = valid ? 16 : 0;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(dst_sm), "l"(src_ptr), "r"(cbytes) : "memory");
+      vx::gpu::cp_async_ca_16B_pred(sm.kv[stage] + fa86_a128_16B(k, kv_c8), src_ptr, valid);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    vx::gpu::cp_async_commit();
   };
 
   if (t_begin < cta_t_end) {
@@ -7067,7 +7541,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
       store_kv_i8(0, t_begin, k0);
     } else {
       issue_kv_f16_async(0, t_begin, k_cache_raw);
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
   }
@@ -7236,7 +7710,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
     row_m_hi = new_m_hi; row_l_hi = row_l_hi * alpha_hi + pb_sum;
 
     if constexpr (!KV_INT8) {
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -7292,7 +7766,7 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
       if constexpr (KV_INT8) {
         store_kv_i8(0, t0 + kBK, k_raw);
       } else {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        vx::gpu::cp_async_wait<0>();
       }
       __syncthreads();
     }
@@ -7332,13 +7806,13 @@ inline int compute_flash_batch_splits(int total_M, int n_seqs, int max_seq_toks,
                                       int n_head, int n_head_kv, int head_dim,
                                       bool is_sliding, int sliding_window) {
   const AxdGpuDevInfo ginfo = axd_current_gpu_info();
-  const int cached_cc = ginfo.cc_major;
+  const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_sms = ginfo.sms;
   const int cached_max_smem = ginfo.max_smem;
   const bool d_ok = (head_dim == 128) ||
                     (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D256Smem))) ||
-                    (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem)));
-  if (!(cached_cc >= 8 && d_ok && n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 &&
+                    (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem)));
+  if (!(cached_cc_full >= 75 && d_ok && n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 &&
         n_head_kv > 0 && (n_head % n_head_kv == 0))) {
     return 1;
   }
@@ -7394,9 +7868,10 @@ inline void launch_flash_attention_batch(
   if (defer_combine) *defer_combine = FlashSpecDeferCombine{};
   const AxdGpuDevInfo ginfo = axd_current_gpu_info();
   const int cached_cc = ginfo.cc_major;
+  const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_max_smem = ginfo.max_smem;
   // 1) Batched Multi-Sequence Causal Prefill fast paths (`max_seq_toks > 32`, `tree_mask == nullptr`, D=128/256/512)!
-  if (cached_cc >= 8 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
+  if (cached_cc_full >= 75 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     if (head_dim == 128) {
@@ -7423,7 +7898,7 @@ inline void launch_flash_attention_batch(
         return;
       }
     }
-    if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
+    if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
       static AxdSmemAttrCache batch_pf_d512_attr{};
       if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<KV_INT8, false, true>,
                                   static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), batch_pf_d512_attr, stream)) {
@@ -7436,9 +7911,22 @@ inline void launch_flash_attention_batch(
         return;
       }
     }
+    if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
+      static AxdSmemAttrCache batch_pf_d512_sm75_attr{};
+      if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, true>,
+                                  static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), batch_pf_d512_sm75_attr, stream)) {
+        const int tiles_per_seq = (max_seq_toks * gqa + 31) / 32;
+        const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+        k_flash_prefill_m16n8k16_d512_sm75<KV_INT8, false, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, d_k_scale, d_v_scale, d_block_tables, block_table_stride);
+        return;
+      }
+    }
   }
   // 2) Batched Multi-Sequence Tensor-Core Decode & SpecDecode (`1 <= max_seq_toks <= 32`, D=128/256/512)!
-  if (cached_cc >= 8 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
+  if (cached_cc_full >= 75 && (head_dim == 128 || head_dim == 256 || head_dim == 512) &&
       n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 && n_head_kv > 0 && (n_head % n_head_kv == 0)) {
     const int gqa = n_head / n_head_kv;
     const int kBQ = (head_dim == 512) ? 32 : 64;
@@ -7502,11 +7990,35 @@ inline void launch_flash_attention_batch(
         return;
       }
     }
-    if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
+    if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm86D512Smem))) {
       static AxdSmemAttrCache batch_d512_attr{};
-      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true>,
+      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 32>,
                                   static_cast<int>(sizeof(FlashSpecSm86D512Smem)), batch_d512_attr, stream)) {
-        k_flash_tc_spec_batch_d512_sm86<KV_INT8, true><<<grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
+        k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 32><<<grid, 128, sizeof(FlashSpecSm86D512Smem), stream>>>(
+            d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
+            n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
+            n_splits, sc.d_part_o, sc.d_part_m, sc.d_part_l,
+            d_block_tables, block_table_stride);
+        if (n_splits > 1) {
+          if (defer_combine != nullptr) {
+            defer_combine->part_o = sc.d_part_o;
+            defer_combine->part_m = sc.d_part_m;
+            defer_combine->part_l = sc.d_part_l;
+            defer_combine->n_splits = n_splits;
+          } else {
+            k_flash_spec_combine_wide<512><<<static_cast<unsigned>((total_M * n_head + 7) / 8), 256, 0, stream>>>(
+                sc.d_part_o, sc.d_part_m, sc.d_part_l, total_M * n_head, n_splits, d_attn_out);
+          }
+        }
+        return;
+      }
+    }
+    if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashSpecSm75D512Smem))) {
+      static AxdSmemAttrCache batch_d512_sm75_attr{};
+      if (axd_configure_smem_attr(k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 16>,
+                                  static_cast<int>(sizeof(FlashSpecSm75D512Smem)), batch_d512_sm75_attr, stream)) {
+        k_flash_tc_spec_batch_d512_sm86<KV_INT8, true, false, 16><<<grid, 128, sizeof(FlashSpecSm75D512Smem), stream>>>(
             d_q, d_k_cache, d_v_cache, n_seqs, tiles_per_seq, d_seqs,
             n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
             d_positions, d_kv_slots, d_tree_mask, d_attn_out, d_k_scale, d_v_scale, nullptr,
@@ -10434,6 +10946,7 @@ inline void launch_flash_attention_fp4(
     const int32_t* d_vision_block_id = nullptr) {
   const AxdGpuDevInfo ginfo = axd_current_gpu_info();
   const int cached_cc = ginfo.cc_major;
+  const int cached_cc_full = ginfo.cc_major * 10 + ginfo.cc_minor;
   const int cached_max_smem = ginfo.max_smem;
   const size_t cached_l2_bytes = ginfo.l2_bytes;
   auto finish_fwht32 = [&]() {
@@ -10446,7 +10959,7 @@ inline void launch_flash_attention_fp4(
 
   if (d_seqs != nullptr) {
     // Batched multi-sequence FP4-KV Tensor-Core Prefill (`D=256/512`):
-    if (cached_cc >= 8 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
+    if (cached_cc_full >= 75 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
         n_head_kv > 0 && (n_head % n_head_kv == 0)) {
       const int gqa = n_head / n_head_kv;
       if (head_dim == 256 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D256Smem))) {
@@ -10463,7 +10976,7 @@ inline void launch_flash_attention_fp4(
           return;
         }
       }
-      if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
+      if (head_dim == 512 && cached_cc >= 8 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
         static AxdSmemAttrCache fp4_bpf_d512{};
         if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm86<false, false, true, true>,
                                     static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_bpf_d512, stream)) {
@@ -10477,20 +10990,34 @@ inline void launch_flash_attention_fp4(
           return;
         }
       }
+      if (head_dim == 512 && cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
+        static AxdSmemAttrCache fp4_bpf_d512_sm75{};
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, false, true, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_bpf_d512_sm75, stream)) {
+          const int tiles_per_seq = (max_seq_toks * gqa + 31) / 32;
+          const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>(n_seqs * tiles_per_seq));
+          k_flash_prefill_m16n8k16_d512_sm75<false, false, true, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, n_seqs, tiles_per_seq, d_seqs,
+              n_head, n_head_kv, attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, block_table_stride);
+          finish_fwht32();
+          return;
+        }
+      }
     }
   } else {
     // Single-sequence FP4-KV Tensor-Core Prefill (`D=128/256/512`):
     const bool prefill_eligible =
         ((M >= 16) || (M >= 1 && d_vision_block_id != nullptr)) &&
         d_tree_mask == nullptr && d_kv_slots == nullptr && d_prefix_len_ptr == nullptr &&
-        n_head_kv > 0 && (n_head % n_head_kv == 0) && cached_cc >= 8;
+        n_head_kv > 0 && (n_head % n_head_kv == 0) && cached_cc_full >= 75;
     if (prefill_eligible) {
       const int gqa = n_head / n_head_kv;
       const int eff_kv_span = is_sliding ? std::min(prefix_len + M, sliding_window + M) : (prefix_len + M);
       const size_t layer_kv_bytes = static_cast<size_t>(eff_kv_span) * static_cast<size_t>(n_head_kv) *
                                     static_cast<size_t>(head_dim);  // ~0.5B K + 0.5B V
       const bool use_head_grouped = (!is_sliding) && (n_head_kv > 1) && (layer_kv_bytes > cached_l2_bytes);
-      if (head_dim == 512 && d_vision_block_id == nullptr &&
+      if (head_dim == 512 && d_vision_block_id == nullptr && cached_cc >= 8 &&
           cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm86D512Smem))) {
         static AxdSmemAttrCache fp4_pf_d512_ng{}, fp4_pf_d512_hg{};
         const unsigned n_qt = static_cast<unsigned>((M * gqa + 63) / 64);
@@ -10509,6 +11036,32 @@ inline void launch_flash_attention_fp4(
                                     static_cast<int>(sizeof(FlashPrefillSm86D512Smem)), fp4_pf_d512_ng, stream)) {
           const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
           k_flash_prefill_m16n8k16_d512_sm86<false, false, false, true><<<grid, 256, sizeof(FlashPrefillSm86D512Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+          finish_fwht32();
+          return;
+        }
+      }
+      if (head_dim == 512 && d_vision_block_id == nullptr &&
+          cached_max_smem >= static_cast<int>(sizeof(FlashPrefillSm75D512Smem))) {
+        static AxdSmemAttrCache fp4_pf_d512_sm75_ng{}, fp4_pf_d512_sm75_hg{};
+        const unsigned n_qt = static_cast<unsigned>((M * gqa + 31) / 32);
+        if (use_head_grouped &&
+            axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, true, false, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_pf_d512_sm75_hg, stream)) {
+          const dim3 grid(n_qt, static_cast<unsigned>(n_head_kv));
+          k_flash_prefill_m16n8k16_d512_sm75<false, true, false, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
+              d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
+              attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+              d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);
+          finish_fwht32();
+          return;
+        }
+        if (axd_configure_smem_attr(k_flash_prefill_m16n8k16_d512_sm75<false, false, false, true>,
+                                    static_cast<int>(sizeof(FlashPrefillSm75D512Smem)), fp4_pf_d512_sm75_ng, stream)) {
+          const dim3 grid(static_cast<unsigned>(n_head_kv), n_qt);
+          k_flash_prefill_m16n8k16_d512_sm75<false, false, false, true><<<grid, 128, sizeof(FlashPrefillSm75D512Smem), stream>>>(
               d_q, d_k_fp4, d_v_fp4, M, prefix_len, nullptr, n_head, n_head_kv,
               attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
               d_attn_out, d_k_sc, d_v_sc, d_block_tables, 0);

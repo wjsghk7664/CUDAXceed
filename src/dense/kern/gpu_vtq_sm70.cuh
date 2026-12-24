@@ -1245,7 +1245,7 @@ __global__ void __launch_bounds__(128, 6) k_vtq_qp_m1_f16dot_sm70(
   float acc = 0.0f;
 
   auto dot8_h2_val = [](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, const uint4& xv) -> float {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const float2 wa0 = __half22float2(*reinterpret_cast<const __half2*>(&a0));
     const float2 wa1 = __half22float2(*reinterpret_cast<const __half2*>(&a1));
     const float2 wa2 = __half22float2(*reinterpret_cast<const __half2*>(&a2));
@@ -2147,7 +2147,7 @@ __global__ void __launch_bounds__(128, 5) k_vtq_qp_tc_sm86(
     const __half* __restrict__ x_rot_qp_f16, int M,
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
@@ -2218,17 +2218,13 @@ __global__ void __launch_bounds__(128, 5) k_vtq_qp_tc_sm86(
       const int tok = idx >> 4;
       const int c = idx & 15;
       const bool x_valid = (tok < M);
-      const uint32_t dst_smem = static_cast<uint32_t>(__cvta_generic_to_shared(
-          &sm.x_u4[st_x][tok][c ^ (tok & 7)]));
       const uint4* src_ptr = x_valid
           ? (reinterpret_cast<const uint4*>(
                  x_rot_qp_f16 + static_cast<size_t>(tok) * K + blk_idx * 128) + c)
           : reinterpret_cast<const uint4*>(x_rot_qp_f16);
-      const int copy_bytes = x_valid ? 16 : 0;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(dst_smem), "l"(src_ptr), "r"(copy_bytes) : "memory");
+      vx::gpu::cp_async_ca_16B_pred(&sm.x_u4[st_x][tok][c ^ (tok & 7)], src_ptr, x_valid);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    vx::gpu::cp_async_commit();
   };
 
   if (b_start < b_end) {
@@ -2245,7 +2241,7 @@ __global__ void __launch_bounds__(128, 5) k_vtq_qp_tc_sm86(
     VtqQpRaw<VTYPE> r0_cur, r0_nxt, r1_cur, r1_nxt;
     if (fast0) vtq_qp_load_raw<VTYPE>(rg0_base + static_cast<size_t>(b_start) * TB, lane, j, r0_cur);
     if (fast1) vtq_qp_load_raw<VTYPE>(rg1_base + static_cast<size_t>(b_start) * TB, lane, j, r1_cur);
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st_x = 0;
@@ -2338,7 +2334,7 @@ __global__ void __launch_bounds__(128, 5) k_vtq_qp_tc_sm86(
       }
 
       if (has_next) {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        vx::gpu::cp_async_wait<0>();
         __syncthreads();
         st_x ^= 1;
         r0_cur = r0_nxt;
@@ -2444,7 +2440,7 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
     const VtqAct128* __restrict__ xq, int M,
     OutSegT out_segs, bool accumulate,
     int S, float* __restrict__ split_ws, unsigned int* __restrict__ split_cnt) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
@@ -2493,11 +2489,8 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
   const int copy_c16 = tid & 7;
   const bool do_copy = (NP == 2 || tid < 64);
   const bool x_valid_copy = do_copy && (copy_tok < M);
-  const int copy_bytes = x_valid_copy ? 16 : 0;
-  const uint32_t dst_x0 = static_cast<uint32_t>(__cvta_generic_to_shared(
-      &sm.x_i8[0][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4]));
-  const uint32_t dst_x1 = static_cast<uint32_t>(__cvta_generic_to_shared(
-      &sm.x_i8[1][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4]));
+  void* dst_x0 = &sm.x_i8[0][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4];
+  void* dst_x1 = &sm.x_i8[1][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4];
   const VtqAct128* xq_copy_ptr = x_valid_copy ? (xq + static_cast<size_t>(copy_tok) * nb + b_start) : xq;
   const bool do_meta = (tid < NP * 8);
   const bool meta_valid = do_meta && (tid < M);
@@ -2505,12 +2498,11 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
 
   auto issue_x = [&](int st_x) {
     if (do_copy) {
-      const uint32_t dst_smem = (st_x == 0) ? dst_x0 : dst_x1;
+      void* dst_smem = (st_x == 0) ? dst_x0 : dst_x1;
       const uint4* src_ptr = reinterpret_cast<const uint4*>(xq_copy_ptr->qs) + copy_c16;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(dst_smem), "l"(src_ptr), "r"(copy_bytes) : "memory");
+      vx::gpu::cp_async_ca_16B_pred(dst_smem, src_ptr, x_valid_copy);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    vx::gpu::cp_async_commit();
     if (do_meta) {
       if (meta_valid) {
         sm.x_sc[st_x][tid] = __ldg(&xq_meta_ptr->scale);
@@ -2541,7 +2533,7 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
     VtqQpRaw<VTYPE> r0_cur, r0_nxt, r1_cur, r1_nxt;
     if (fast0) vtq_qp_load_raw<VTYPE>(rg0_ptr, lane, j, r0_cur);
     if (fast1) vtq_qp_load_raw<VTYPE>(rg1_ptr, lane, j, r1_cur);
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st_x = 0;
@@ -2655,7 +2647,7 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
       }
 
       if (has_next) {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        vx::gpu::cp_async_wait<0>();
         __syncthreads();
         st_x ^= 1;
         r0_cur = r0_nxt;
@@ -2753,7 +2745,7 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
     const VtqAct128* __restrict__ xq, int M,
     OutSegT out_segs, bool accumulate,
     int S = 1, float* __restrict__ split_ws = nullptr, unsigned int* __restrict__ split_cnt = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
@@ -2800,17 +2792,18 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
   // Hoist ALL 64-bit base pointers & SMEM addresses out of the K-loop!
   const int copy_tok0 = tid >> 3;  // 0..15 (4 passes -> 64 tokens!)
   const int copy_c16 = tid & 7;
-  uint32_t dst_x0[4], dst_x1[4];
+  void* dst_x0[4];
+  void* dst_x1[4];
   const VtqAct128* xq_copy_ptr[4];
-  int copy_bytes[4];
+  bool copy_valid[4];
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     const int tok = copy_tok0 + u * 16;
     const bool valid = (tok < mc);
-    dst_x0[u] = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.x_i8[0][tok][(copy_c16 ^ (tok & 7)) << 4]));
-    dst_x1[u] = static_cast<uint32_t>(__cvta_generic_to_shared(&sm.x_i8[1][tok][(copy_c16 ^ (tok & 7)) << 4]));
+    dst_x0[u] = &sm.x_i8[0][tok][(copy_c16 ^ (tok & 7)) << 4];
+    dst_x1[u] = &sm.x_i8[1][tok][(copy_c16 ^ (tok & 7)) << 4];
     xq_copy_ptr[u] = valid ? (xq + static_cast<size_t>(m_base + tok) * nb + b_start) : xq;
-    copy_bytes[u] = valid ? 16 : 0;
+    copy_valid[u] = valid;
   }
   const bool meta_valid = (tid < 64 && tid < mc);
   const VtqAct128* xq_meta_ptr = meta_valid ? (xq + static_cast<size_t>(m_base + tid) * nb + b_start) : nullptr;
@@ -2818,12 +2811,11 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
   auto issue_x = [&](int st_x) {
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      const uint32_t dst_smem = (st_x == 0) ? dst_x0[u] : dst_x1[u];
+      void* dst_smem = (st_x == 0) ? dst_x0[u] : dst_x1[u];
       const uint4* src_ptr = reinterpret_cast<const uint4*>(xq_copy_ptr[u]->qs) + copy_c16;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                   :: "r"(dst_smem), "l"(src_ptr), "r"(copy_bytes[u]) : "memory");
+      vx::gpu::cp_async_ca_16B_pred(dst_smem, src_ptr, copy_valid[u]);
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    vx::gpu::cp_async_commit();
     if (tid < 64) {
       if (meta_valid) {
         sm.x_sc[st_x][tid] = __ldg(&xq_meta_ptr->scale);
@@ -2854,7 +2846,7 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
     VtqQpRaw<VTYPE> r0_cur, r0_nxt, r1_cur, r1_nxt;
     if (fast0) vtq_qp_load_raw<VTYPE>(rg0_ptr, lane, j, r0_cur);
     if (fast1) vtq_qp_load_raw<VTYPE>(rg1_ptr, lane, j, r1_cur);
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
     int st_x = 0;
@@ -2866,7 +2858,7 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
       if (has_next) {
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
-          if (copy_bytes[u] != 0) ++xq_copy_ptr[u];
+          if (copy_valid[u]) ++xq_copy_ptr[u];
         }
         if (meta_valid) ++xq_meta_ptr;
         if (fast0) rg0_ptr += TB;
@@ -2967,7 +2959,7 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
       }
 
       if (has_next) {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        vx::gpu::cp_async_wait<0>();
         __syncthreads();
         st_x ^= 1;
         r0_cur = r0_nxt;

@@ -218,8 +218,8 @@ __device__ __forceinline__ void load_tile_warp(const uint32_t* src, uint32_t* sm
 template <int W>
 __device__ __forceinline__ void load_tile_warp_cpasync(const uint32_t* src, uint32_t* sm_tile, int lane) {
   static_assert((W & 3) == 0, "FITQ 1.0 tile word count must be a multiple of 4 (16B)");
-  constexpr int W4 = W >> 2;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int W4 = W >> 2;
   if (lane < W4) {
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(sm_tile + (lane << 2)));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
@@ -246,8 +246,8 @@ __device__ __forceinline__ void load_tile_pair_warp(const uint32_t* src, uint32_
 template <int W>
 __device__ __forceinline__ void load_tile_pair_warp_cpasync(const uint32_t* src, uint32_t* sm_pair, int lane) {
   static_assert((W & 3) == 0, "FITQ 1.0 tile word count must be a multiple of 4 (16B)");
-  constexpr int W4 = W >> 2;  // 2 * W4 in [8..24] <= 32: single coalesced 16B async copy into contiguous sm_pair[2*W]
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int W4 = W >> 2;  // 2 * W4 in [8..24] <= 32: single coalesced 16B async copy into contiguous sm_pair[2*W]
   if (lane < (W4 << 1)) {
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(sm_pair + (lane << 2)));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
@@ -1733,7 +1733,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y_out2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   __shared__ alignas(16) uint32_t sm_tile[2][4][2 * T::W];
 
@@ -1767,17 +1767,17 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
 
   if (tc_n > 0) {
     load_tile_pair_warp_cpasync<T::W>(row_tiles, sm_tile[0][warp], lane);
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
 #pragma unroll 1
     for (int tc = 0; tc < tc_n; tc += 2) {
       const int st = (tc >> 1) & 1;
       const bool has_next = (tc + 2 < tc_n);
       if (has_next) {
         load_tile_pair_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc + 2) * T::W, sm_tile[st ^ 1][warp], lane);
-        asm volatile("cp.async.commit_group;\n");
-        asm volatile("cp.async.wait_group 1;\n");
+        vx::gpu::cp_async_commit();
+        vx::gpu::cp_async_wait<1>();
       } else {
-        asm volatile("cp.async.wait_group 0;\n");
+        vx::gpu::cp_async_wait<0>();
       }
       __syncwarp();
       const uint32_t* sm_t0 = sm_tile[st][warp];
@@ -2054,7 +2054,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -2169,7 +2169,7 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_imma_tiled_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   alignas(16) __shared__ uint8_t sm_a[64][32];
   alignas(16) __shared__ int8_t sm_b[128][32];
 
@@ -2304,12 +2304,11 @@ __global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_imma_tiled_kernel(
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-// 2-stage cp.async.cg.16B + ldmatrix + L2-swizzled 128x128x64 Ampere INT8 Tensor Core GEMM for Plain8 prefill.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+// 2-stage cp.async.cg.16B + ldmatrix + L2-swizzled 128x128x64 Ampere/Turing INT8 Tensor Core GEMM for Plain8 prefill.
 // 32/32 bank-conflict-free swizzle (k16 ^ ((row >> 1) & 3)), 32 MMAs per K=64 stage, 100% DMA-compute overlap!
 __device__ __forceinline__ void fitq1_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
-  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+  vx::gpu::cp_async_cg_16B_pred(smem_ptr, gmem_ptr, src_bytes != 0);
 }
 
 __device__ __forceinline__ void fitq1_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
@@ -2331,7 +2330,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
     const int32_t* __restrict__ x_sum,
     int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
     float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemBuf {
     struct {
       alignas(16) uint8_t a[2][128][64];  // 16 KB
@@ -2387,7 +2386,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
       fitq1_cp_async_cg_16(&sm.ab.a[st][r][k16_swz << 4], ap, av ? 16 : 0);
       fitq1_cp_async_cg_16(&sm.ab.b[st][r][k16_swz << 4], bp, bv ? 16 : 0);
     }
-    asm volatile("cp.async.commit_group;\n");
+    vx::gpu::cp_async_commit();
   };
 
   const int a_ld_r = wm * 64 + (lane & 15);
@@ -2402,9 +2401,9 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_plain8_imma_cpasync_kernel(
     const bool has_next = (k + 64 < K);
     if (has_next) {
       load_stage(st ^ 1, k + 64);
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -3455,7 +3454,7 @@ __device__ __forceinline__ void moe_tile_imma_code(
     const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
     int tr, int K, int M, int c0, int c1, int lane,
     uint32_t* sm_t0, uint32_t* sm_t1, float* y_tilde_out) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   const int g_id = lane >> 2;
   const int t_id = lane & 3;
@@ -3636,7 +3635,7 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
     const uint32_t* __restrict__ streams, const int32_t* sm_ar,
     const int8_t* x_i8, int tr, int K, int ec, int nc, int tid, int warp, int lane,
     uint32_t (&sm_tile)[2][8][96], int8_t (&sm_b)[3][64][32], int32_t (&id)[8][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   const int tc_n = K >> 4;
   if (tc_n <= 0) return;
@@ -3656,7 +3655,7 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
 
   issue_b(0, 0);
   load_tile_pair_warp_cpasync<T::W>(row_tiles, sm_tile[0][warp], lane);
-  asm volatile("cp.async.commit_group;\n");
+  vx::gpu::cp_async_commit();
   int st = 0;
 #pragma unroll 1
   for (int tc = 0; tc < tc_n; tc += 2) {
@@ -3666,10 +3665,10 @@ __device__ __forceinline__ void moe_128x64_kloop_code(
     if (has_next) {
       issue_b(next_st, (tc + 2) * 16);
       load_tile_pair_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc + 2) * T::W, sm_tile[cur_t ^ 1][warp], lane);
-      asm volatile("cp.async.commit_group;\n");
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_commit();
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();  // 3-stage sm_b[3] + 2-stage warp-private sm_tile[2]: ONLY 1 barrier per K=32!
 
@@ -3713,7 +3712,7 @@ __global__ void __launch_bounds__(256, 3) m5_fitq1_moe_imma_128x64_kernel(
     const int32_t* __restrict__ x_sum,
     int ng_max, int K, int M, float* __restrict__ out,
     const int32_t* __restrict__ d_counts) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemUnion {
     struct {
       alignas(16) uint32_t tile[2][8][96];  // 6,144 B (2-stage async weight tile-pair ring)
@@ -3929,7 +3928,7 @@ __device__ __forceinline__ void moe_128x128_kloop_code(
     const uint32_t* __restrict__ streams, const int32_t* sm_ar,
     const int8_t* x_i8, int tr, int K, int ec, int nc, int tid, int warp, int lane,
     uint32_t (&sm_tile)[2][8][96], int8_t (&sm_b)[3][128][32], int32_t (&id)[16][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   using T = CodeTraits<CODE>;
   const int tc_n = K >> 4;
   if (tc_n <= 0) return;
@@ -3950,7 +3949,7 @@ __device__ __forceinline__ void moe_128x128_kloop_code(
 
   issue_b(0, 0);
   load_tile_pair_warp_cpasync<T::W>(row_tiles, sm_tile[0][warp], lane);
-  asm volatile("cp.async.commit_group;\n");
+  vx::gpu::cp_async_commit();
   int st = 0;
   int next_st = 1;
 #pragma unroll 1
@@ -3960,10 +3959,10 @@ __device__ __forceinline__ void moe_128x128_kloop_code(
     if (has_next) {
       issue_b(next_st, (tc + 2) * 16);
       load_tile_pair_warp_cpasync<T::W>(row_tiles + static_cast<int64_t>(tc + 2) * T::W, sm_tile[cur_t ^ 1][warp], lane);
-      asm volatile("cp.async.commit_group;\n");
-      asm volatile("cp.async.wait_group 1;\n");
+      vx::gpu::cp_async_commit();
+      vx::gpu::cp_async_wait<1>();
     } else {
-      asm volatile("cp.async.wait_group 0;\n");
+      vx::gpu::cp_async_wait<0>();
     }
     __syncthreads();
 
@@ -4008,7 +4007,7 @@ __global__ void __launch_bounds__(256, 2) m5_fitq1_moe_imma_128x128_kernel(
     const int32_t* __restrict__ x_sum,
     int ng_max, int K, int M, float* __restrict__ out,
     const int32_t* __restrict__ d_counts) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union SmemUnion {
     struct {
       alignas(16) uint32_t tile[2][8][96];  // 6,144 B (2-stage async weight tile-pair ring)
@@ -4470,10 +4469,10 @@ inline bool fitq1_device_sm80_ok() {
   static std::atomic<int8_t> cached[16]{};
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
-  if (dev >= 16) return vx::gpu::device_arch_traits(dev).cc >= 80;
+  if (dev >= 16) return vx::gpu::device_arch_traits(dev).cc >= 75;
   int8_t v = cached[dev].load(std::memory_order_relaxed);
   if (v == 0) {
-    v = (vx::gpu::device_arch_traits(dev).cc >= 80) ? 2 : 1;
+    v = (vx::gpu::device_arch_traits(dev).cc >= 75) ? 2 : 1;
     cached[dev].store(v, std::memory_order_relaxed);
   }
   return v == 2;
@@ -4561,7 +4560,7 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   int dev_p8 = 0;
   (void)cudaGetDevice(&dev_p8);
   const auto dinfo_p8 = vx::gpu::query_device_exec_info(dev_p8);
-  const bool sm80_ok = dinfo_p8.cc >= 80;
+  const bool sm80_ok = dinfo_p8.cc >= 75;
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 13) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
@@ -4885,7 +4884,7 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
   int dev_moe = 0;
   (void)cudaGetDevice(&dev_moe);
   const auto dinfo_moe = vx::gpu::query_device_exec_info(dev_moe);
-  const bool sm80_ok = dinfo_moe.cc >= 80;
+  const bool sm80_ok = dinfo_moe.cc >= 75;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(z_i8) & 15u) == 0u)) {
@@ -4959,7 +4958,7 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
   int dev_moe = 0;
   (void)cudaGetDevice(&dev_moe);
   const auto dinfo_moe = vx::gpu::query_device_exec_info(dev_moe);
-  const bool sm80_ok = dinfo_moe.cc >= 80;
+  const bool sm80_ok = dinfo_moe.cc >= 75;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
   const bool use_imma = sm80_ok && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(h_i8) & 15u) == 0u)) {
