@@ -859,6 +859,30 @@ target_link_libraries(vx-ada-policy-fixture PRIVATE vxhost)
 add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
 set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-blackwell-profile-fixture tests/blackwell_profile_fixture.cpp)
+target_include_directories(vx-blackwell-profile-fixture PRIVATE src)
+target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
+add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
+set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
+target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
+target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
+add_test(NAME vx-tpep-cublas-fixture COMMAND vx-tpep-cublas-fixture)
+set_tests_properties(vx-tpep-cublas-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-wave1b-policy-fixture tests/wave1b_policy_fixture.cpp)
+target_include_directories(vx-wave1b-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave1b-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave1b-policy-fixture COMMAND vx-wave1b-policy-fixture)
+set_tests_properties(vx-wave1b-policy-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-wave2-policy-fixture tests/wave2_policy_fixture.cpp)
+target_include_directories(vx-wave2-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave2-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave2-policy-fixture COMMAND vx-wave2-policy-fixture)
+set_tests_properties(vx-wave2-policy-fixture PROPERTIES TIMEOUT 30)
+
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)
   target_include_directories(vx-ds41-cpu-moe-fixture PRIVATE src)
@@ -922,6 +946,12 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_global_cuda_static.py
   )
   set_tests_properties(vx-no-global-cuda-static PROPERTIES TIMEOUT 30)
+  add_test(
+    NAME vx-audit-ptxas-spills
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_ptxas_spills.py
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
+  )
+  set_tests_properties(vx-audit-ptxas-spills PROPERTIES TIMEOUT 30)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)

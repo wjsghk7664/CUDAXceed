@@ -117,6 +117,7 @@ const std::set<std::string> kMoeFfn = {
     "ffn_routed_down", "ffn_routed_norm", "ffn_routed_up",
     "ffn_up_exps", "ffn_down_exps",
     "ffn_up_shexp", "ffn_down_shexp"};
+const std::set<std::string> kMoeOptional = {"ffn_exp_ff"};
 const std::set<std::string> kGlobal = {
     "token_embd", "output", "output_norm", "wide_res_readout"};
 
@@ -128,7 +129,7 @@ std::string mistral5_dense_group(const std::string& role, int layer, const std::
   if (role.find("wide_res") != std::string::npos) return "hc";
   if (role.rfind("indexer.", 0) == 0) return "indexer";
   if (role.find("shexp") != std::string::npos) return "shared_expert";
-  if (role == "ffn_gate_inp" || role == "exp_probs_b.bias") return "router";
+  if (role == "ffn_gate_inp" || role == "exp_probs_b.bias" || role == "ffn_exp_ff") return "router";
   if (role == "ffn_up" || role == "ffn_down" || role == "ffn_norm" ||
       role == "ffn_shortcut_norm" || role == "ffn_routed_down" ||
       role == "ffn_routed_norm" || role == "ffn_routed_up") {
@@ -250,9 +251,12 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
 
   hp.dense_ff = j_int(tc, {"intermediate_size"}, 12288);
   hp.n_expert = j_int(tc, {"moe_num_experts", "n_routed_experts"}, 512);
+  if (hp.n_expert < 1 || hp.n_expert > 512) {
+    fail("mistral5 fitq: moe_num_experts={} out of range [1..512]", hp.n_expert);
+  }
   hp.n_expert_used = j_int(tc, {"moe_num_experts_per_tok", "num_experts_per_tok"}, 10);
   hp.expert_ff = j_int(tc, {"moe_intermediate_size", "moe_expert_hidden_dim"}, 4096);
-  hp.shared_ff = hp.expert_ff;
+  hp.shared_ff = j_int(tc, {"moe_shared_intermediate_size", "shared_expert_intermediate_size"}, hp.expert_ff);
   hp.moe_latent_dim = j_int(tc, {"moe_expert_latent_dim"}, hp.n_embd);
   hp.routed_scale = j_dbl(tc, {"moe_routed_scale"}, 3.16);
   hp.expert_weights_norm = true;
@@ -326,6 +330,7 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
   req_rec(ff->names().head);
   req_rec("norm.weight");
   req_rec("wide_residual_readout.read_logit");
+  int max_exp_ff = 0;
 
   for (int l = 0; l < hp.n_layer; ++l) {
     const std::string p = lpfx + std::to_string(l) + ".";
@@ -353,7 +358,7 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
       }
     }
 
-    const FfnKind fk = mb.ffn_kinds[static_cast<size_t>(l)];
+    FfnKind fk = mb.ffn_kinds[static_cast<size_t>(l)];
     if (fk == FfnKind::DenseReLU2) {
       hp.ff_lengths[static_cast<size_t>(l)] = hp.dense_ff;
       ++hp.n_dense_ffn_layer;
@@ -363,7 +368,23 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
         req_rec(p + s);
       }
     } else if (fk == FfnKind::MoE) {
-      hp.exp_ff_lengths[static_cast<size_t>(l)] = hp.expert_ff;
+      int layer_exp_ff = hp.expert_ff;
+      const auto* sh1 = ff->find(p + "shared_experts.w1.weight");
+      if (sh1 && sh1->shape.size() == 2 && sh1->shape[0] >= 32 && (sh1->shape[0] % 32) == 0) {
+        hp.shared_ff = static_cast<int>(sh1->shape[0]);
+      }
+      const std::string ep0 = p + epfx + ".0.";
+      const auto* r0 = ff->find(ep0 + "gate_up");
+      if (!r0) r0 = ff->find(ep0 + "gate_up.weight");
+      if (r0 && r0->shape.size() == 2 && r0->shape[0] > 0) {
+        const int eff = static_cast<int>(r0->shape[0]);
+        if (eff < 128 || (eff % 128) != 0) {
+          fail("mistral5 fitq: layer {} routed expert width={} must be >= 128 and divisible by 128", l, eff);
+        }
+        layer_exp_ff = eff;
+      }
+      hp.exp_ff_lengths[static_cast<size_t>(l)] = layer_exp_ff;
+      max_exp_ff = std::max(max_exp_ff, layer_exp_ff);
       ++hp.n_moe_layer;
       for (const char* s : {"ffn_norm.weight", "ffn_connection.reader.read_logit",
                             "ffn_connection.writer.write_logit", "ffn_connection.writer.discount.retention_logit",
@@ -383,6 +404,7 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
       ++hp.n_mixer_only_layer;
     }
   }
+  if (max_exp_ff > 0) hp.expert_ff = max_exp_ff;
 
   // Bind tensors & compute exact ByteSummary from FITQ payload part sizes.
   ByteSummary& b = mb.bytes;
@@ -541,11 +563,8 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       if (eff < 128 || (eff % 128) != 0) {
         fail("layer {}: '{}expert_feed_forward_length'={} must be >= 128 and divisible by 128", l, a, eff);
       }
-      if (hp.expert_ff > 0 && eff != hp.expert_ff) {
-        fail("layer {}: non-uniform '{}expert_feed_forward_length'={} (expected {})", l, a, eff, hp.expert_ff);
-      }
       mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::MoE;
-      hp.expert_ff = eff;
+      hp.expert_ff = std::max(hp.expert_ff, eff);
       ++hp.n_moe_layer;
     } else if (dff > 0) {
       if (dff < 32 || (dff % 32) != 0) {
@@ -671,8 +690,17 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
       } else {
         roles[static_cast<size_t>(bt.layer)].insert(bt.role);
         if (!kBlockCommon.count(bt.role) && !kGdp.count(bt.role) && !kDsa.count(bt.role) &&
-            !kDsaNorms.count(bt.role) && !kDenseFfn.count(bt.role) && !kMoeFfn.count(bt.role)) {
+            !kDsaNorms.count(bt.role) && !kDenseFfn.count(bt.role) && !kMoeFfn.count(bt.role) &&
+            !kMoeOptional.count(bt.role)) {
           mb.unknown.push_back(t->name);
+        }
+        if (bt.role == "ffn_exp_ff") {
+          if (t->type != static_cast<uint32_t>(GgmlType::I32) || t->shape.size() != 1 ||
+              (hp.n_expert > 0 && t->shape[0] != static_cast<uint64_t>(hp.n_expert))) {
+            fail("model: {} must be 1D I32[{}] (got {} rank {} dim0={})",
+                 t->name, hp.n_expert, ggml_type_name(t->type), t->shape.size(),
+                 t->shape.empty() ? 0ull : t->shape[0]);
+          }
         }
       }
     } else {
@@ -724,7 +752,13 @@ ModelBinding bind_mistral5(const gguf::ModelFiles& mf) {
     } else {
       expect(kGdp);
     }
-    const FfnKind fk = mb.ffn_kinds[static_cast<size_t>(l)];
+    FfnKind fk = mb.ffn_kinds[static_cast<size_t>(l)];
+    if (fk == FfnKind::None && rl.count("ffn_gate_inp") > 0 && rl.count("ffn_exp_ff") > 0) {
+      fk = FfnKind::MoE;
+      mb.ffn_kinds[static_cast<size_t>(l)] = FfnKind::MoE;
+      ++hp.n_moe_layer;
+      --hp.n_mixer_only_layer;
+    }
     if (fk == FfnKind::DenseReLU2) {
       expect(kDenseFfn);
     } else if (fk == FfnKind::MoE) {

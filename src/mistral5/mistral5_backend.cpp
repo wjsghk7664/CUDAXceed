@@ -1,6 +1,7 @@
 // Serving Backend (Mistral5GpuBackend) and CLI helpers (vx run / vx prefill / vx gpu-kcheck)
 // for Mistral 5 / NemoChonk on Ampere sm_80/sm_86.
 #include "mistral5/mistral5_engine.h"
+#include "mistral5/vtq_mod/mistral5_engine.h"
 
 #include <algorithm>
 #include <cctype>
@@ -28,6 +29,7 @@
 #include "core/kv_mode.h"
 #include "core/parse_util.h"
 #include "exec/sampling.h"
+#include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "kern/registry.h"
 #include "model/qwen4exp.h"
@@ -36,6 +38,7 @@
 #include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "quant/vtq.h"
 #include "serve/backend.h"
 #include "serve/selection_opts.h"
 #include "serve/tokenizer.h"
@@ -43,6 +46,8 @@
 #include "spec/sampler.h"
 #include "spec/suffix_drafter.h"
 #include "spec/tree.h"
+#include "vision/vision_cuda.h"
+#include "vision/vision_model.h"
 
 namespace vx::mistral5 {
 
@@ -599,9 +604,94 @@ class Mistral5GpuBackend final : public serve::Backend {
     slot_probe_skip_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), 0u);
     slot_hist_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), {});
     notes += ei.load_report;
+
+    // Native Mistral 5 / NemoChonk Pixtral Vision Encoder (embedded FITQ 1.0 or standalone mmproj GGUF).
+    // Embedded FITQ vision uses on-demand lazy Int8Row loading by default (0 B RAM/VRAM on text-only serving,
+    // 1.56 GiB Int8Row or 0.92 GiB Q4_0 when an image arrives, 0 B persistent VRAM via 1-layer CUDA streaming).
+    const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+    bool from_auto_discovered_mmproj = false;
+    try {
+      const auto env_mm = platform::env_utf8("VX_MMPROJ");
+      const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
+      const bool mm_disabled = vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm);
+      const bool strict_lossless = (cfg_.exact_mode || mode_label == "exact" || mode_label == "lossless");
+      if (!mm_disabled) {
+#ifdef VX_HAVE_CUDA
+        vision::init_cuda_vision_backend();
+#endif
+        vision::VisionWeightQuant vq =
+            (strict_lossless || cfg_.reproducible) ? vision::VisionWeightQuant::FP16
+                                                   : vision::VisionWeightQuant::Int8Row;
+        if (has_opt(o, "vision-quant")) {
+          const std::string raw_vq = get_opt(o, "vision-quant");
+          vq = vision::parse_vision_quant(raw_vq, vq);
+          if (strict_lossless && vq != vision::VisionWeightQuant::FP16) {
+            fail("mistral5: --vision-quant '{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
+                 raw_vq, mode_label);
+          }
+        } else if (const auto env_vq = platform::env_utf8("VX_VISION_QUANT"); env_vq && !env_vq->empty()) {
+          vq = vision::parse_vision_quant(*env_vq, vq);
+          if (strict_lossless && vq != vision::VisionWeightQuant::FP16) {
+            fail("mistral5: VX_VISION_QUANT='{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
+                 *env_vq, mode_label);
+          }
+        }
+        bool lazy_vis = mf.is_fitq();
+        if (const auto env_lz = platform::env_utf8("VX_VISION_LAZY"); env_lz && !env_lz->empty()) {
+          std::string lz_lo = *env_lz;
+          for (char& ch : lz_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          lazy_vis = !(lz_lo == "0" || lz_lo == "off" || lz_lo == "false" || lz_lo == "no");
+        }
+        const std::string model_p =
+            mf.is_fitq() && mf.fitq()
+                ? platform::path_to_utf8(mf.fitq()->path())
+                : (mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path));
+        const bool no_ext_mm = flag_on(o, "no-external-mmproj") && !explicit_mm_req;
+        const std::string mm_path =
+            no_ext_mm ? std::string{} : vision::discover_mmproj_path(model_p, explicit_mm, ei.n_embd, false);
+        if (!mm_path.empty()) {
+          from_auto_discovered_mmproj = !explicit_mm_req;
+          (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Mistral5, ei.n_embd);
+          vision_enc_ = vision::VisionEncoder::load_file(mm_path, ei.n_embd, vq);
+        } else if (vision::has_vision_tensors(mf)) {
+          if (lazy_vis && mf.is_fitq()) {
+            vision_enc_ = vision::VisionEncoder::load_lazy(mf, model_p, ei.n_embd, vq);
+          } else {
+            vision_enc_ = vision::VisionEncoder::load(mf, model_p, ei.n_embd, vq);
+          }
+        }
+        if (vision_enc_) {
+          if (has_opt(o, "vision-max-tokens")) {
+            const int vmt = cli::parse_strict_int(get_opt(o, "vision-max-tokens"), "--vision-max-tokens");
+            if (vmt < 4 || vmt > 16384) {
+              fail("mistral5: --vision-max-tokens {}: expected in [4, 16384]", vmt);
+            }
+            const int64_t f = static_cast<int64_t>(vision_enc_->config().patch_size) *
+                              static_cast<int64_t>(vision_enc_->config().spatial_merge_size);
+            vision_enc_->set_default_max_pixels(static_cast<int64_t>(vmt) * f * f);
+          }
+          if (vq == vision::VisionWeightQuant::Q4_0) {
+            info_.lossy.push_back("vision_q4");
+          } else if (vq == vision::VisionWeightQuant::Int8Row && !vision_enc_->config().source_is_int8row) {
+            info_.lossy.push_back("vision_int8");
+          }
+          info_.has_vision = true;
+          info_.vision_device = cfg_.devices.empty() ? 0 : cfg_.devices[0];
+          notes += vision_enc_->summary() + "\n";
+        }
+      }
+    } catch (const std::exception& e) {
+      if (!from_auto_discovered_mmproj ||
+          vision::is_mmproj_compat_fatal(vision::VisionArch::Mistral5, explicit_mm,
+                                         has_opt(o, "vision-quant"), has_opt(o, "vision-max-tokens"))) {
+        throw;
+      }
+      notes += std::format("mistral5: vision encoder auto-discovery skipped ({})\n", e.what());
+    }
   }
 
   const serve::BackendInfo& info() const override { return info_; }
+  std::shared_ptr<vision::VisionEncoder> vision_encoder() const override { return vision_enc_; }
 
   int open() override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -635,16 +725,14 @@ class Mistral5GpuBackend final : public serve::Backend {
     if (!eng_) fail("mistral5: backend is sleeping");
     const double t0 = now_sec();
     for (auto& it : items) {
-      if (!it.vision_spans.empty()) {
-        fail_request(it.slot, "mistral5: multimodal vision/image inputs are not supported by the mistral5 backend");
-      }
       if (it.tokens.empty()) continue;
       if (it.slot >= 0 && static_cast<size_t>(it.slot) < slot_p_acc_.size()) {
         slot_p_acc_[static_cast<size_t>(it.slot)] = 0.85;
         slot_probe_skip_[static_cast<size_t>(it.slot)] = 0u;
       }
       eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
-                    nullptr, false, nullptr, it.cancel_fn);
+                    nullptr, false, nullptr, it.cancel_fn,
+                    it.vision_spans.empty() ? nullptr : &it.vision_spans);
       append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
@@ -1381,6 +1469,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   bool sleep() override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (vision_enc_) vision_enc_->unload_weights();
     if (!eng_) return true;
     eng_.reset();
     snap_hist_.clear();
@@ -1504,6 +1593,7 @@ class Mistral5GpuBackend final : public serve::Backend {
   model::ModelBinding mb_;
   Mistral5Config cfg_;
   std::unique_ptr<Mistral5Engine> eng_;
+  std::shared_ptr<vision::VisionEncoder> vision_enc_;
   serve::BackendInfo info_;
   int base_mtp_depth_ = 0;
   bool gpu_topk_enabled_ = true;
@@ -1631,6 +1721,41 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
   return res;
 }
 
+// Runtime dispatch between primary FITQ1/Ampere/Ada/Blackwell/Pixtral/Hetero Mistral 5 engine (`vx::mistral5`)
+// and Volta/VTQ/VTQ_NM/RemoteAux/1-Graph-MTP/DFlash2/DMTP/LoRA modular engine (`vx::mistral5::vtq_mod`).
+bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
+  if (mf.is_fitq()) return false;
+  if (const char* env = std::getenv("VX_M5_ENGINE"); env && *env) {
+    std::string low(cli::trim_ascii(env));
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low == "vtq" || low == "volta" || low == "vtq_mod" || low == "mod") return true;
+    if (low == "ampere" || low == "fitq" || low == "primary" || low == "blackwell" || low == "ada") return false;
+  }
+  // VTQ / VTQ_NM GGUF tensors are natively executed by vtq_mod.
+  for (const auto* t : mf.tensors()) {
+    if (t && quant::vtq::is_vtq(static_cast<int>(t->type))) return true;
+  }
+  // 40GbE RemoteAux, LoRA adapters, and DFlash2/DMTP Mistral 5 features live in vtq_mod.
+  if (has_opt(opt, "remote-aux") || has_opt(opt, "lora")) return true;
+  if (const char* ra = std::getenv("VX_M5_REMOTE_AUX"); ra && *ra) return true;
+  // Route Volta sm_70 GGUFs (without Pixtral vision) to the sm_70 HMMA.884 / Wave 6C-2 engine.
+  const std::vector<int> devs = parse_device_list(opt, /*probe_devices=*/true);
+  if (!devs.empty()) {
+    probe::Result pr;
+    probe::Options po;
+    po.measure_memory = false;
+    po.measure_links = false;
+    probe::probe_gpus(pr, po);
+    for (const auto& g : pr.gpus) {
+      if (g.index == devs[0] && g.error.empty()) {
+        if (g.cc_major == 7 && !vision::has_vision_tensors(mf)) return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
@@ -1752,11 +1877,17 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
 std::unique_ptr<serve::Backend> make_gpu_backend(
     const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     const std::map<std::string, std::string>& opt, std::string& notes) {
+  if (should_use_vtq_mod_engine(mf, opt)) {
+    return vtq_mod::make_gpu_backend(mf, mb, opt, notes);
+  }
   return std::make_unique<Mistral5GpuBackend>(mf, mb, opt, notes);
 }
 
 int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                    const std::map<std::string, std::string>& opt) {
+  if (should_use_vtq_mod_engine(mf, opt)) {
+    return vtq_mod::run_cli_kcheck(mf, mb, opt);
+  }
   Mistral5Config c = config_from_opts(opt, 2, 1024, 0);
   Mistral5Engine eng(mf, mb, c);
   std::printf("%s", eng.info().load_report.c_str());
@@ -1765,6 +1896,9 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                 const std::map<std::string, std::string>& opt) {
+  if (should_use_vtq_mod_engine(mf, opt)) {
+    return vtq_mod::run_cli_run(mf, mb, opt);
+  }
   std::vector<std::string> files = has_opt(opt, "prompts") ? split_str(get_opt(opt, "prompts"), ',') : std::vector<std::string>{};
   if (has_opt(opt, "prompts-list")) {
     std::ifstream lf(platform::utf8_path(get_opt(opt, "prompts-list")));
@@ -1989,6 +2123,9 @@ void validate_mistral5_prefill_opts(const std::map<std::string, std::string>& op
 
 int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
                     const std::map<std::string, std::string>& opt) {
+  if (should_use_vtq_mod_engine(mf, opt)) {
+    return vtq_mod::run_cli_prefill(mf, mb, opt);
+  }
   if (!has_opt(opt, "prompts")) {
     fail("usage: vx prefill <mistral5.gguf> --prompts FILE[,FILE..] [--bench N] [--chunk C] [options]");
   }
@@ -2144,6 +2281,18 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   }
   std::printf("prefill: %d failure(s)\n", fails);
   return fails ? 2 : 0;
+}
+
+void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads) {
+  vtq_mod::m5_host_allreduce_f16(bufs, world, n_elems, max_threads);
+}
+
+void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads) {
+  vtq_mod::m5_host_allreduce_f32(bufs, world, n_elems, max_threads);
+}
+
+int run_m5_synthetic_kcheck(int device) {
+  return vtq_mod::run_m5_synthetic_kcheck(device);
 }
 
 }  // namespace vx::mistral5

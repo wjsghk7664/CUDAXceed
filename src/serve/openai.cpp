@@ -21,6 +21,7 @@
 #include "core/error.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
+#include "serve/remote_image.h"
 #include "serve/tokenizer.h"
 #include "spec/lang_guard.h"
 #include "vision/image.h"
@@ -3321,10 +3322,23 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                              "invalid_request_error", "messages");
             }
             std::vector<uint8_t> raw_bytes;
-            try {
-              raw_bytes = vision::decode_image_source(url, c.remote_images);
-            } catch (const std::exception& e) {
-              throw ApiError(400, e.what(), "invalid_request_error", "messages");
+            const bool is_http_url =
+                (url.size() >= 7 &&
+                 (url.compare(0, 7, "http://") == 0 || (url.size() >= 8 && url.compare(0, 8, "https://") == 0)));
+            if (is_http_url && !c.remote_images.allow_private) {
+              std::string rerr;
+              int rstatus = 400;
+              if (!fetch_remote_image_ssrf_safe(url, kDefaultMaxRemoteImageBytes, raw_bytes, rerr, &rstatus,
+                                                c.remote_images.enabled)) {
+                throw ApiError(rstatus, rerr.empty() ? "remote image fetch failed" : rerr,
+                               rstatus >= 500 ? "server_error" : "invalid_request_error", "messages");
+              }
+            } else {
+              try {
+                raw_bytes = vision::decode_image_source(url, c.remote_images);
+              } catch (const std::exception& e) {
+                throw ApiError(400, e.what(), "invalid_request_error", "messages");
+              }
             }
             const size_t img_idx = raw_images.size();
             raw_images.push_back(std::move(raw_bytes));
@@ -3428,7 +3442,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         }
         const int32_t max_v = active_vocab();
         const bool is_g4_vis = gemma4_dialect || (enc->config().vision_arch == vision::VisionArch::Gemma4);
-        int32_t vis_start = -1, vis_end = -1, img_pad = -1;
+        const bool is_m5_vis = !is_g4_vis && (mistral_dialect || (enc->config().vision_arch == vision::VisionArch::Mistral5));
+        int32_t vis_start = -1, vis_end = -1, img_pad = -1, img_break = -1;
         if (is_g4_vis) {
           vis_start = tok.find("<|image>");
           if (vis_start < 0) vis_start = tok.find("<start_of_image>");
@@ -3445,6 +3460,24 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (vis_start < 0 || vis_end < 0 || img_pad < 0 ||
               vis_start >= max_v || vis_end >= max_v || img_pad >= max_v) {
             throw ApiError(400, "model tokenizer does not define Gemma 4 vision special tokens (<|image>/<|image_soft_token|>/<image|>)",
+                           "invalid_request_error", "messages");
+          }
+        } else if (is_m5_vis) {
+          img_pad = tok.find("[IMG]");
+          img_break = tok.find("[IMG_BREAK]");
+          vis_end = tok.find("[IMG_END]");
+          if (img_pad < 0 && enc->config().image_token_id >= 0 && enc->config().image_token_id < max_v)
+            img_pad = enc->config().image_token_id;
+          if (img_break < 0 && enc->config().image_break_token_id >= 0 && enc->config().image_break_token_id < max_v)
+            img_break = enc->config().image_break_token_id;
+          if (vis_end < 0 && enc->config().image_end_token_id >= 0 && enc->config().image_end_token_id < max_v)
+            vis_end = enc->config().image_end_token_id;
+          if (img_pad < 0 && max_v > 10) img_pad = 10;
+          if (img_break < 0 && max_v > 12) img_break = 12;
+          if (vis_end < 0 && max_v > 13) vis_end = 13;
+          if (img_pad < 0 || img_break < 0 || vis_end < 0 ||
+              img_pad >= max_v || img_break >= max_v || vis_end >= max_v) {
+            throw ApiError(400, "model tokenizer does not define Mistral 5 / Pixtral vision special tokens ([IMG]/[IMG_BREAK]/[IMG_END])",
                            "invalid_request_error", "messages");
           }
         } else {
@@ -3505,12 +3538,36 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (img_idx >= enc_spans.size()) {
             throw ApiError(500, "internal vision placeholder index error", "server_error");
           }
-          tokens->push_back(vis_start);
-          vision::VisionSpan sp = enc_spans[img_idx];
-          sp.token_offset = static_cast<int32_t>(tokens->size());
-          tokens->insert(tokens->end(), static_cast<size_t>(sp.n_tokens), img_pad);
-          tokens->push_back(vis_end);
-          if (vision_spans) vision_spans->push_back(std::move(sp));
+          if (is_m5_vis) {
+            // Exact Pixtral / Mistral 5 row-broken token layout:
+            // ([IMG] * mw + [IMG_BREAK]) * (mh - 1) + ([IMG] * mw + [IMG_END])
+            const vision::VisionSpan& base_sp = enc_spans[img_idx];
+            const int merge_sz = std::max(1, base_sp.merge_size);
+            int mh = (base_sp.grid_h > 0 && (base_sp.grid_h % merge_sz) == 0) ? (base_sp.grid_h / merge_sz) : 1;
+            int mw = (mh > 0 && base_sp.n_tokens > 0 && (base_sp.n_tokens % mh) == 0)
+                         ? (base_sp.n_tokens / mh)
+                         : base_sp.n_tokens;
+            if (mw <= 0) {
+              mh = 1;
+              mw = base_sp.n_tokens;
+            }
+            for (int r = 0; r < mh; ++r) {
+              vision::VisionSpan row_sp = base_sp;
+              row_sp.token_offset = static_cast<int32_t>(tokens->size());
+              row_sp.n_tokens = mw;
+              row_sp.embed_offset = r * mw;
+              tokens->insert(tokens->end(), static_cast<size_t>(mw), img_pad);
+              tokens->push_back((r + 1 < mh) ? img_break : vis_end);
+              if (vision_spans) vision_spans->push_back(std::move(row_sp));
+            }
+          } else {
+            tokens->push_back(vis_start);
+            vision::VisionSpan sp = enc_spans[img_idx];
+            sp.token_offset = static_cast<int32_t>(tokens->size());
+            tokens->insert(tokens->end(), static_cast<size_t>(sp.n_tokens), img_pad);
+            tokens->push_back(vis_end);
+            if (vision_spans) vision_spans->push_back(std::move(sp));
+          }
           pos = idx_end + 2;
         }
         const size_t before_bos = tokens->size();

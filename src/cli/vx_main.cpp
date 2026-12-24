@@ -40,8 +40,12 @@
 #if defined(CX_ENABLE_DS41)
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_remote_aux.h"
+#if defined(VX_HAVE_CUDA)
+#include "ds41/ds41_remote_pp.h"
+#endif
 #include "ds41/vxds_format.h"
 #endif
+#include "mistral5/mistral5_remote_aux.h"
 #if defined(CX_ENABLE_DENSE_MODELS)
 #include "dense/cli/axd_cli.h"
 #endif
@@ -700,10 +704,12 @@ int cmd_plan(const Args& a) {
       if (est_hbm > 0.0) in.bw_hbm = est_hbm;
     }
   }
+  std::optional<probe::Result> probed_res;
   int min_cc_major = 8, min_cc_minor = 0;
   std::vector<int> probed_card_devs;
   if (a.has("probe") || !a.has("cards")) {
-    const auto r = run_probe(a);
+    probed_res = run_probe(a);
+    const auto& r = *probed_res;
     std::vector<int> sel_devs;
     if (!a.has("cards")) {
       const std::string st_s = a.get("stages", "");
@@ -814,6 +820,57 @@ int cmd_plan(const Args& a) {
   }
   const auto r = plan::compute(in);
   plan::print(in, r);
+  if (probed_res.has_value() && !a.has("cards")) {
+    std::vector<plan::TopologyCard> tcards;
+    std::vector<int> devs;
+    std::vector<double> solo_h2d;
+    for (size_t k = 0; k < probed_card_devs.size(); ++k) {
+      const auto it = std::find_if(probed_res->gpus.begin(), probed_res->gpus.end(),
+        [&](const auto& g) { return g.index == probed_card_devs[k] && g.error.empty(); });
+      if (it == probed_res->gpus.end()) fail("GPU {} unavailable", probed_card_devs[k]);
+      const auto& g = *it;
+      plan::TopologyCard tc;
+      tc.index = g.index;
+      tc.name = g.name;
+      tc.vram_bytes = in.cards.at(k).vram;
+      tc.pcie_gen = g.pcie_gen;
+      tc.pcie_width = g.pcie_width;
+      tc.pcie_gen_max = g.pcie_gen_max;
+      tc.pcie_width_max = g.pcie_width_max;
+      tc.numa_node = g.numa_node;
+      devs.push_back(g.index);
+      double h2d = 0.0;
+      for (const auto& lm : probed_res->links) {
+        if (lm.gpu == g.index && lm.h2d_gbs > 0.0) { h2d = lm.h2d_gbs; break; }
+      }
+      solo_h2d.push_back(h2d);
+      tcards.push_back(std::move(tc));
+    }
+    bool any_sys = false, any_nv = false, any_acs = false;
+    int nv_pairs = 0;
+    const int ng = static_cast<int>(tcards.size());
+#ifdef VX_HAVE_CUDA
+    if (ng >= 2) {
+      const auto mtopo = probe::probe_multi_topology(devs, probed_res->gpus, solo_h2d);
+      for (size_t i = 0; i < tcards.size() && i < mtopo.has_nvlink.size(); ++i) {
+        tcards[i].has_nvlink = mtopo.has_nvlink[i];
+      }
+      for (const auto& pr_p : mtopo.pairs) {
+        if (pr_p.topo == probe::PairTopo::Sys) any_sys = true;
+        if (pr_p.nvlink_active || pr_p.topo == probe::PairTopo::NvLink) { any_nv = true; ++nv_pairs; }
+        if (pr_p.acs_warning) any_acs = true;
+      }
+    }
+#else
+    (void)devs;
+    (void)solo_h2d;
+#endif
+    const bool full_nv = (ng >= 2) && (nv_pairs >= ng * (ng - 1) / 2);
+    if (!tcards.empty()) {
+      const auto adv = plan::evaluate_topology_advice(in, tcards, any_sys, full_nv, any_nv, any_acs);
+      plan::print_topology_advice(adv);
+    }
+  }
   plan::BranchInputs policy;
   const std::string storage = a.get("storage", "");
   if (storage == "ssd") policy.storage = plan::Storage::Ssd;
@@ -2270,6 +2327,8 @@ void usage() {
       "  vx sim                                         full-system hardware & policy optimality simulator\n"
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--check] [--yes]\n"
       "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
+      "  vx ds41-pp-worker [--bind 0.0.0.0] [--port 29420] [--gpus 0,1,2] [--model <dir>] [--once]\n"
+      "  vx m5-aux-worker <model.gguf> [--listen HOST:PORT] [--gpus 0,1,2] [--once]\n"
       "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
       "  vx arch-matrix [--live] [--json FILE|-]        show compiled Architecture x Model support matrix & live GPU routes\n"
       "  vx version | --version | -V\n");
@@ -2317,6 +2376,110 @@ int cmd_ds41_aux_worker(const Args& a) {
   std::fprintf(stderr, "vx ds41-aux-worker: requires a CUDA build with CX_ENABLE_DS41=ON\n");
   return 1;
 #endif
+}
+
+int cmd_ds41_pp_worker(const Args& a) {
+#if defined(VX_HAVE_CUDA) && defined(CX_ENABLE_DS41)
+  if (a.pos.size() > 1) fail("vx ds41-pp-worker: unexpected positional argument '{}'", a.pos[1]);
+  for (const auto& [k, _] : a.opt) {
+    if (k != "bind" && k != "port" && k != "gpus" && k != "model" && k != "once" && k != "help") {
+      fail("vx ds41-pp-worker: unsupported option '--{}'", k);
+    }
+  }
+  ds41::RemotePpWorkerConfig wcfg;
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx ds41-pp-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx ds41-pp-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("model")) wcfg.model_path = a.get("model");
+  else if (!a.pos.empty()) wcfg.model_path = a.pos[0];
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!ds41::run_remote_pp_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx ds41-pp-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
+#else
+  (void)a;
+  std::fprintf(stderr, "vx ds41-pp-worker: requires a CUDA build with CX_ENABLE_DS41=ON\n");
+  return 1;
+#endif
+}
+
+int cmd_m5_aux_worker(const Args& a) {
+  if (a.pos.empty()) {
+    fail("usage: vx m5-aux-worker <model.gguf> [--listen HOST:PORT] [--bind IP] [--port PORT] [--gpus 0,1,2] [--vram-reserve-mb 384] [--load-threads N] [--once]");
+  }
+  if (a.pos.size() > 1) fail("vx m5-aux-worker: unexpected positional argument '{}'", a.pos[1]);
+  for (const auto& [k, _] : a.opt) {
+    if (k != "listen" && k != "bind" && k != "port" && k != "gpus" && k != "vram-reserve-mb" &&
+        k != "load-threads" && k != "once" && k != "help") {
+      fail("vx m5-aux-worker: unsupported option '--{}'", k);
+    }
+  }
+  mistral5::M5AuxWorkerConfig wcfg;
+  wcfg.model_path = a.pos[0];
+  if (a.has("listen")) {
+    if (!mistral5::parse_m5_remote_aux_spec(a.get("listen"), &wcfg.bind_ip, &wcfg.port, mistral5::kM5RaDefaultPort)) {
+      fail("vx m5-aux-worker: invalid --listen '{}'", a.get("listen"));
+    }
+  }
+  if (a.has("bind")) wcfg.bind_ip = a.get("bind");
+  if (a.has("port")) {
+    const int p = parse_strict_int(a.get("port"), "--port");
+    if (p <= 0 || p > 65535) fail("vx m5-aux-worker: --port {} out of range [1, 65535]", p);
+    wcfg.port = static_cast<uint16_t>(p);
+  }
+  if (a.has("gpus")) {
+    const std::string gs = a.get("gpus");
+    size_t p = 0;
+    while (p < gs.size()) {
+      size_t q = gs.find(',', p);
+      if (q == std::string::npos) q = gs.size();
+      const std::string part = gs.substr(p, q - p);
+      if (!part.empty()) {
+        const int id = parse_strict_int(part, "--gpus");
+        if (id < 0 || id > 64) fail("vx m5-aux-worker: --gpus index {} out of range [0, 64]", id);
+        wcfg.gpu_ids.push_back(id);
+      }
+      p = q + 1;
+    }
+  }
+  if (a.has("vram-reserve-mb")) {
+    const uint64_t mb = parse_strict_u64(a.get("vram-reserve-mb"), "--vram-reserve-mb");
+    if (mb > 65536ULL) fail("vx m5-aux-worker: --vram-reserve-mb {} out of range [0, 65536]", mb);
+    wcfg.vram_reserve_mb = mb;
+  }
+  if (a.has("load-threads")) {
+    const int lt = parse_strict_int(a.get("load-threads"), "--load-threads");
+    if (lt < 0 || lt > 256) fail("vx m5-aux-worker: --load-threads {} out of range [0, 256]", lt);
+    wcfg.load_threads = lt;
+  }
+  wcfg.once = a.has("once");
+  std::string err;
+  if (!mistral5::run_m5_aux_worker(wcfg, &err)) {
+    std::fprintf(stderr, "vx m5-aux-worker: %s\n", err.empty() ? "failed" : err.c_str());
+    return 1;
+  }
+  return 0;
 }
 
 int cmd_env(const Args& a) {
@@ -2560,7 +2723,8 @@ int main(int argc, char** argv) {
   }
   try {
     static const std::set<std::string> known_cmds = {
-        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "arch-matrix", "ds41-aux-worker", "version"
+        "inspect", "probe", "plan", "dequant", "ref", "sim", "env", "arch-matrix",
+        "ds41-aux-worker", "ds41-pp-worker", "m5-aux-worker", "version"
 #if defined(VX_HAVE_CUDA)
         , "split", "run", "gpu-kcheck", "stage-plan", "stage-trial"
 #endif
@@ -2606,6 +2770,8 @@ int main(int argc, char** argv) {
     if (cmd == "env") return cmd_env(a);
     if (cmd == "arch-matrix") return cmd_arch_matrix(a);
     if (cmd == "ds41-aux-worker") return cmd_ds41_aux_worker(a);
+    if (cmd == "ds41-pp-worker") return cmd_ds41_pp_worker(a);
+    if (cmd == "m5-aux-worker") return cmd_m5_aux_worker(a);
 #if defined(VX_HAVE_CUDA)
     if (cmd == "split") {
       const int rc = vx::gpu_command("split", a.pos, a.opt);

@@ -183,7 +183,8 @@ const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
     "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "enable-swap",
-    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "no-vision", "help"};
+    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "no-vision",
+    "no-external-mmproj", "drafter-auto", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -213,7 +214,7 @@ const std::set<std::string> kValueOpts = {
     "keep-alive-timeout-s", "keep-alive-max-count", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold", "vision-max-tokens",
+    "plan-hit-threshold", "vision-max-tokens", "vision-quant", "dflash2-dir",
     "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split"};
 
 std::vector<std::string> all_serve_option_names() {
@@ -435,9 +436,16 @@ void apply_serve_bundle_discovery(Args& a) {
   else if (!a.pos.empty()) a.pos[0] = resolved;
   if (!no_drafter && !a.has("drafter") && !b.drafter_path.empty()) {
     a.opt["drafter"] = path_to_utf8(b.drafter_path);
+    a.opt["drafter-auto"] = "1";
+  }
+  if (!no_drafter && !a.has("dflash2-dir") && !b.dflash_dir.empty()) {
+    a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
   }
   if (!no_vision && !a.has("mmproj") && !b.vision_path.empty()) {
     a.opt["mmproj"] = path_to_utf8(b.vision_path);
+  }
+  if (!no_vision && !a.has("mmproj") && b.vision_external_suppressed) {
+    a.opt["no-external-mmproj"] = "1";
   }
 }
 
@@ -1769,8 +1777,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
 
   std::map<std::string, DiscoveredServeBundle> catalog_map;
   std::vector<HttpModelEntry> http_catalog;
-  for (const auto& md : models_dirs) {
-    auto found = scan_serve_models_dir(md, no_drafter_cli, no_vision_cli);
+  {
+    auto found = scan_serve_models_dirs(models_dirs, no_drafter_cli, no_vision_cli);
     for (auto& b : found) {
       if (catalog_map.count(b.model_id)) continue;
       HttpModelEntry entry;
@@ -4623,7 +4631,7 @@ int cmd_list(const Args& a) {
                      {"format", it.bundle.is_fitq ? "fitq" : (it.bundle.is_ds41_dir ? "ds41" : "gguf")},
                      {"size_bytes", it.bundle.total_bytes},
                      {"shards", it.bundle.shard_count},
-                     {"has_drafter", !it.bundle.drafter_path.empty()},
+                     {"has_drafter", !it.bundle.drafter_path.empty() || !it.bundle.dflash_dir.empty()},
                      {"has_vision", !it.bundle.vision_path.empty()},
                      {"path", path_to_utf8(it.bundle.model_path)}});
     }
@@ -4642,7 +4650,7 @@ int cmd_list(const Args& a) {
                 it.id.c_str(),
                 it.bundle.quant_tag.empty() ? "-" : it.bundle.quant_tag.c_str(),
                 format_serve_bytes(it.bundle.total_bytes).c_str(),
-                it.bundle.drafter_path.empty() ? "no" : "yes",
+                (!it.bundle.drafter_path.empty() || !it.bundle.dflash_dir.empty()) ? "yes" : "no",
                 it.bundle.vision_path.empty() ? "no" : "yes",
                 path_to_utf8(it.bundle.model_path).c_str());
   }

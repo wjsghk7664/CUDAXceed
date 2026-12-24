@@ -7,11 +7,14 @@
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/http_server.h"
+#include "serve/logprobs.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/prefix_disk_cache.h"
+#include "serve/remote_image.h"
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
+#include "serve/think_tracker.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
@@ -6536,9 +6539,22 @@ void test_v040_usability_suite() {
     const fs::path d_fitq = tmp / "muse-fitq";
     fs::create_directories(d_gguf, ec);
     fs::create_directories(d_fitq, ec);
+    auto write_min_gguf = [](const fs::path& p, size_t total_size = 24) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      if (total_size > 24) {
+        std::string pad(total_size - 24, '\0');
+        f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      }
+    };
     {
-      std::ofstream(d_gguf / "qwen-Q4_K_M-00001-of-00002.gguf", std::ios::binary) << std::string(1000, 'Q');
-      std::ofstream(d_gguf / "qwen-Q4_K_M-00002-of-00002.gguf", std::ios::binary) << std::string(1500, 'W');
+      write_min_gguf(d_gguf / "qwen-Q4_K_M-00001-of-00002.gguf", 1000);
+      write_min_gguf(d_gguf / "qwen-Q4_K_M-00002-of-00002.gguf", 1500);
       std::ofstream(d_gguf / "qwen-mtp.vxd", std::ios::binary) << std::string(128, 'M');
       std::ofstream(d_gguf / "qwen-mmproj.gguf", std::ios::binary) << std::string(256, 'V');
       std::ofstream(d_fitq / "muse-FITQ_T3P5.fitq", std::ios::binary) << std::string(2048, 'F');
@@ -6873,26 +6889,39 @@ void test_v040_usability_suite() {
     fs::remove_all(rtmp, ec);
     fs::create_directories(rtmp / "org__demo", ec);
     fs::create_directories(rtmp / "org__multi", ec);
+    auto write_min_gguf = [](const fs::path& p, size_t total_size = 24) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      if (total_size > 24) {
+        std::string pad(total_size - 24, '\0');
+        f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      }
+    };
     {
       // Incomplete split (missing shard 2) must be rejected
-      std::ofstream(rtmp / "broken-00001-of-00002.gguf", std::ios::binary) << "BAD";
+      write_min_gguf(rtmp / "broken-00001-of-00002.gguf");
       // Coexisting (coex, 2) and (coex, 3) split groups
-      std::ofstream(rtmp / "coex-00001-of-00002.gguf", std::ios::binary) << "A1";
-      std::ofstream(rtmp / "coex-00002-of-00002.gguf", std::ios::binary) << "A2";
-      std::ofstream(rtmp / "coex-00001-of-00003.gguf", std::ios::binary) << "B1";
-      std::ofstream(rtmp / "coex-00002-of-00003.gguf", std::ios::binary) << "B2";
-      std::ofstream(rtmp / "coex-00003-of-00003.gguf", std::ios::binary) << "B3";
+      write_min_gguf(rtmp / "coex-00001-of-00002.gguf");
+      write_min_gguf(rtmp / "coex-00002-of-00002.gguf");
+      write_min_gguf(rtmp / "coex-00001-of-00003.gguf");
+      write_min_gguf(rtmp / "coex-00002-of-00003.gguf");
+      write_min_gguf(rtmp / "coex-00003-of-00003.gguf");
       // Single m.gguf + split m.gguf-00001-of-00002.gguf collision
-      std::ofstream(rtmp / "m.gguf", std::ios::binary) << "SINGLE";
-      std::ofstream(rtmp / "m.gguf-00001-of-00002.gguf", std::ios::binary) << "SP1";
-      std::ofstream(rtmp / "m.gguf-00002-of-00002.gguf", std::ios::binary) << "SP2";
+      write_min_gguf(rtmp / "m.gguf");
+      write_min_gguf(rtmp / "m.gguf-00001-of-00002.gguf");
+      write_min_gguf(rtmp / "m.gguf-00002-of-00002.gguf");
       // Repo-slug vs root model conflict
-      std::ofstream(rtmp / "org__demo.gguf", std::ios::binary) << "ROOT_DEMO";
-      std::ofstream(rtmp / "org__demo" / "inner.gguf", std::ios::binary) << "INNER_DEMO";
+      write_min_gguf(rtmp / "org__demo.gguf");
+      write_min_gguf(rtmp / "org__demo" / "inner.gguf");
       // Multi-model subdir
-      std::ofstream(rtmp / "org__multi" / "a.gguf", std::ios::binary) << "MA";
+      write_min_gguf(rtmp / "org__multi" / "a.gguf");
       std::ofstream(rtmp / "org__multi" / "a.gguf.vx_rev", std::ios::binary) << "revA";
-      std::ofstream(rtmp / "org__multi" / "b.gguf", std::ios::binary) << "MB";
+      write_min_gguf(rtmp / "org__multi" / "b.gguf");
     }
 
     check(vx::serve::discover_serve_bundle(rtmp / "broken-00001-of-00002.gguf").model_path.empty(),
@@ -7019,7 +7048,16 @@ void test_v040_usability_suite() {
     fs::remove_all(p0tmp, ec);
     fs::create_directories(cache_d, ec);
     fs::create_directories(outside_d, ec);
-    { std::ofstream(outside_d / "secret.gguf", std::ios::binary) << "KEEP"; }
+    auto write_min_gguf = [](const fs::path& p) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+    };
+    write_min_gguf(outside_d / "secret.gguf");
     const fs::path link_repo = cache_d / "ext__repo";
     bool link_ok = false;
 #if defined(_WIN32)
@@ -7044,12 +7082,12 @@ void test_v040_usability_suite() {
     }
 
     fs::create_directories(cache_d / "b__repo", ec);
-    { std::ofstream(cache_d / "b__repo" / "m.gguf", std::ios::binary) << "B"; }
+    write_min_gguf(cache_d / "b__repo" / "m.gguf");
     const auto s1 = vx::serve::scan_serve_models_dir(cache_d);
     check(s1.size() == 1 && s1[0].model_id == "b__repo/m",
           "AXD P0-2(serve): lone subdir model gets stable ID 'b__repo/m'");
     fs::create_directories(cache_d / "a__repo", ec);
-    { std::ofstream(cache_d / "a__repo" / "m.gguf", std::ios::binary) << "A"; }
+    write_min_gguf(cache_d / "a__repo" / "m.gguf");
     const auto s2 = vx::serve::scan_serve_models_dir(cache_d);
     check(s2.size() == 2 &&
               std::any_of(s2.begin(), s2.end(), [](const auto& b) { return b.model_id == "a__repo/m"; }) &&
@@ -7059,7 +7097,7 @@ void test_v040_usability_suite() {
     check(!vx::serve::remove_cached_serve_model("m", rid, rerr, cache_d) &&
               rerr.find("ambiguous") != std::string::npos,
           "AXD P0-2(serve): bare rm 'm' refuses when ambiguous across subdirs");
-    { std::ofstream(cache_d / "m.gguf", std::ios::binary) << "ROOT"; }
+    write_min_gguf(cache_d / "m.gguf");
     check(vx::serve::remove_cached_serve_model("m", rid, rerr, cache_d) && rid == "m" &&
               !fs::exists(cache_d / "m.gguf", ec) &&
               fs::exists(cache_d / "a__repo" / "m.gguf", ec) &&
@@ -7529,6 +7567,73 @@ void test_v040_usability_suite() {
   }
 }
 
+void test_v100_wave2_serve_convergence() {
+  // 1. PR #58 logprobs.h token_logprob exactness, tie-break, and floor clamping
+  {
+    const float logits[4] = {1.0f, 3.0f, 3.0f, -1e9f};
+    const auto lp = vx::serve::token_logprob(logits, 4, 1, 3);
+    check(lp.token == 1, "logprobs: chosen token id preserved");
+    check(lp.top.size() == 3, "logprobs: top_k returns 3 entries");
+    check(lp.top[0].first == 1 && lp.top[1].first == 2 && lp.top[2].first == 0,
+          "logprobs: descending logit order with lowest-id tie-break");
+    check(std::fabs(lp.logprob - lp.top[0].second) < 1e-6f, "logprobs: chosen matches top[0]");
+    check(lp.logprob < 0.0f && lp.logprob > -1.0f, "logprobs: finite negative log-probability");
+    const auto lp_empty = vx::serve::token_logprob(nullptr, 0, 0, 5);
+    check(lp_empty.logprob == vx::serve::kLogprobFloor && lp_empty.top.empty(),
+          "logprobs: null/empty returns kLogprobFloor");
+  }
+  // 2. remote_image.h strict SSRF validation (loopback, metadata, userinfo, file://, disabled)
+  {
+    std::vector<uint8_t> out_img;
+    std::string img_err;
+    int http_st = 0;
+    check(!vx::serve::fetch_remote_image_ssrf_safe("file:///etc/passwd", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks file:// scheme");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://user:pass@8.8.8.8/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks credentialed URL");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://127.0.0.1:8080/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks IPv4 loopback");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://169.254.169.254/latest/meta-data", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks cloud metadata link-local");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://[::1]/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks IPv6 loopback");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("https://8.8.8.8/a.png", 1024, out_img, img_err, &http_st, false) && http_st == 400,
+          "remote_image: respects allow_remote=false");
+  }
+  // 3. think_tracker.h fenced code block & mid-think guard
+  {
+    vx::serve::ThinkFenceTracker tt;
+    tt.reset(/*in_reasoning=*/false, /*enable_tool_tracking=*/false, /*mistral_dialect=*/false);
+    check(tt.can_reenter_after(), "think_tracker: clean state allows think entry");
+    tt.feed_content("```python\nprint('<think>')\n");
+    check(!tt.can_reenter_after(), "think_tracker: inside fenced code block suppresses think re-entry");
+    tt.feed_content("```\n");
+    check(tt.can_reenter_after(), "think_tracker: closing fence restores think re-entry");
+  }
+  // 4. Hardened multi-root scan_serve_models_dirs deterministic disambiguation
+  {
+    const auto root = std::filesystem::temp_directory_path() / "vx_wave2_multiroot_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto d1 = root / "alpha";
+    const auto d2 = root / "beta";
+    std::filesystem::create_directories(d1, ec);
+    std::filesystem::create_directories(d2, ec);
+    // Write minimal valid GGUF magic headers in both roots with colliding filename
+    auto write_min_gguf = [](const std::filesystem::path& p) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t hdr[6] = {0x46554747u, 3u, 0u, 0u, 0u, 0u};
+      f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    };
+    write_min_gguf(d1 / "dup-q4.gguf");
+    write_min_gguf(d2 / "dup-q4.gguf");
+    const auto found = vx::serve::scan_serve_models_dirs({d1, d2}, true, true);
+    check(found.size() == 2, "bundle_discovery: multi-root scan retains both colliding bundles");
+    check(found[0].model_id != found[1].model_id, "bundle_discovery: colliding IDs across roots are deterministically disambiguated");
+    std::filesystem::remove_all(root, ec);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -7564,6 +7669,7 @@ int main() {
     test_v080_production_completeness();
     test_v080_codex_r1_regressions();
     test_v040_usability_suite();
+    test_v100_wave2_serve_convergence();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

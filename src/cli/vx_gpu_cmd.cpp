@@ -618,9 +618,11 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     const int f_q = gpu::kernel_check(mf, mb, dev, rows, has(o, "timing"));
     const int f_m5 = mistral5::run_synthetic_kcheck(dev);
     std::printf("mistral5 synthetic kernel check: %d failure(s)\n", f_m5);
+    const int f_m5_col = mistral5::run_m5_synthetic_kcheck(dev);
+    std::printf("mistral5 vtq_mod synthetic collective check: %d failure(s)\n", f_m5_col);
     const int f_g4 = gemma4::run_synthetic_kcheck(dev);
     std::printf("gemma4 synthetic kernel check: %d failure(s)\n", f_g4);
-    return (f_q == 0 && f_m5 == 0 && f_g4 == 0) ? 0 : 2;
+    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
