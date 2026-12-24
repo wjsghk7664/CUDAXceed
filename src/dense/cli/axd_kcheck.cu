@@ -25,6 +25,7 @@
 #include "kern/gpu_tp2_collective.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "model/engram_adapter.h"
 #include "plan/dense_planner.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
@@ -33,6 +34,7 @@
 #include "quant/vtq_encoder_sm70.h"
 #include "ref/dense_ref.h"
 #include "spec/batch_scheduler.h"
+#include "spec/dflash_drafter.h"
 #include "spec/speculative.h"
 
 namespace axd::cli {
@@ -1139,34 +1141,40 @@ int run_gpu_kcheck(int device) {
       vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
           dw_am, dsr_am, nullptr, 1, dx_am, dxs_am, dxu_am, nullptr,
           R_am, V_am, K_am, V_am, false, false, false, dy_am, nullptr, nullptr);
+      const bool sm80_ok_am = vx::gpu::device_arch_traits(device).cc >= 80;
       const bool ran_imma_am = vx::dense_fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
           dw_am, dsr_am, dx_am, dxs_am, dxu_am, R_am, V_am, 0, K_am,
           dblk_v, dblk_i, dmax_v, darg_am, nullptr);
       (void)cudaDeviceSynchronize();
 
-      std::vector<float> hy_am(static_cast<size_t>(R_am) * V_am);
-      std::vector<int32_t> harg_am(static_cast<size_t>(R_am));
-      std::vector<float> hmax_am(static_cast<size_t>(R_am));
-      (void)cudaMemcpy(hy_am.data(), dy_am, hy_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
-      (void)cudaMemcpy(harg_am.data(), darg_am, harg_am.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-      (void)cudaMemcpy(hmax_am.data(), dmax_v, hmax_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      if (!sm80_ok_am && !ran_imma_am) {
+        std::printf(" [SKIP] FITQ 1.0 Batched Plain8 IMMA Fused LM-Argmax (requires sm_80+; cc=%d uses fallback)\n",
+                    vx::gpu::device_arch_traits(device).cc);
+      } else {
+        std::vector<float> hy_am(static_cast<size_t>(R_am) * V_am);
+        std::vector<int32_t> harg_am(static_cast<size_t>(R_am));
+        std::vector<float> hmax_am(static_cast<size_t>(R_am));
+        (void)cudaMemcpy(hy_am.data(), dy_am, hy_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(harg_am.data(), darg_am, harg_am.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hmax_am.data(), dmax_v, hmax_am.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
-      int am_mm = 0;
-      float am_vdiff = 0.0f;
-      for (int r = 0; r < R_am; ++r) {
-        int32_t best_id = 0;
-        float best_v = -1e38f;
-        for (int v = 0; v < V_am; ++v) {
-          const float val = hy_am[static_cast<size_t>(r) * V_am + v];
-          if (val > best_v) { best_v = val; best_id = v; }
+        int am_mm = 0;
+        float am_vdiff = 0.0f;
+        for (int r = 0; r < R_am; ++r) {
+          int32_t best_id = 0;
+          float best_v = -1e38f;
+          for (int v = 0; v < V_am; ++v) {
+            const float val = hy_am[static_cast<size_t>(r) * V_am + v];
+            if (val > best_v) { best_v = val; best_id = v; }
+          }
+          if (harg_am[static_cast<size_t>(r)] != best_id) ++am_mm;
+          am_vdiff = std::max(am_vdiff, std::fabs(hmax_am[static_cast<size_t>(r)] - best_v));
         }
-        if (harg_am[static_cast<size_t>(r)] != best_id) ++am_mm;
-        am_vdiff = std::max(am_vdiff, std::fabs(hmax_am[static_cast<size_t>(r)] - best_v));
+        const bool ok_imma_am = ran_imma_am && (am_mm == 0) && (am_vdiff == 0.0f);
+        if (!ok_imma_am) ++failures;
+        std::printf(" [%s] FITQ 1.0 Batched Plain8 IMMA Fused LM-Argmax (R=%d, V=%d, K=%d): id_mm=%d/%d, val_diff=%.1e\n",
+                    ok_imma_am ? "PASS" : "FAIL", R_am, V_am, K_am, am_mm, R_am, am_vdiff);
       }
-      const bool ok_imma_am = ran_imma_am && (am_mm == 0) && (am_vdiff == 0.0f);
-      if (!ok_imma_am) ++failures;
-      std::printf(" [%s] FITQ 1.0 Batched Plain8 IMMA Fused LM-Argmax (R=%d, V=%d, K=%d): id_mm=%d/%d, val_diff=%.1e\n",
-                  ok_imma_am ? "PASS" : "FAIL", R_am, V_am, K_am, am_mm, R_am, am_vdiff);
 
       (void)cudaFree(dw_am); (void)cudaFree(dsr_am); (void)cudaFree(dx_am);
       (void)cudaFree(dxs_am); (void)cudaFree(dxu_am); (void)cudaFree(dy_am);
@@ -4470,9 +4478,14 @@ int run_gpu_kcheck(int device) {
       cudaMemcpy(dxs, h_xsc.data(), R_max * 4, cudaMemcpyHostToDevice);
       cudaMemcpy(dxsm, h_xsm.data(), R_max * 4, cudaMemcpyHostToDevice);
 
+      const bool sm80_ok_9g = vx::gpu::device_arch_traits(device).cc >= 80;
       for (int R : {8, 16, 32}) {
         const bool ok_f = vx::dense_fitq1::launch_m5_fitq1_plain8_imma_lm_argmax(
             du8, dsr, dxi, dxs, dxsm, R, V, 0, K, dblk_v, dblk_i, dmax_v, darg_f, nullptr);
+        if (!sm80_ok_9g && !ok_f) {
+          std::printf(" [SKIP] FITQ1 Persistent IMMA Fused LM-Argmax (Gemma4 K=%d, V=%d, R=%2d; requires sm_80+)\n", K, V, R);
+          continue;
+        }
         vx::dense_fitq1::launch_m5_fitq1_plain8_linear(
             du8, dsr, nullptr, 1, dxi, dxs, dxsm, nullptr, R, V, K, V, false, false, false, dlogits, nullptr, nullptr);
         kern::gpu::launch_logit_softcap_and_argmax(nullptr, dlogits, R, V, 0.0f, darg_r, 1.0f, false, dpv, dpi);
@@ -5743,7 +5756,238 @@ int run_gpu_kcheck(int device) {
       }
       kern::gpu::release_fitq_sp_scratch(nullptr);
     }
+
+    // ---- Suite 14: Post-Hoc Conditional Memory Engram Adapter Fused CUDA Kernel Parity (Muse-30B D=6656, C=1536) ----
+    {
+      const int eM = 7;
+      const int eD = 6656;
+      const int eC = 1536;
+      const float eAlpha = 0.2f;
+      std::mt19937 eng_rng(260829327u);
+      std::normal_distribution<float> nd(0.0f, 0.25f);
+      std::vector<float> h_u(static_cast<size_t>(eM) * eD);
+      std::vector<float> h_c(static_cast<size_t>(eM) * eC);
+      std::vector<uint8_t> h_act = {1u, 0u, 1u, 1u, 0u, 1u, 0u};
+      std::vector<__half> h_wp(static_cast<size_t>(eD) * eC);
+      std::vector<float> h_wm(static_cast<size_t>(eC));
+      std::vector<float> h_wu(static_cast<size_t>(eD));
+      for (auto& v : h_u) v = nd(eng_rng);
+      for (auto& v : h_c) v = nd(eng_rng);
+      for (int m = 0; m < eM; ++m) {
+        if (h_act[static_cast<size_t>(m)] == 0u) {
+          std::fill(h_c.begin() + static_cast<size_t>(m) * eC, h_c.begin() + static_cast<size_t>(m + 1) * eC, 0.0f);
+        }
+      }
+      for (auto& v : h_wp) v = __float2half(nd(eng_rng) * 0.2f);
+      for (auto& v : h_wm) v = nd(eng_rng) * 0.1f;
+      for (auto& v : h_wu) v = nd(eng_rng) * 0.1f;
+
+      std::vector<float> h_ref = h_u;
+      const double inv_sqrt_d = 1.0 / std::sqrt(static_cast<double>(eD));
+      for (int m = 0; m < eM; ++m) {
+        if (h_act[static_cast<size_t>(m)] == 0u) continue;
+        std::vector<double> mem_m(static_cast<size_t>(eD), 0.0);
+        for (int d = 0; d < eD; ++d) {
+          double acc = 0.0;
+          for (int k = 0; k < eC; ++k) {
+            acc += static_cast<double>(h_c[static_cast<size_t>(m) * eC + k]) *
+                   static_cast<double>(__half2float(h_wp[static_cast<size_t>(d) * eC + k]));
+          }
+          mem_m[static_cast<size_t>(d)] = acc;
+        }
+        double s_cm = 0.0;
+        for (int k = 0; k < eC; ++k) s_cm += static_cast<double>(h_c[static_cast<size_t>(m) * eC + k]) * h_wm[k];
+        double s_dot = 0.0;
+        for (int d = 0; d < eD; ++d) {
+          s_dot += static_cast<double>(h_u[static_cast<size_t>(m) * eD + d]) * h_wu[d] * mem_m[static_cast<size_t>(d)];
+        }
+        const double z = s_cm + s_dot * inv_sqrt_d;
+        const double g = 1.0 / (1.0 + std::exp(-z));
+        const double sc = static_cast<double>(eAlpha) * g;
+        for (int d = 0; d < eD; ++d) {
+          h_ref[static_cast<size_t>(m) * eD + d] =
+              static_cast<float>(static_cast<double>(h_u[static_cast<size_t>(m) * eD + d]) + sc * mem_m[static_cast<size_t>(d)]);
+        }
+      }
+
+      float *d_eu = nullptr, *d_ec = nullptr, *d_emem = nullptr, *d_ewm = nullptr, *d_ewu = nullptr;
+      uint8_t* d_eact = nullptr;
+      __half* d_ewp = nullptr;
+      (void)cudaMalloc(&d_eu, h_u.size() * sizeof(float));
+      (void)cudaMalloc(&d_ec, h_c.size() * sizeof(float));
+      (void)cudaMalloc(&d_eact, h_act.size() * sizeof(uint8_t));
+      (void)cudaMalloc(&d_ewp, h_wp.size() * sizeof(__half));
+      (void)cudaMalloc(&d_ewm, h_wm.size() * sizeof(float));
+      (void)cudaMalloc(&d_ewu, h_wu.size() * sizeof(float));
+      (void)cudaMalloc(&d_emem, h_u.size() * sizeof(float));
+      (void)cudaMemcpy(d_eu, h_u.data(), h_u.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_ec, h_c.data(), h_c.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_eact, h_act.data(), h_act.size() * sizeof(uint8_t), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_ewp, h_wp.data(), h_wp.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_ewm, h_wm.data(), h_wm.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_ewu, h_wu.data(), h_wu.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+      kern::gpu::launch_engram_adapter_inject(
+          nullptr, d_eu, eD, d_ec, d_eact, d_ewp, d_ewm, d_ewu, d_emem, eM, eD, eC, eAlpha);
+      (void)cudaDeviceSynchronize();
+      std::vector<float> h_out(h_u.size());
+      (void)cudaMemcpy(h_out.data(), d_eu, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+      float max_act_diff = 0.0f;
+      float max_ood_diff = 0.0f;
+      for (int m = 0; m < eM; ++m) {
+        for (int d = 0; d < eD; ++d) {
+          const size_t idx = static_cast<size_t>(m) * eD + d;
+          const float diff = std::fabs(h_out[idx] - h_ref[idx]);
+          if (h_act[static_cast<size_t>(m)] != 0u) max_act_diff = std::max(max_act_diff, diff);
+          else max_ood_diff = std::max(max_ood_diff, diff);
+        }
+      }
+      const bool ok_eg = (max_act_diff < 5e-5f) && (max_ood_diff == 0.0f);
+      if (!ok_eg) ++failures;
+      std::printf(" [%s] Fused Engram Adapter Kernel (M=%d, D=%d, C=%d): act_max_diff=%.2e, ood_zero_diff=%.1e\n",
+                  ok_eg ? "PASS" : "FAIL", eM, eD, eC, max_act_diff, max_ood_diff);
+      (void)cudaFree(d_eu); (void)cudaFree(d_ec); (void)cudaFree(d_eact);
+      (void)cudaFree(d_ewp); (void)cudaFree(d_ewm); (void)cudaFree(d_ewu); (void)cudaFree(d_emem);
+    }
+
+    // ---- Suite 14b: End-to-End HybridDenseEngine Engram Adapter (1-GPU & TP=2: OOD 0-KL + Prefill/Decode/Tree Parity) ----
+    {
+      const auto rw_eg = ref::make_synthetic_muse_glimmer_fitq(
+          4, 512, 1024, 256, static_cast<uint32_t>(vx::GgmlType::VTQ_T4), 16, true);
+      const int V = rw_eg.spec.n_vocab;
+      const int D = rw_eg.spec.n_embd;
+
+      auto ad = std::make_shared<model::EngramAdapter>();
+      ad->hidden_size = D;
+      ad->table_size = 197;
+      ad->per_hash_dim = 8;
+      ad->num_hashes = 4;
+      ad->alpha = 0.25f;
+      ad->hash_mode = 1u;
+      ad->ngram_orders = {2, 3};
+      ad->prev_ngram_orders = {3};
+      ad->inject_layers = {1, 3};
+      ad->num_groups = 3;
+      ad->num_tables = 12;
+      ad->concat_dim = 96;
+      ad->occ_row_bytes = (ad->table_size + 7) / 8;
+      ad->max_history_need = 3;
+      ad->occ_bits.assign(static_cast<size_t>(ad->num_tables) * static_cast<size_t>(ad->occ_row_bytes), 0u);
+      ad->tables_fp16.resize(static_cast<size_t>(ad->num_tables) * static_cast<size_t>(ad->table_size) *
+                             static_cast<size_t>(ad->per_hash_dim));
+      std::mt19937 eg_rng(20261223u);
+      std::normal_distribution<float> eg_nd(0.0f, 0.5f);
+      for (auto& h : ad->tables_fp16) {
+        const __half hv = __float2half(eg_nd(eg_rng));
+        std::memcpy(&h, &hv, sizeof(uint16_t));
+      }
+      for (int l : ad->inject_layers) {
+        model::EngramLayerWeights lw;
+        lw.layer = l;
+        lw.w_proj_fp16.resize(static_cast<size_t>(D) * static_cast<size_t>(ad->concat_dim));
+        for (auto& h : lw.w_proj_fp16) {
+          const __half hv = __float2half(eg_nd(eg_rng) * 0.5f);
+          std::memcpy(&h, &hv, sizeof(uint16_t));
+        }
+        lw.w_m_f32.resize(static_cast<size_t>(ad->concat_dim));
+        for (auto& v : lw.w_m_f32) v = eg_nd(eg_rng);
+        lw.w_u_f32.resize(static_cast<size_t>(D));
+        for (auto& v : lw.w_u_f32) v = eg_nd(eg_rng);
+        ad->layers.push_back(std::move(lw));
+      }
+
+      const std::vector<int32_t> id_toks = {11, 22, 33, 44, 55, 66, 77, 88};
+      const std::vector<int32_t> ood_toks = {101, 102, 103, 104, 105, 106};
+      auto mark_b = [&](int ti, int32_t b) {
+        ad->occ_bits[static_cast<size_t>(ti) * static_cast<size_t>(ad->occ_row_bytes) + static_cast<size_t>(b >> 3)] |=
+            static_cast<uint8_t>(1u << (b & 7));
+      };
+      for (size_t t = 1; t < id_toks.size(); ++t) {
+        int32_t rev2[2] = {id_toks[t], id_toks[t - 1]};
+        for (int h = 0; h < ad->num_hashes; ++h) mark_b(h, ad->hash_ngram(rev2, 2, h, false));
+        if (t >= 2) {
+          int32_t rev3[3] = {id_toks[t], id_toks[t - 1], id_toks[t - 2]};
+          for (int h = 0; h < ad->num_hashes; ++h) mark_b(4 + h, ad->hash_ngram(rev3, 3, h, false));
+        }
+        if (t >= 3) {
+          int32_t prev3[3] = {id_toks[t - 1], id_toks[t - 2], id_toks[t - 3]};
+          for (int h = 0; h < ad->num_hashes; ++h) mark_b(8 + h, ad->hash_ngram(prev3, 3, h, true));
+        }
+      }
+
+      plan::HardwareEnvelope hw1 = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po1;
+      po1.max_context = 128;
+      po1.kv_fp8_or_q8 = false;
+      po1.drafter_vram_bytes = 0;
+      const auto sp1 = plan::build_split_plan(rw_eg.spec, hw1, po1);
+      engine::EngineConfig c_base;
+      c_base.device = device;
+      c_base.max_context = 128;
+      c_base.exact_fp32_fitq = true;
+      engine::EngineConfig c_eg = c_base;
+      c_eg.engram_adapter = ad;
+
+      engine::HybridDenseEngine eng_base(rw_eg, sp1, c_base);
+      engine::HybridDenseEngine eng_eg(rw_eg, sp1, c_eg);
+
+      std::vector<float> l_base(static_cast<size_t>(V)), l_eg(static_cast<size_t>(V));
+      (void)eng_base.prefill(ood_toks, l_base.data());
+      (void)eng_eg.prefill(ood_toks, l_eg.data());
+      const double ood_kl = kl_divergence_logits(l_base.data(), l_eg.data(), V);
+
+      eng_base.reset_kv();
+      eng_eg.reset_kv();
+      std::vector<float> id_base(static_cast<size_t>(V)), id_pf(static_cast<size_t>(V)), id_dec(static_cast<size_t>(V));
+      (void)eng_base.prefill(id_toks, id_base.data());
+      (void)eng_eg.prefill(id_toks, id_pf.data());
+      const double id_shift_kl = kl_divergence_logits(id_base.data(), id_pf.data(), V);
+
+      eng_eg.reset_kv();
+      for (int32_t tk : id_toks) (void)eng_eg.decode_one(tk, id_dec.data());
+      const double pf_vs_dec_kl = kl_divergence_logits(id_pf.data(), id_dec.data(), V);
+
+      eng_eg.reset_kv();
+      (void)eng_eg.prefill(std::span<const int32_t>(id_toks.data(), 5), nullptr);
+      engine::TreeWindow tw;
+      tw.tokens = {id_toks[5], id_toks[6], id_toks[7]};
+      tw.parent = {-1, 0, 1};
+      std::vector<float> tree_l(3u * static_cast<size_t>(V));
+      eng_eg.evaluate_tree(tw, nullptr, tree_l.data(), nullptr);
+      const double pf_vs_tree_kl = kl_divergence_logits(id_pf.data(), tree_l.data() + 2u * static_cast<size_t>(V), V);
+
+      double tp_kl = 0.0;
+      int dev_cnt = 0;
+      const bool run_tp2 = (device == 0) && (cudaGetDeviceCount(&dev_cnt) == cudaSuccess) && (dev_cnt >= 2);
+      if (run_tp2) {
+        plan::PlanOptions po2 = po1;
+        po2.devices = {0, 1};
+        po2.parallel_pref = plan::ParallelPref::TensorParallel;
+        po2.tp_world = 2;
+        const auto sp2 = plan::build_split_plan(rw_eg.spec, hw1, po2);
+        engine::EngineConfig c_tp = c_eg;
+        c_tp.devices = {0, 1};
+        c_tp.parallel_pref = plan::ParallelPref::TensorParallel;
+        engine::HybridDenseEngine eng_tp(rw_eg, sp2, c_tp);
+        std::vector<float> tp_pf(static_cast<size_t>(V)), tp_dec(static_cast<size_t>(V));
+        (void)eng_tp.prefill(id_toks, tp_pf.data());
+        tp_kl = kl_divergence_logits(id_pf.data(), tp_pf.data(), V);
+        eng_tp.reset_kv();
+        for (int32_t tk : id_toks) (void)eng_tp.decode_one(tk, tp_dec.data());
+        tp_kl = std::max(tp_kl, kl_divergence_logits(id_pf.data(), tp_dec.data(), V));
+      }
+
+      const bool ok_e2e = (ood_kl < 1e-12) && (id_shift_kl > 1e-5) &&
+                          (pf_vs_dec_kl < 1e-6) && (pf_vs_tree_kl < 1e-6) && (tp_kl < 1e-5);
+      if (!ok_e2e) ++failures;
+      std::printf(
+          " [%s] End-to-End Engram Adapter (1-GPU & TP=%d): ood_KL=%.1e | id_shift_KL=%.2e | pf_vs_dec=%.1e | pf_vs_tree=%.1e | tp_KL=%.1e\n",
+          ok_e2e ? "PASS" : "FAIL", run_tp2 ? 2 : 1, ood_kl, id_shift_kl, pf_vs_dec_kl, pf_vs_tree_kl, tp_kl);
+    }
   }
+
+  failures += axd::spec::run_dflash_svd_and_ddtree_kcheck(device);
 
   std::printf("================================================================================\n");
   std::printf(" kcheck summary: %d failure(s)\n", failures);

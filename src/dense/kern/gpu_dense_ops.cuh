@@ -11215,4 +11215,154 @@ inline bool launch_flash_decode_split(
   return true;
 }
 
+// ---- Post-Hoc Conditional Memory Engram Adapter Kernels (`arXiv:2608.29327`) ----
+// Fused Stage A: `mem[m, d] = sum_{k=0}^{C-1} c[m, k] * W_proj_f16[d, k]` for active tokens (4-token CTA tile).
+// Tokens with `active[m] == 0` (OOD English/Code) take an instant CTA early-exit with zero HBM traffic.
+static __global__ void __launch_bounds__(256) k_engram_proj_f16_f32(
+    const float* __restrict__ c,
+    const uint8_t* __restrict__ active,
+    const __half* __restrict__ w_proj,
+    int M, int D, int C,
+    float* __restrict__ mem) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int d = static_cast<int>(blockIdx.x) * 8 + warp;
+  const int m_base = static_cast<int>(blockIdx.y) * 4;
+  if (d >= D || m_base >= M) return;
+
+  const int tm_cnt = (M - m_base < 4) ? (M - m_base) : 4;
+  uint32_t act_mask = 0u;
+  for (int tm = 0; tm < tm_cnt; ++tm) {
+    if (!active || active[m_base + tm] != 0u) act_mask |= (1u << tm);
+  }
+  if (act_mask == 0u) return;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const __half* wd = w_proj + static_cast<size_t>(d) * C;
+  if ((C & 1) == 0) {
+    const int c2_len = C >> 1;
+    const __half2* wd2 = reinterpret_cast<const __half2*>(wd);
+    const float2* c2_0 = (act_mask & 1u) ? reinterpret_cast<const float2*>(c + static_cast<size_t>(m_base + 0) * C) : nullptr;
+    const float2* c2_1 = (act_mask & 2u) ? reinterpret_cast<const float2*>(c + static_cast<size_t>(m_base + 1) * C) : nullptr;
+    const float2* c2_2 = (act_mask & 4u) ? reinterpret_cast<const float2*>(c + static_cast<size_t>(m_base + 2) * C) : nullptr;
+    const float2* c2_3 = (act_mask & 8u) ? reinterpret_cast<const float2*>(c + static_cast<size_t>(m_base + 3) * C) : nullptr;
+    for (int k2 = lane; k2 < c2_len; k2 += 32) {
+      const float2 wv = __half22float2(__ldg(&wd2[k2]));
+      if (c2_0) {
+        const float2 cv = c2_0[k2];
+        acc[0] = __fmaf_rn(cv.x, wv.x, acc[0]);
+        acc[0] = __fmaf_rn(cv.y, wv.y, acc[0]);
+      }
+      if (c2_1) {
+        const float2 cv = c2_1[k2];
+        acc[1] = __fmaf_rn(cv.x, wv.x, acc[1]);
+        acc[1] = __fmaf_rn(cv.y, wv.y, acc[1]);
+      }
+      if (c2_2) {
+        const float2 cv = c2_2[k2];
+        acc[2] = __fmaf_rn(cv.x, wv.x, acc[2]);
+        acc[2] = __fmaf_rn(cv.y, wv.y, acc[2]);
+      }
+      if (c2_3) {
+        const float2 cv = c2_3[k2];
+        acc[3] = __fmaf_rn(cv.x, wv.x, acc[3]);
+        acc[3] = __fmaf_rn(cv.y, wv.y, acc[3]);
+      }
+    }
+  } else {
+    for (int k = lane; k < C; k += 32) {
+      const float wv = __half2float(__ldg(&wd[k]));
+      for (int tm = 0; tm < tm_cnt; ++tm) {
+        if (act_mask & (1u << tm)) {
+          acc[tm] = __fmaf_rn(c[static_cast<size_t>(m_base + tm) * C + k], wv, acc[tm]);
+        }
+      }
+    }
+  }
+
+  for (int tm = 0; tm < tm_cnt; ++tm) {
+    if (act_mask & (1u << tm)) {
+      const float sum = warp_reduce_sum(acc[tm]);
+      if (lane == 0) mem[static_cast<size_t>(m_base + tm) * D + d] = sum;
+    }
+  }
+}
+
+// Fused Stage B: Per-token scalar gate + in-place residual injection:
+//   g = sigmoid( <c, w_m> + <(u * w_u), mem> / sqrt(D) )
+//   u += (alpha * g) * mem
+static __global__ void __launch_bounds__(256) k_engram_gate_res_add(
+    float* __restrict__ u, int ldu,
+    const float* __restrict__ c,
+    const uint8_t* __restrict__ active,
+    const float* __restrict__ mem,
+    const float* __restrict__ w_m,
+    const float* __restrict__ w_u,
+    int M, int D, int C, float alpha) {
+  const int m = static_cast<int>(blockIdx.x);
+  if (m >= M || (active && active[m] == 0u)) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const float* cm = c + static_cast<size_t>(m) * C;
+  const float* mm = mem + static_cast<size_t>(m) * D;
+  float* um = u + static_cast<size_t>(m) * ldu;
+
+  float s_cm = 0.0f;
+  for (int k = tid; k < C; k += 256) {
+    s_cm = __fmaf_rn(cm[k], w_m[k], s_cm);
+  }
+  float s_dot = 0.0f;
+  for (int d = tid; d < D; d += 256) {
+    s_dot = __fmaf_rn(um[d] * w_u[d], mm[d], s_dot);
+  }
+
+  s_cm = warp_reduce_sum(s_cm);
+  s_dot = warp_reduce_sum(s_dot);
+  __shared__ float sh_cm[8];
+  __shared__ float sh_dot[8];
+  if (lane == 0) {
+    sh_cm[warp] = s_cm;
+    sh_dot[warp] = s_dot;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    float t_cm = (lane < 8) ? sh_cm[lane] : 0.0f;
+    float t_dot = (lane < 8) ? sh_dot[lane] : 0.0f;
+    t_cm = warp_reduce_sum(t_cm);
+    t_dot = warp_reduce_sum(t_dot);
+    if (lane == 0) {
+      const float z = t_cm + t_dot * rsqrtf(static_cast<float>(D));
+      const float g = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+      sh_cm[0] = alpha * g;
+    }
+  }
+  __syncthreads();
+
+  const float scale = sh_cm[0];
+  for (int d = tid; d < D; d += 256) {
+    um[d] = __fmaf_rn(scale, mm[d], um[d]);
+  }
+}
+
+inline void launch_engram_adapter_inject(
+    cudaStream_t stream,
+    float* d_u, int ldu,
+    const float* d_c,
+    const uint8_t* d_active,
+    const __half* d_w_proj_f16,
+    const float* d_w_m,
+    const float* d_w_u,
+    float* d_mem_tmp,
+    int M, int D, int C, float alpha) {
+  if (M <= 0 || D <= 0 || C <= 0 || alpha == 0.0f) return;
+  const dim3 gp(static_cast<unsigned>((D + 7) / 8), static_cast<unsigned>((M + 3) / 4));
+  k_engram_proj_f16_f32<<<gp, 256, 0, stream>>>(d_c, d_active, d_w_proj_f16, M, D, C, d_mem_tmp);
+  k_engram_gate_res_add<<<static_cast<unsigned>(M), 256, 0, stream>>>(
+      d_u, ldu, d_c, d_active, d_mem_tmp, d_w_m, d_w_u, M, D, C, alpha);
+}
+
 }  // namespace axd::kern::gpu

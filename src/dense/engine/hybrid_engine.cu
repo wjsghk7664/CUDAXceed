@@ -519,6 +519,12 @@ struct GgufEngineImpl {
     bool has_o_lora = false;
     bool has_ffn_in_lora = false;
     bool has_ffn_dn_lora = false;
+
+    // Post-hoc Conditional Memory Engram Adapter (`--engram-adapter <file.vxeg>`)
+    bool has_engram_adapter = false;
+    __half* d_engram_wproj_f16 = nullptr;
+    float* d_engram_wm = nullptr;
+    float* d_engram_wu = nullptr;
   };
 
   model::DenseModelSpec spec;
@@ -547,6 +553,18 @@ struct GgufEngineImpl {
   int max_lora_rank = 0;
   float* d_lora_tmp = nullptr;
   float* d_embd_pool = nullptr;
+
+  // Post-hoc Conditional Memory Engram Adapter state (Host tables + GPU step staging):
+  std::shared_ptr<model::EngramAdapter> engram_adapter;
+  bool has_engram_adapter = false;
+  bool engram_step_active = false;
+  int engram_concat_dim = 0;
+  float engram_alpha = 0.2f;
+  float* d_engram_c = nullptr;
+  uint8_t* d_engram_active = nullptr;
+  std::vector<float> h_engram_c_stage;
+  std::vector<uint8_t> h_engram_active_stage;
+  std::vector<std::vector<int32_t>> slot_tok_history;
 
   // Gemma 4 PLE global state
   bool has_ple = false;
@@ -721,6 +739,7 @@ struct GgufEngineImpl {
   int last_tree_m = 0;
   std::vector<int32_t> last_slots_swa;
   std::vector<int32_t> last_slots_glob;
+  std::vector<int32_t> last_tree_tokens;
 
   struct BatchRunArgs {
     int n_seqs = 0;
@@ -739,6 +758,7 @@ struct GgufEngineImpl {
     int tok_count = 0;
     std::vector<int32_t> slots_swa;
     std::vector<int32_t> slots_glob;
+    std::vector<int32_t> tokens;
   };
   kern::gpu::BatchSeqDesc* d_batch_seqs_swa = nullptr;
   kern::gpu::BatchSeqDesc* d_batch_seqs_glob = nullptr;
@@ -834,6 +854,17 @@ struct GgufEngineImpl {
     max_slots = std::clamp(cfg.max_slots, 1, kMaxBatchSlots);
     slot_seq_len.assign(static_cast<size_t>(max_slots), 0);
     slot_max_seq.assign(static_cast<size_t>(max_slots), 0);
+    slot_tok_history.assign(static_cast<size_t>(max_slots), {});
+    if (cfg.engram_adapter) {
+      if (cfg.engram_adapter->hidden_size != spec.n_embd) {
+        vx::fail("HybridDenseEngine: Engram adapter hidden_size {} != model n_embd {}",
+                 cfg.engram_adapter->hidden_size, spec.n_embd);
+      }
+      engram_adapter = cfg.engram_adapter;
+      engram_concat_dim = engram_adapter->concat_dim;
+      engram_alpha = engram_adapter->alpha;
+      has_engram_adapter = !engram_adapter->layers.empty();
+    }
     use_paged_kv = (max_slots > 1) && (cfg.paged_kv_pool_tokens > 0 || plan.paged_kv_global_blocks > 0);
 
     AXD_CU_CK(cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking));
@@ -931,10 +962,15 @@ struct GgufEngineImpl {
                                 : (static_cast<uint64_t>(ls.kv_dim()) * 4ull));
         }
       }
+      const uint64_t engram_act_row_bytes =
+          (has_engram_adapter && engram_concat_dim > 0)
+              ? (static_cast<uint64_t>(engram_concat_dim) * sizeof(float) + sizeof(uint8_t))
+              : 0ull;
       auto fits_promo = [&](int cand, uint64_t base_guard) {
         const uint64_t extra_swa =
             (cand > kPrefillChunkSize)
-                ? (static_cast<uint64_t>(cand - kPrefillChunkSize) * swa_kv_row_bytes * static_cast<uint64_t>(max_slots))
+                ? (static_cast<uint64_t>(cand - kPrefillChunkSize) *
+                   (swa_kv_row_bytes * static_cast<uint64_t>(max_slots) + engram_act_row_bytes))
                 : 0ull;
         return spare_vram > (base_guard + extra_swa);
       };
@@ -1762,6 +1798,21 @@ struct GgufEngineImpl {
       }
     }
 
+    // Upload optional Post-hoc Conditional Memory Engram Adapter weights for layers in this stage
+    if (has_engram_adapter && engram_adapter) {
+      for (int l = stage.l_begin; l < stage.l_end; ++l) {
+        if (const auto* ew = engram_adapter->find_layer(l)) {
+          auto& rt = layers[static_cast<size_t>(l)];
+          const size_t wp_bytes = ew->w_proj_fp16.size() * sizeof(uint16_t);
+          AXD_CU_CK(cudaMalloc(&rt.d_engram_wproj_f16, wp_bytes));
+          AXD_CU_CK(cudaMemcpy(rt.d_engram_wproj_f16, ew->w_proj_fp16.data(), wp_bytes, cudaMemcpyHostToDevice));
+          rt.d_engram_wm = upload_fp32_vec(ew->w_m_f32);
+          rt.d_engram_wu = upload_fp32_vec(ew->w_u_f32);
+          rt.has_engram_adapter = true;
+        }
+      }
+    }
+
     if (max_dma_slab_bytes > 0) {
       for (int i = 0; i < 2; ++i) {
         d_dma_pingpong[i] = static_cast<uint8_t*>(cuda_alloc_padded(max_dma_slab_bytes));
@@ -1820,6 +1871,12 @@ struct GgufEngineImpl {
     }
     if (max_lora_rank > 0) {
       AXD_CU_CK(cudaMalloc(&d_lora_tmp, mb * static_cast<size_t>(max_lora_rank) * sizeof(float)));
+    }
+    if (has_engram_adapter && engram_concat_dim > 0) {
+      AXD_CU_CK(cudaMalloc(&d_engram_c, mb * static_cast<size_t>(engram_concat_dim) * sizeof(float)));
+      AXD_CU_CK(cudaMalloc(&d_engram_active, mb * sizeof(uint8_t)));
+      h_engram_c_stage.resize(mb * static_cast<size_t>(engram_concat_dim));
+      h_engram_active_stage.resize(mb);
     }
     if (has_ple) {
       const size_t ple_row = static_cast<size_t>(spec.n_layer) * static_cast<size_t>(spec.ple_dim);
@@ -2172,6 +2229,7 @@ struct GgufEngineImpl {
       }
       rt.numa_allocs.clear();
       cf(rt.d_ple_gate); cf(rt.d_ple_proj); cf(rt.d_ple_post_norm);
+      cf(rt.d_engram_wproj_f16); cf(rt.d_engram_wm); cf(rt.d_engram_wu);
       for (auto& vec : rt.lora) {
         for (auto& lp : vec) { cf(lp.d_A); cf(lp.d_B); }
         vec.clear();
@@ -2183,6 +2241,7 @@ struct GgufEngineImpl {
     cf(d_split_val); cf(d_split_meta);
     cf(d_kv_f16_k_tmp); cf(d_kv_f16_v_tmp); cf(d_seq_linear_slots);
     cf(d_lora_tmp); cf(d_embd_pool);
+    cf(d_engram_c); cf(d_engram_active);
     cf(d_block_tables_glob); cf(d_block_tables_swa);
     chf(h_bt_glob_pin); chf(h_bt_swa_pin);
     for (int i = 0; i < 2; ++i) {
@@ -2956,6 +3015,39 @@ struct GgufEngineImpl {
     }
   }
 
+  void upload_engram_staged(int M, int n_active) {
+    engram_step_active = (n_active > 0);
+    if (!engram_step_active) return;
+    AXD_CU_CK(cudaMemcpyAsync(d_engram_c, h_engram_c_stage.data(),
+                              static_cast<size_t>(M) * static_cast<size_t>(engram_concat_dim) * sizeof(float),
+                              cudaMemcpyHostToDevice, compute_stream));
+    AXD_CU_CK(cudaMemcpyAsync(d_engram_active, h_engram_active_stage.data(),
+                              static_cast<size_t>(M) * sizeof(uint8_t),
+                              cudaMemcpyHostToDevice, compute_stream));
+  }
+
+  void stage_engram_linear(int slot_id, const int32_t* tokens, int M) {
+    if (!has_engram_adapter || !engram_adapter || tokens == nullptr || M <= 0) {
+      engram_step_active = false;
+      return;
+    }
+    const auto& hist = slot_tok_history[static_cast<size_t>(slot_id)];
+    const int n_active = engram_adapter->gather_linear(
+        hist, tokens, M, h_engram_c_stage.data(), h_engram_active_stage.data());
+    upload_engram_staged(M, n_active);
+  }
+
+  void stage_engram_tree(int slot_id, const int32_t* tokens, const int32_t* parent, int M) {
+    if (!has_engram_adapter || !engram_adapter || tokens == nullptr || M <= 0) {
+      engram_step_active = false;
+      return;
+    }
+    const auto& hist = slot_tok_history[static_cast<size_t>(slot_id)];
+    const int n_active = engram_adapter->gather_tree(
+        hist, tokens, parent, M, h_engram_c_stage.data(), h_engram_active_stage.data());
+    upload_engram_staged(M, n_active);
+  }
+
   // Core 3-Way + GeGLU-Sparse Overlapped Forward Window (`M` tokens), with automatic Full-VRAM CUDA Graph capture!
   void forward_body(const int32_t* tokens, int M, int prefix_before,
                     const int32_t* h_positions,
@@ -2994,6 +3086,7 @@ struct GgufEngineImpl {
         (h_positions_pin != nullptr && M <= h_positions_pin_cap);
     const bool full_vram_decode =
         (single_graph_ok || batch_graph_ok) && (!any_offload_slice) && (!pf_prof_enabled) && (!dec_prof_enabled) && (!has_ple) && (max_lora_rank == 0) &&
+        (!engram_step_active) &&
         (stage.l_begin == 0 && stage.l_end == spec.n_layer) &&
         (h_in_hidden_override == nullptr && h_out_hidden_override == nullptr);
     const bool use_step_meta_tokens =
@@ -3272,6 +3365,15 @@ struct GgufEngineImpl {
 
         enqueue_dma_l(l + 1);
         enqueue_pf_l(l + 1);
+
+        // ---- 0. Post-Hoc Conditional Memory Engram Adapter (`arXiv:2608.29327`, pre-layer residual) ----
+        if (engram_step_active && rt.has_engram_adapter) {
+          kern::gpu::launch_engram_adapter_inject(
+              compute_stream, d_x, spec.n_embd,
+              d_engram_c, d_engram_active,
+              rt.d_engram_wproj_f16, rt.d_engram_wm, rt.d_engram_wu,
+              d_proj_tmp, M, spec.n_embd, engram_concat_dim, engram_alpha);
+        }
 
         // ---- 1. Attention Sub-Layer ----
         // Contiguous packed QKV+Gate single cuBLAS GEMM during prefill (avoids 4 separate calls incl. tiny N=256 K/V!).
@@ -3917,9 +4019,11 @@ struct GgufEngineImpl {
         }
 
         if (!fuse_down_res) {
+          const bool nxt_has_engram =
+              engram_step_active && (l + 1 < stage.l_end) && layers[l + 1].has_engram_adapter;
           const bool can_fuse_next_attn =
               !layer_has_ple && is_rmsnorm && (l + 1 < stage.l_end) && layers[l + 1].attn_homog &&
-              !layers[l + 1].has_qkv_lora &&
+              !layers[l + 1].has_qkv_lora && !nxt_has_engram &&
               is_trellis128_type(layers[l + 1].attn_type) && (spec.n_embd % 128 == 0);
           const bool fused_lm_ok = can_use_fused_fitq_lm_argmax(M, need_host_logits, want_top20, keep_device_logits);
           const bool can_fuse_final =
@@ -3928,7 +4032,7 @@ struct GgufEngineImpl {
               is_trellis128_type(head_type) && (spec.n_embd % 128 == 0);
           const bool can_fuse_next_attn_raw =
               !layer_has_ple && is_rmsnorm && (l + 1 < stage.l_end) && layers[l + 1].attn_homog &&
-              !layers[l + 1].has_qkv_lora && !is_trellis128_type(layers[l + 1].attn_type);
+              !layers[l + 1].has_qkv_lora && !nxt_has_engram && !is_trellis128_type(layers[l + 1].attn_type);
           const bool can_fuse_final_raw =
               !layer_has_ple && stage.is_last && is_rmsnorm && (l + 1 == stage.l_end) && (!skip_lm_head) &&
               (!last_token_logits_only) && (M <= logit_row_cap) && !is_trellis128_type(head_type);
@@ -4963,6 +5067,9 @@ class GgufEngineBackend final : public EngineBackend {
     }
     impl_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = 0;
+    if (impl_->has_engram_adapter) {
+      impl_->slot_tok_history[static_cast<size_t>(slot_id)].clear();
+    }
     if (slot_id == 0) {
       impl_->seq_len = 0;
       impl_->max_seq_since_reset = 0;
@@ -4974,6 +5081,10 @@ class GgufEngineBackend final : public EngineBackend {
     validate_slot(slot_id);
     int& sl = impl_->slot_seq_len[static_cast<size_t>(slot_id)];
     sl = std::clamp(new_seq_len, 0, sl);
+    if (impl_->has_engram_adapter) {
+      auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
+      if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
+    }
     if (slot_id == 0) {
       impl_->seq_len = sl;
       impl_->last_tree_m = 0;
@@ -5038,6 +5149,11 @@ class GgufEngineBackend final : public EngineBackend {
     }
     impl_->slot_seq_len[static_cast<size_t>(slot_id)] = shared;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = shared;
+    if (impl_->has_engram_adapter) {
+      auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
+      const size_t keep = std::min<size_t>(static_cast<size_t>(shared), prompt_tokens.size());
+      hist.assign(prompt_tokens.begin(), prompt_tokens.begin() + static_cast<std::ptrdiff_t>(keep));
+    }
     if (slot_id == 0) {
       impl_->seq_len = shared;
       impl_->max_seq_since_reset = shared;
@@ -5091,12 +5207,17 @@ class GgufEngineBackend final : public EngineBackend {
           if (impl_->has_swa_layers) sl_swa[static_cast<size_t>(i)] = impl_->paged_swa.physical_row(0, cur_seq + i);
         }
       }
+      impl_->stage_engram_linear(0, tokens.data() + off, chunk);
       impl_->forward_body(tokens.data() + off, chunk, cur_seq, pos.data(),
                           sl_swa.empty() ? nullptr : sl_swa.data(),
                           sl_glob.empty() ? nullptr : sl_glob.data(),
                           nullptr, (chunk > 16), true, false, false, /*skip_lm_head=*/true, {}, nullptr,
                           impl_->use_paged_kv ? impl_->d_block_tables_swa : nullptr,
                           impl_->use_paged_kv ? impl_->d_block_tables_glob : nullptr);
+      if (impl_->has_engram_adapter) {
+        auto& hist = impl_->slot_tok_history[0];
+        hist.insert(hist.end(), tokens.data() + off, tokens.data() + off + chunk);
+      }
       if (mean_pool || is_last) {
         impl_->apply_norm_rows(impl_->d_x, impl_->d_output_norm, impl_->d_output_norm_bias, chunk, impl_->d_x_norm);
         kern::gpu::k_pool_embedding_rows<<<(impl_->spec.n_embd + 255) / 256, 256, 0, impl_->compute_stream>>>(
@@ -5173,7 +5294,7 @@ class GgufEngineBackend final : public EngineBackend {
     const bool gemma4_mm = (impl_->spec.family == model::Family::Gemma4 && !mm_spans.empty());
     bool used_superchunk = false;
     if (!sc_disabled && !gemma4_mm && !impl_->use_paged_kv && !impl_->kv_fp4 && !impl_->has_ple &&
-        impl_->max_lora_rank == 0 && slot_id == 0 &&
+        impl_->max_lora_rank == 0 && !impl_->has_engram_adapter && slot_id == 0 &&
         impl_->stage.l_begin == 0 && impl_->stage.l_end == impl_->spec.n_layer &&
         impl_->any_offload_slice && total > static_cast<size_t>(micro_tile)) {
       used_superchunk = impl_->try_prefill_layer_first_superchunk(
@@ -5232,6 +5353,7 @@ class GgufEngineBackend final : public EngineBackend {
       const int32_t* d_bt_glob = impl_->use_paged_kv
                                      ? (impl_->d_block_tables_glob + static_cast<size_t>(slot_id) * impl_->bt_stride)
                                      : nullptr;
+      impl_->stage_engram_linear(slot_id, prompt_tokens.data() + off, chunk);
       impl_->forward_body(prompt_tokens.data() + off, chunk, sl,
                           pos.data(),
                           sl_swa.empty() ? nullptr : sl_swa.data(),
@@ -5247,6 +5369,10 @@ class GgufEngineBackend final : public EngineBackend {
       sl += chunk;
       impl_->slot_max_seq[static_cast<size_t>(slot_id)] =
           std::max(impl_->slot_max_seq[static_cast<size_t>(slot_id)], sl);
+      if (impl_->has_engram_adapter) {
+        auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
+        hist.insert(hist.end(), prompt_tokens.data() + off, prompt_tokens.data() + off + chunk);
+      }
       if (impl_->use_paged_kv && impl_->has_swa_layers && sl > impl_->min_swa_win + impl_->max_batch) {
         impl_->paged_swa.trim_swa_prefix(slot_id, sl - impl_->min_swa_win);
       }
@@ -5468,6 +5594,22 @@ class GgufEngineBackend final : public EngineBackend {
     bargs.bt_stride = impl_->use_paged_kv ? impl_->bt_stride : 0;
 
     // 1) Single Batched Transformer Body Forward Pass across ALL prefilling prompts (skips LM head on M rows!)
+    if (impl_->has_engram_adapter && impl_->engram_adapter) {
+      int n_act = 0;
+      int off_m = 0;
+      for (int s = 0; s < n_seqs; ++s) {
+        const auto& sl = slices[static_cast<size_t>(s)];
+        const int mc = static_cast<int>(sl.tokens.size());
+        n_act += impl_->engram_adapter->gather_linear(
+            impl_->slot_tok_history[static_cast<size_t>(sl.slot_id)], sl.tokens.data(), mc,
+            impl_->h_engram_c_stage.data() + static_cast<size_t>(off_m) * static_cast<size_t>(impl_->engram_concat_dim),
+            impl_->h_engram_active_stage.data() + off_m);
+        off_m += mc;
+      }
+      impl_->upload_engram_staged(total_m, n_act);
+    } else {
+      impl_->engram_step_active = false;
+    }
     impl_->forward_body(flat_tokens.data(), total_m, max_prefix_len,
                         flat_pos.data(), flat_slots_swa.data(), flat_slots_glob.data(),
                         nullptr, /*is_prefill_chunk=*/(total_m > 16), /*last_token_logits_only=*/false,
@@ -5512,6 +5654,10 @@ class GgufEngineBackend final : public EngineBackend {
       int& cur_max = impl_->slot_max_seq[static_cast<size_t>(sid)];
       cur_seq += static_cast<int>(sl.tokens.size());
       cur_max = std::max(cur_max, cur_seq);
+      if (impl_->has_engram_adapter) {
+        auto& hist = impl_->slot_tok_history[static_cast<size_t>(sid)];
+        hist.insert(hist.end(), sl.tokens.begin(), sl.tokens.end());
+      }
       if (impl_->use_paged_kv && impl_->has_swa_layers && cur_seq > impl_->min_swa_win + impl_->max_batch) {
         impl_->paged_swa.trim_swa_prefix(sid, cur_seq - impl_->min_swa_win);
       }
@@ -5547,6 +5693,7 @@ class GgufEngineBackend final : public EngineBackend {
     }
     const auto t0 = std::chrono::steady_clock::now();
     const int32_t pos = impl_->seq_len;
+    impl_->stage_engram_linear(0, &token_id, 1);
     impl_->forward_body(&token_id, 1, impl_->seq_len, &pos, nullptr, nullptr, nullptr,
                         /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
                         /*need_host_logits=*/(logits_out != nullptr),
@@ -5566,6 +5713,9 @@ class GgufEngineBackend final : public EngineBackend {
     impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
     impl_->slot_seq_len[0] = impl_->seq_len;
     impl_->slot_max_seq[0] = impl_->max_seq_since_reset;
+    if (impl_->has_engram_adapter) {
+      impl_->slot_tok_history[0].push_back(token_id);
+    }
 
     const auto t1 = std::chrono::steady_clock::now();
     impl_->stats.decode_steps += 1;
@@ -5642,8 +5792,10 @@ class GgufEngineBackend final : public EngineBackend {
       impl_->last_slots_glob[static_cast<size_t>(m)] = impl_->seq_len + m;
     }
     impl_->last_tree_m = M;
+    impl_->last_tree_tokens.assign(tree.tokens.begin(), tree.tokens.end());
 
     const bool want_top20 = (top20_out != nullptr);
+    impl_->stage_engram_tree(0, tree.tokens.data(), tree.parent.data(), M);
     impl_->forward_body(tree.tokens.data(), M, impl_->seq_len,
                         pos.data(), impl_->last_slots_swa.data(), impl_->last_slots_glob.data(),
                         mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
@@ -5759,6 +5911,7 @@ class GgufEngineBackend final : public EngineBackend {
                                    ? (impl_->d_block_tables_glob + static_cast<size_t>(slot_id) * impl_->bt_stride)
                                    : nullptr;
     const bool run_head = impl_->stage.is_last && is_last_chunk && need_logits;
+    impl_->stage_engram_linear(slot_id, tokens.data(), chunk);
     impl_->forward_body(tokens.data(), chunk, sl, pos.data(),
                         sl_swa.empty() ? nullptr : sl_swa.data(),
                         sl_glob.empty() ? nullptr : sl_glob.data(),
@@ -5767,6 +5920,10 @@ class GgufEngineBackend final : public EngineBackend {
                         mm_spans,
                         nullptr, d_bt_swa, d_bt_glob, h_in_hidden, h_out_hidden,
                         run_head && keep_device_logits);
+    if (impl_->has_engram_adapter) {
+      auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
+      hist.insert(hist.end(), tokens.begin(), tokens.end());
+    }
     sl += chunk;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = std::max(impl_->slot_max_seq[static_cast<size_t>(slot_id)], sl);
     if (slot_id == 0) { impl_->seq_len = sl; impl_->max_seq_since_reset = impl_->slot_max_seq[0]; }
@@ -5815,6 +5972,7 @@ class GgufEngineBackend final : public EngineBackend {
         if (impl_->has_swa_layers) sl_swa[static_cast<size_t>(i)] = impl_->paged_swa.physical_row(0, sl + i);
       }
     }
+    impl_->stage_engram_linear(0, tokens.data(), chunk);
     impl_->forward_body(tokens.data(), chunk, sl, pos.data(),
                         sl_swa.empty() ? nullptr : sl_swa.data(),
                         sl_glob.empty() ? nullptr : sl_glob.data(),
@@ -5822,6 +5980,10 @@ class GgufEngineBackend final : public EngineBackend {
                         impl_->use_paged_kv ? impl_->d_block_tables_swa : nullptr,
                         impl_->use_paged_kv ? impl_->d_block_tables_glob : nullptr,
                         h_in_hidden, apply_final_norm ? nullptr : h_out_hidden);
+    if (impl_->has_engram_adapter) {
+      auto& hist = impl_->slot_tok_history[0];
+      hist.insert(hist.end(), tokens.begin(), tokens.end());
+    }
     if (apply_final_norm && h_out_hidden) {
       impl_->apply_norm_rows(impl_->d_x, impl_->d_output_norm, impl_->d_output_norm_bias, chunk, impl_->d_x_norm);
       AXD_CU_CK(cudaMemcpyAsync(h_out_hidden, impl_->d_x_norm,
@@ -5964,6 +6126,16 @@ class GgufEngineBackend final : public EngineBackend {
     } else {
       k_commit_kv_all_layers<0><<<grid, 256, 0, impl_->compute_stream>>>(impl_->d_kv_commit_descs, cplan, K);
     }
+    if (impl_->has_engram_adapter) {
+      auto& hist = impl_->slot_tok_history[0];
+      if (hist.size() > static_cast<size_t>(impl_->seq_len)) hist.resize(static_cast<size_t>(impl_->seq_len));
+      for (int step = 0; step < K; ++step) {
+        const int node = accepted_nodes[static_cast<size_t>(step)];
+        hist.push_back((static_cast<size_t>(node) < impl_->last_tree_tokens.size())
+                           ? impl_->last_tree_tokens[static_cast<size_t>(node)]
+                           : 0);
+      }
+    }
     impl_->seq_len += K;
     impl_->max_seq_since_reset = std::max(impl_->max_seq_since_reset, impl_->seq_len);
     impl_->slot_seq_len[0] = impl_->seq_len;
@@ -6048,6 +6220,7 @@ class GgufEngineBackend final : public EngineBackend {
       rec.tok_count = static_cast<int>(tw.tokens.size());
       rec.slots_swa = impl_->last_slots_swa;
       rec.slots_glob = impl_->last_slots_glob;
+      rec.tokens = tw.tokens;
       impl_->last_batch_recs.push_back(std::move(rec));
       return;
     }
@@ -6097,6 +6270,7 @@ class GgufEngineBackend final : public EngineBackend {
       rec.tok_count = mc;
       rec.slots_swa.resize(static_cast<size_t>(mc));
       rec.slots_glob.resize(static_cast<size_t>(mc));
+      rec.tokens = w.tokens;
 
       std::vector<int32_t> depth(static_cast<size_t>(mc), 0);
       for (int j = 0; j < mc; ++j) {
@@ -6163,6 +6337,27 @@ class GgufEngineBackend final : public EngineBackend {
     bargs.bt_stride = impl_->use_paged_kv ? impl_->bt_stride : 0;
 
     const bool want_top20 = (impl_->stage.is_last && top20_out != nullptr);
+    if (impl_->has_engram_adapter && impl_->engram_adapter) {
+      int n_act = 0;
+      int off_m = 0;
+      for (int s = 0; s < n_seqs; ++s) {
+        const auto& w = windows[static_cast<size_t>(s)];
+        const int mc = static_cast<int>(w.tokens.size());
+        float* c_dst =
+            impl_->h_engram_c_stage.data() + static_cast<size_t>(off_m) * static_cast<size_t>(impl_->engram_concat_dim);
+        uint8_t* a_dst = impl_->h_engram_active_stage.data() + off_m;
+        const auto& hist = impl_->slot_tok_history[static_cast<size_t>(w.slot_id)];
+        if (w.parent.empty()) {
+          n_act += impl_->engram_adapter->gather_linear(hist, w.tokens.data(), mc, c_dst, a_dst);
+        } else {
+          n_act += impl_->engram_adapter->gather_tree(hist, w.tokens.data(), w.parent.data(), mc, c_dst, a_dst);
+        }
+        off_m += mc;
+      }
+      impl_->upload_engram_staged(total_m, n_act);
+    } else {
+      impl_->engram_step_active = false;
+    }
     impl_->forward_body(flat_tokens.data(), total_m, max_prefix_len,
                         flat_pos.data(), flat_slots_swa.data(), flat_slots_glob.data(),
                         flat_mask.data(), /*is_prefill_chunk=*/false, /*last_token_logits_only=*/false,
@@ -6253,6 +6448,16 @@ class GgufEngineBackend final : public EngineBackend {
         if (s_glob != d_glob) {
           src_glob.push_back(s_glob);
           dst_glob.push_back(d_glob);
+        }
+      }
+      if (impl_->has_engram_adapter) {
+        auto& hist = impl_->slot_tok_history[static_cast<size_t>(c.slot_id)];
+        if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
+        for (int step = 0; step < K; ++step) {
+          const int node = c.accepted_nodes[static_cast<size_t>(step)];
+          hist.push_back((static_cast<size_t>(node) < rec->tokens.size())
+                             ? rec->tokens[static_cast<size_t>(node)]
+                             : 0);
         }
       }
       sl += K;
