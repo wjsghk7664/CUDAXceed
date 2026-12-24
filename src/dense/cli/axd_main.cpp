@@ -39,6 +39,7 @@
 #include "quant/vtq.h"
 #include "ref/dense_ref.h"
 #include "server/openai_server.h"
+#include "spec/paged_attn_policy.h"
 #include "tokenizer/tokenizer.h"
 
 #if defined(_WIN32)
@@ -647,6 +648,8 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--max-slots") popts.max_slots = std::max(1, axd::cli::parse_strict_int_flag(next(), "--max-slots"));
     else if (a == "--paged-kv-tokens") popts.paged_kv_pool_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), "--paged-kv-tokens"));
     else if (a == "--devices") popts.devices = parse_int_csv(next());
+    else if (a == "--parallel") popts.parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") popts.tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") popts.gpu_share = parse_double_csv(next());
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
@@ -660,7 +663,7 @@ int cmd_plan(int argc, char** argv) {
           "--model", "--preset", "--card", "--attn-type", "--ffn-type", "--local-ffn-type",
           "--global-ffn-type", "--head-type", "--ctx", "--spec-m", "--drafter-mib", "--geglu-skip",
           "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-mode", "--max-slots", "--paged-kv-tokens",
-          "--devices", "--gpu-share", "--tensor-split", "--no-dma", "--no-cpu", "--dma-ratio",
+          "--devices", "--parallel", "--tp-link", "--gpu-share", "--tensor-split", "--no-dma", "--no-cpu", "--dma-ratio",
           "--vram-margin-mb", "--wddm-margin-mib", "--help"};
       fail_unknown_flag("vx dense plan", a, kPlanFlags);
     }
@@ -1423,6 +1426,49 @@ int cmd_vision_check(int argc, char** argv) {
   return 0;
 }
 
+std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
+    const char* cmd_name,
+    axd::plan::ParallelPref parallel_pref,
+    std::unique_ptr<vx::gguf::ModelFiles>& draft_mf,
+    axd::engine::HybridDenseEngine& target_eng,
+    int device,
+    int max_ctx,
+    int max_slots,
+    uint64_t drafter_vram_reserve,
+    bool& use_dflash,
+    int* spec_window_to_reset_ar = nullptr) {
+  if (!use_dflash || !draft_mf) return nullptr;
+  if (!target_eng.supports_dflash()) {
+    if (parallel_pref == axd::plan::ParallelPref::Pipeline) {
+      vx::fail(
+          "{}: DFlash drafter is not supported with multi-GPU Pipeline Parallelism (--parallel pp); "
+          "use single-GPU, --parallel tp, or --drafter none",
+          cmd_name);
+    }
+    std::printf(
+        "[DFLASH] WARNING (%s): active target backend does not support DFlash target-layer taps "
+        "(e.g. multi-GPU Pipeline Parallelism); disabling DFlash and falling back to Pure AR\n",
+        cmd_name);
+    use_dflash = false;
+    draft_mf.reset();
+    if (spec_window_to_reset_ar) *spec_window_to_reset_ar = 1;
+    return nullptr;
+  }
+  const auto td0 = std::chrono::steady_clock::now();
+  auto dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots);
+  draft_mf.reset();
+  const auto td1 = std::chrono::steady_clock::now();
+  std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
+              dflash_eng->spec().name.c_str(),
+              dflash_eng->spec().n_layer,
+              dflash_eng->block_size(),
+              dflash_eng->max_slots(),
+              dflash_eng->spec().mask_token_id,
+              drafter_vram_reserve / 1048576.0,
+              std::chrono::duration<double>(td1 - td0).count());
+  return dflash_eng;
+}
+
 int cmd_run(int argc, char** argv) {
   std::string config_path;
   if (const char* ec = getenv_vx_axd_vxd("VX_CONFIG", "AXD_CONFIG", "VXD_CONFIG")) config_path = ec;
@@ -1459,6 +1505,7 @@ int cmd_run(int argc, char** argv) {
   std::filesystem::path cache_dir;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
   std::vector<std::string> image_paths;
   std::string prompt_text = "Write a fast binary search function in C++:";
   std::vector<std::string> prompt_files;
@@ -1469,6 +1516,8 @@ int cmd_run(int argc, char** argv) {
   bool auto_ctx = false;
   int device = 0;
   std::vector<int> devices_list;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   bool allow_remote_images = false;
@@ -1540,6 +1589,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") vision_vram_layers = axd::cli::parse_strict_int_flag(next(), "--vision-vram-layers");
+    else if (a == "--vision-tokens" || a == "--max-soft-tokens") vision_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), "--vision-tokens"));
     else if (a == "--image") image_paths.push_back(std::string(next()));
     else if (a == "--prompt") prompt_text = std::string(next());
     else if (a == "--prompt-file") prompt_files.push_back(std::string(next()));
@@ -1550,6 +1600,8 @@ int cmd_run(int argc, char** argv) {
     }
     else if (a == "--device") { device = axd::cli::parse_strict_int_flag(next(), "--device"); devices_list.clear(); }
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--allow-remote-images") allow_remote_images = true;
@@ -1579,8 +1631,8 @@ int cmd_run(int argc, char** argv) {
     else {
       static const std::vector<std::string> kRunFlags = {
           "--model", "--config", "--cache-dir", "--drafter", "--no-drafter", "--mmproj", "--no-vision",
-          "--vision-mode", "--vision-vram-layers", "--image", "--prompt", "--prompt-file", "--max-tokens",
-          "--ctx", "--device", "--devices", "--gpu-share", "--tensor-split", "--lora", "--allow-remote-images",
+          "--vision-mode", "--vision-vram-layers", "--vision-tokens", "--max-soft-tokens", "--image", "--prompt", "--prompt-file", "--max-tokens",
+          "--ctx", "--device", "--devices", "--parallel", "--tp-link", "--gpu-share", "--tensor-split", "--lora", "--allow-remote-images",
           "--threads", "--prefill-only", "--spec-m", "--reps", "--cooldown-temp", "--cooldown-sec", "--temp",
           "--relax", "--relax-prose", "--no-relax", "--geglu-skip", "--dma-ratio", "--vram-margin-mb",
           "--wddm-margin-mib", "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-mode", "--chat", "--no-chat",
@@ -1712,6 +1764,11 @@ int cmd_run(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((devices_list.size() == 2 || devices_list.size() == 4) &&
+       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
@@ -1745,6 +1802,9 @@ int cmd_run(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
@@ -1770,10 +1830,17 @@ int cmd_run(int argc, char** argv) {
   }
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
               target_eng.stats().pf_pinned_layers, model_spec.n_layer,
               target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
+  if (target_eng.tp_world() > 1) {
+    std::printf(", tp=%d[%s]", target_eng.tp_world(), target_eng.tp_link_label().c_str());
+  }
+  if (const int ds = axd::spec::parse_decode_split_env(); ds > 0) {
+    std::printf(", decode_split=%d", ds);
+  }
+  std::printf(")\n");
 
   if (!prefill_only_lens.empty()) {
     std::vector<int32_t> warm(256, 101);
@@ -1799,18 +1866,9 @@ int cmd_run(int argc, char** argv) {
   }
 
   if (use_dflash && draft_mf) {
-    const auto td0 = std::chrono::steady_clock::now();
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, 1);
-    draft_mf.reset();
-    const auto td1 = std::chrono::steady_clock::now();
-    std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
-                dflash_eng->spec().name.c_str(),
-                dflash_eng->spec().n_layer,
-                dflash_eng->block_size(),
-                dflash_eng->max_slots(),
-                dflash_eng->spec().mask_token_id,
-                drafter_vram_reserve / 1048576.0,
-                std::chrono::duration<double>(td1 - td0).count());
+    dflash_eng = maybe_create_dflash_drafter(
+        "vx dense run", parallel_pref, draft_mf, target_eng, device, max_ctx, 1,
+        drafter_vram_reserve, use_dflash, nullptr);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
@@ -1829,6 +1887,8 @@ int cmd_run(int argc, char** argv) {
     vcfg.device = device;
     vcfg.offload_mode = vision_mode;
     vcfg.explicit_vram_layers = vision_vram_layers;
+    vcfg.max_soft_tokens = vision_tokens;
+    vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
     vcfg.vram_margin_bytes = vram_margin_bytes;
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
@@ -2074,6 +2134,8 @@ BOOL WINAPI handle_win_ctrl(DWORD ctrl_type) {
 struct DenseServeLoadParams {
   int device = 0;
   std::vector<int> devices_list;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   int max_ctx = 4096;
   bool auto_ctx = true;
@@ -2089,6 +2151,7 @@ struct DenseServeLoadParams {
   std::vector<std::string> lora_specs;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
 };
 
 std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
@@ -2181,6 +2244,11 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.kv_fp8_or_q8 = lp.kv_q8;
   popts.kv_fp4 = lp.kv_fp4;
   popts.devices = lp.devices_list;
+  popts.parallel_pref = lp.parallel_pref;
+  popts.tp_link_mode = lp.tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((lp.devices_list.size() == 2 || lp.devices_list.size() == 4) &&
+       lp.parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = lp.gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
@@ -2216,6 +2284,9 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   axd::engine::EngineConfig ecfg;
   ecfg.device = lp.device;
   ecfg.devices = lp.devices_list;
+  ecfg.parallel_pref = lp.parallel_pref;
+  ecfg.tp_link_mode = lp.tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.max_slots = lp.max_slots;
   ecfg.paged_kv_pool_tokens = lp.paged_kv_tokens;
@@ -2236,25 +2307,23 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     mf_holder.reset();
   }
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready '%s' in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready '%s' in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d",
               resolved_id.c_str(),
               std::chrono::duration<double>(t_load1 - t_load0).count(),
               rt->target->stats().pf_pinned_layers, model_spec.n_layer,
               rt->target->stats().unpacked_i8_layers, model_spec.n_layer);
+  if (rt->target->tp_world() > 1) {
+    std::printf(", tp=%d[%s]", rt->target->tp_world(), rt->target->tp_link_label().c_str());
+  }
+  if (const int ds = axd::spec::parse_decode_split_env(); ds > 0) {
+    std::printf(", decode_split=%d", ds);
+  }
+  std::printf(")\n");
 
   if (use_dflash && draft_mf) {
-    const auto td0 = std::chrono::steady_clock::now();
-    rt->dflash_drafter = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *rt->target, lp.device, max_ctx, lp.max_slots);
-    draft_mf.reset();
-    const auto td1 = std::chrono::steady_clock::now();
-    std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
-                rt->dflash_drafter->spec().name.c_str(),
-                rt->dflash_drafter->spec().n_layer,
-                rt->dflash_drafter->block_size(),
-                rt->dflash_drafter->max_slots(),
-                rt->dflash_drafter->spec().mask_token_id,
-                drafter_vram_reserve / 1048576.0,
-                std::chrono::duration<double>(td1 - td0).count());
+    rt->dflash_drafter = maybe_create_dflash_drafter(
+        "vx dense serve", lp.parallel_pref, draft_mf, *rt->target, lp.device, max_ctx, lp.max_slots,
+        drafter_vram_reserve, use_dflash, &eff_spec_w);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.vram_margin_bytes);
@@ -2272,6 +2341,8 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     vcfg.device = lp.device;
     vcfg.offload_mode = lp.vision_mode;
     vcfg.explicit_vram_layers = lp.vision_vram_layers;
+    vcfg.max_soft_tokens = lp.vision_tokens;
+    vcfg.max_soft_tokens_cap = rt->target->stats().max_batch;
     vcfg.vram_margin_bytes = lp.vram_margin_bytes;
     rt->vision_encoder = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (rt->vision_encoder->spec().text_hidden_size != rt->target->spec().n_embd) {
@@ -2437,6 +2508,7 @@ int cmd_serve(int argc, char** argv) {
     }
     else if (a == "--vision-mode") lp.vision_mode = axd::vision::parse_vision_offload_mode(next());
     else if (a == "--vision-vram-layers") lp.vision_vram_layers = axd::cli::parse_strict_int_flag(next(), "--vision-vram-layers");
+    else if (a == "--vision-tokens" || a == "--max-soft-tokens") lp.vision_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), "--vision-tokens"));
     else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
     else if (a == "--allow-remote-images") srv_cfg.allow_remote_images = true;
     else if (a == "--host") srv_cfg.host = std::string(next());
@@ -2453,6 +2525,8 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--prefill-chunk") prefill_chunk = std::clamp(axd::cli::parse_strict_int_flag(next(), "--prefill-chunk"), 32, axd::engine::kPrefillChunkSize);
     else if (a == "--device") { lp.device = axd::cli::parse_strict_int_flag(next(), "--device"); lp.devices_list.clear(); }
     else if (a == "--devices") lp.devices_list = parse_int_csv(next());
+    else if (a == "--parallel") lp.parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") lp.tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") lp.gpu_share = parse_double_csv(next());
     else if (a == "--lora") lp.lora_specs.push_back(std::string(next()));
     else if (a == "--threads") lp.threads = axd::cli::parse_strict_int_flag(next(), "--threads");
@@ -2481,8 +2555,10 @@ int cmd_serve(int argc, char** argv) {
       static const std::vector<std::string> kServeFlags = {
           "--model", "--alias", "--model-id", "--drafter", "--no-drafter", "--mmproj", "--no-vision",
           "--models-dir", "--models-max", "--config", "--cache-dir", "--vision-mode", "--vision-vram-layers",
+          "--vision-tokens", "--max-soft-tokens",
           "--allow-local-images", "--allow-remote-images", "--host", "--port", "--api-key", "--cors-origin",
           "--ctx", "--max-slots", "--paged-kv-tokens", "--prefill-chunk", "--device", "--devices",
+          "--parallel", "--tp-link",
           "--gpu-share", "--tensor-split", "--lora", "--threads", "--spec-m", "--relax", "--relax-prose",
           "--no-relax", "--geglu-skip", "--dma-ratio", "--vram-margin-mb", "--wddm-margin-mib",
           "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-mode", "--help"};
@@ -2774,6 +2850,8 @@ int cmd_chat(int argc, char** argv) {
   float temperature = 0.7f;
   int device = 0;
   std::vector<int> devices_list;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   int threads = 0;
@@ -2836,6 +2914,8 @@ int cmd_chat(int argc, char** argv) {
     }
     else if (a == "--device") { device = axd::cli::parse_strict_int_flag(next(), "--device"); devices_list.clear(); }
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = axd::cli::parse_strict_int_flag(next(), "--threads");
@@ -2852,6 +2932,7 @@ int cmd_chat(int argc, char** argv) {
       static const std::vector<std::string> kChatFlags = {
           "--model", "--config", "--cache-dir", "--drafter", "--no-drafter", "--mmproj", "--no-vision",
           "--system", "--reasoning-effort", "--temp", "--max-tokens", "--ctx", "--device", "--devices",
+          "--parallel", "--tp-link",
           "--gpu-share", "--tensor-split", "--lora", "--threads", "--spec-m", "--vram-margin-mb",
           "--wddm-margin-mib", "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-mode", "--help"};
       fail_unknown_flag("vx dense chat", a, kChatFlags);
@@ -2906,6 +2987,11 @@ int cmd_chat(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((devices_list.size() == 2 || devices_list.size() == 4) &&
+       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
@@ -2926,6 +3012,9 @@ int cmd_chat(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
@@ -2942,8 +3031,9 @@ int cmd_chat(int argc, char** argv) {
     mf_holder.reset();
   }
   if (use_dflash && draft_mf) {
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *target_eng, device, max_ctx, 1);
-    draft_mf.reset();
+    dflash_eng = maybe_create_dflash_drafter(
+        "vx dense chat", parallel_pref, draft_mf, *target_eng, device, max_ctx, 1,
+        drafter_vram_reserve, use_dflash, nullptr);
   }
 
   axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get());
@@ -3184,6 +3274,8 @@ int cmd_bench_serve(int argc, char** argv) {
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   int threads = 0;
@@ -3221,6 +3313,8 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
     else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
@@ -3290,6 +3384,11 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
+  popts.parallel_pref = parallel_pref;
+  popts.tp_link_mode = tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((devices_list.size() == 2 || devices_list.size() == 4) &&
+       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
@@ -3301,6 +3400,9 @@ int cmd_bench_serve(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.max_slots = max_slots;
   ecfg.paged_kv_pool_tokens = paged_kv_tokens;
@@ -3319,8 +3421,9 @@ int cmd_bench_serve(int argc, char** argv) {
     mf_holder.reset();
   }
   if (use_dflash && draft_mf) {
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *target_eng, device, max_ctx, max_slots);
-    draft_mf.reset();
+    dflash_eng = maybe_create_dflash_drafter(
+        "vx dense bench-serve", parallel_pref, draft_mf, *target_eng, device, max_ctx, max_slots,
+        drafter_vram_reserve, use_dflash, nullptr);
   }
 
   // Encode all prompt items (optionally prepending a shared system prefix to exercise Radix Prefix Sharing)

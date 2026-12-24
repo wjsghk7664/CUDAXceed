@@ -3528,8 +3528,11 @@ void test_v040_usability_suite() {
                        html.find("edit_conflict") != std::string::npos &&
                        html.find("pinnedChatId") != std::string::npos &&
                        html.find("cm.text.length > ex.text.length") == std::string::npos &&
-                       html.find("chosenModel !== \"default\"") == std::string::npos,
-                   "R3/R4/R5 + BX WebUI: Dense WebUI includes Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, and quota fallback");
+                       html.find("chosenModel !== \"default\"") == std::string::npos &&
+                       html.find("zh: {") != std::string::npos &&
+                       html.find("detectDefaultLang") != std::string::npos &&
+                       html.find("indexedDB") == std::string::npos,
+                   "R3/R4/R5 + BX + Wave3 WebUI: Dense WebUI includes EN/KO/ZH-CN i18n, Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, quota fallback, and zero IDB CRDT bloat");
       }
 
       fs::remove_all(p0dir, ec);

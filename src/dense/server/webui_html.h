@@ -140,7 +140,7 @@ footer{background:var(--panel);border-top:1px solid var(--border);padding:10px 1
       </div>
       <div class="hdr-right">
         <span class="pill" id="kvPill" title="KV Pool"><span id="kvTxt">KV --</span> <span class="kv-bar"><span class="kv-fill" id="kvFill"></span></span></span>
-        <button class="icon-btn" id="langBtn">KO/EN</button>
+        <button class="icon-btn" id="langBtn">EN/KO/中文</button>
         <button class="icon-btn" id="themeBtn">Theme</button>
         <button class="icon-btn" id="settingsBtn">Settings</button>
       </div>
@@ -212,10 +212,29 @@ const I18N = {
     emptyDesc: "OpenAI / Anthropic / Ollama API, Paged KV 프리픽스 캐시, 비전 이미지 드래그·붙여넣기, 실시간 속도를 지원하는 오프라인 WebUI입니다.",
     thinking: "추론 과정", copy: "복사", copied: "복사됨", regen: "재생성", edit: "편집",
     loadingModel: "GPU VRAM에 모델 가중치를 불러오는 중입니다...", ready: "준비됨", offline: "오프라인"
+  },
+  zh: {
+    newChat: "+ 新对话", settings: "设置", systemPrompt: "系统提示词",
+    jsonSchema: "JSON Schema (结构化输出)", send: "发送", stop: "停止",
+    placeholder: "输入消息... (Enter 发送，Shift+Enter 换行，Ctrl+V 粘贴图片)",
+    emptyTitle: "CUDAXceed 本地推理游乐场",
+    emptyDesc: "零依赖本地 CUDA 推理界面，原生支持 OpenAI / Anthropic / Ollama API、Paged KV 前缀缓存、视觉图片粘贴与实时性能遥测。",
+    thinking: "思考过程", copy: "复制", copied: "已复制", regen: "重新生成", edit: "编辑",
+    loadingModel: "正在将模型权重加载到 GPU 显存...", ready: "就绪", offline: "离线"
   }
 };
 
-let lang = localStorage.getItem("cx_lang") || ((navigator.language || "").toLowerCase().startsWith("ko") ? "ko" : "en");
+function detectDefaultLang(){
+  const nl = (navigator.language || "").toLowerCase();
+  if (nl.startsWith("ko")) return "ko";
+  if (nl.startsWith("zh")) return "zh";
+  return "en";
+}
+function loc3(enStr, koStr, zhStr){
+  return lang === "ko" ? koStr : (lang === "zh" ? zhStr : enStr);
+}
+let lang = localStorage.getItem("cx_lang") || detectDefaultLang();
+if (!I18N[lang]) lang = "en";
 let theme = localStorage.getItem("cx_theme") || "dark";
 const CHAT_KEY_PFX = "cx_chat_";
 const CHAT_ORDER_KEY = "cx_chat_order";
@@ -597,11 +616,11 @@ function renderRecoveredDraftBanner(){
     acts.style.cssText = "display:inline-flex;gap:6px;flex-shrink:0;";
     const rb = document.createElement("button");
     rb.className = "msg-act";
-    rb.textContent = lang === "ko" ? "현재 대화로 복구" : "Restore to Current Chat";
+    rb.textContent = loc3("Restore to Current Chat", "현재 대화로 복구", "恢复到当前对话");
     rb.onclick = () => { restoreRecoveredDraftToActive(item.id); };
     const db = document.createElement("button");
     db.className = "msg-act";
-    db.textContent = lang === "ko" ? "버리기" : "Discard";
+    db.textContent = loc3("Discard", "버리기", "丢弃");
     db.onclick = () => { discardRecoveredDraft(item.id); };
     acts.appendChild(rb);
     acts.appendChild(db);
@@ -916,7 +935,7 @@ function showEditConflictBanner(isDeleted = false){
     acts.style.cssText = "display:inline-flex;gap:6px;flex-shrink:0;";
     const keepBtn = document.createElement("button");
     keepBtn.className = "msg-act";
-    keepBtn.textContent = lang === "ko" ? "초안 유지·편집 종료" : "Keep Draft & Close";
+    keepBtn.textContent = loc3("Keep Draft & Close", "초안 유지·편집 종료", "保留草稿并关闭");
     keepBtn.onclick = () => {
       const editOwnerId = editingState ? editingState.chatId : null;
       clearEditMode(false);
@@ -926,7 +945,7 @@ function showEditConflictBanner(isDeleted = false){
     };
     const discBtn = document.createElement("button");
     discBtn.className = "msg-act";
-    discBtn.textContent = lang === "ko" ? "초안 삭제" : "Discard Draft";
+    discBtn.textContent = loc3("Discard Draft", "초안 삭제", "丢弃草稿");
     discBtn.onclick = () => {
       const wasOrphaned = Boolean(editingState && editingState.orphaned);
       clearEditMode(true);
@@ -1045,11 +1064,11 @@ function showEditMode(chatId, msgId, baseRev, displayIdx, origText = "", baseDis
     promptEl.parentNode.insertBefore(eb, promptEl);
   }
   const num = (typeof displayIdx === "number" && displayIdx >= 0) ? (displayIdx + 1) : 1;
-  const label = lang === "ko" ? `메시지 #${num} 편집 중 (전송 시 반영)` : `Editing message #${num} (applied on send)`;
+  const label = loc3(`Editing message #${num} (applied on send)`, `메시지 #${num} 편집 중 (전송 시 반영)`, `正在编辑第 #${num} 条消息（发送时生效）`);
   eb.innerHTML = `<span>${label}</span>`;
   const cb = document.createElement("button");
   cb.className = "msg-act";
-  cb.textContent = lang === "ko" ? "취소" : "Cancel";
+  cb.textContent = loc3("Cancel", "취소", "取消");
   cb.onclick = () => {
     clearEditMode(true);
   };
@@ -1060,7 +1079,7 @@ function applyI18n(){
   $("newChatBtn").textContent = t("newChat");
   $("settingsBtn").textContent = t("settings");
   $("promptBox").placeholder = t("placeholder");
-  $("langBtn").textContent = lang === "ko" ? "EN" : "KO";
+  $("langBtn").textContent = lang === "ko" ? "中文" : (lang === "zh" ? "EN" : "KO");
   $("themeBtn").textContent = theme === "dark" ? "Light" : "Dark";
   sendBtn.textContent = abortCtrl ? t("stop") : t("send");
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
@@ -1184,7 +1203,7 @@ function wireCopyButtons(container, blocks){
     item.className = "chat-item" + (c.id === activeChatId ? " active" : "");
     const title = document.createElement("span");
     title.className = "chat-title";
-    title.textContent = c.title || (lang === "ko" ? "새 대화" : "New Chat");
+    title.textContent = c.title || loc3("New Chat", "새 대화", "新对话");
     const del = document.createElement("button");
     del.className = "chat-del";
     del.innerHTML = "&times;";
@@ -1397,8 +1416,8 @@ function renderImageStrip(){
       const lbl = document.createElement("span");
       lbl.className = "img-status";
       lbl.textContent = slot.status === "error"
-        ? (lang === "ko" ? "읽기 실패" : "Read failed")
-        : (lang === "ko" ? "읽는 중..." : "Loading...");
+        ? loc3("Read failed", "읽기 실패", "读取失败")
+        : loc3("Loading...", "읽는 중...", "读取中...");
       box.appendChild(lbl);
     }
     const rm = document.createElement("button");
@@ -2156,7 +2175,7 @@ $("exportJsonBtn").onclick = () => {
   a.download = (c.title || "chat").replace(/[^\w.-]+/g, "_") + ".json";
   a.click();
 };
-$("langBtn").onclick = () => { lang = lang === "ko" ? "en" : "ko"; localStorage.setItem("cx_lang", lang); applyI18n(); renderSidebar(); };
+$("langBtn").onclick = () => { lang = lang === "en" ? "ko" : (lang === "ko" ? "zh" : "en"); localStorage.setItem("cx_lang", lang); applyI18n(); renderSidebar(); };
 $("themeBtn").onclick = () => { theme = theme === "dark" ? "light" : "dark"; applyTheme(); };
 $("settingsBtn").onclick = () => $("settingsPane").classList.toggle("open");
 $("closeSettingsBtn").onclick = () => $("settingsPane").classList.remove("open");

@@ -1,15 +1,21 @@
 # CUDAXceed Universal Dense / VLM Engine (`vxdense_host` + `vxdense_cuda`).
-# Unifies AmpereXceed-Dense (FITQ-128 & FITQ 1.0 IMMA, 32-slot Continuous Batching, Paged KV),
-# BlackwellXceed-Dense (5th-gen NVFP4 / W4A4 / MXFP8 sm_120a / sm_121a), and VoltaXceed-Dense (VTQ 1.0 sm_70).
+# Unifies VoltaXceed-Dense (VTQ 1.0 sm_70, TP=2/TP=4 Extreme Collectives, Split-K Flash-Decoding),
+# AmpereXceed-Dense (FITQ-128 & FITQ 1.0 INT4 TC / IMMA, 32-slot Continuous Batching, Paged KV, TP=2),
+# AdaXceed-Dense (sm_89 zero-scratch NVFP4->FP8 QMMA, AdaPair-S8, 9.74x d512 prefill, zero-D2H SpecInfer),
+# and BlackwellXceed-Dense (5th-gen NVFP4 / W4A4 / MXFP8 sm_120a / sm_121a, KvPagePool, PP/TP2).
 
 add_library(vxdense_host STATIC
   src/dense/fitq/fitq_dense_model.cpp
+  src/dense/gguf/gguf_writer.cpp
+  src/dense/engine/kv_page_pool.cpp
   src/dense/tokenizer/tokenizer.cpp
   src/dense/model/dense_model.cpp
   src/dense/model/lora.cpp
+  src/dense/lora/lora_adapter.cpp
   src/dense/plan/dense_planner.cpp
   src/dense/kern/cpu_fitq_avx2.cpp
   src/dense/kern/cpu_fitq1_avx2.cpp
+  src/dense/spec/batch_scheduler_core.cpp
   src/dense/spec/json_grammar.cpp
   src/dense/spec/prose.cpp
   src/dense/server/openai_server.cpp
@@ -45,6 +51,9 @@ if(VX_CUDA)
     src/dense/kern/gpu_fitq1.cu
     src/dense/engine/hybrid_engine.cu
     src/dense/engine/fitq1_engine_backend.cu
+    src/dense/engine/fitq1_tp2_backend.cu
+    src/dense/engine/tp2_engine.cu
+    src/dense/engine/pp_engine.cu
     src/dense/vision/vision_encoder.cu
     src/dense/spec/dflash_drafter.cu
     src/dense/spec/speculative.cpp
@@ -85,4 +94,20 @@ if(VX_CUDA)
     target_link_libraries(vxcuda PUBLIC vxdense_cuda)
     target_link_libraries(vxdense_cuda PUBLIC vxcuda)
   endif()
+endif()
+
+# Wave 3 Dense/VLM Hyper-W3 & Convergence Policy Fixture (host-runnable in both VX_CUDA=OFF and ON!)
+enable_testing()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/dense_hyper_w3_fixture.cpp")
+  add_executable(dense_hyper_w3_fixture tests/dense_hyper_w3_fixture.cpp)
+  target_include_directories(dense_hyper_w3_fixture BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/dense")
+  target_include_directories(dense_hyper_w3_fixture SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+  if(MSVC)
+    target_compile_options(dense_hyper_w3_fixture PRIVATE /wd4100 /wd4189 /wd4244 /wd4267 /wd4324 /wd4456 /wd4458)
+  endif()
+  target_link_libraries(dense_hyper_w3_fixture PRIVATE vxdense_host)
+  if(VX_CUDA)
+    target_link_libraries(dense_hyper_w3_fixture PRIVATE vxdense_cuda)
+  endif()
+  add_test(NAME dense-hyper-w3-fixture COMMAND dense_hyper_w3_fixture)
 endif()
