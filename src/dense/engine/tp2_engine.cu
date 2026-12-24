@@ -4965,13 +4965,13 @@ struct GgufTpState {
     page_table_dirty = true;
     last_tree_m = 0;
     if (!cleanup_err.empty()) {
-      vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
-               "recovery CUDA error(s): {}",
-               caller, world, flags_str, cleanup_err);
+      vx::fail_kv_invalidated("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
+                              "recovery CUDA error(s): {}",
+                              caller, world, flags_str, cleanup_err);
     }
-    vx::fail("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
-             "row barriers, inboxes, KV state, and decode graphs reset",
-             caller, world, flags_str);
+    vx::fail_kv_invalidated("Tp2Impl::{}: TP={} collective peer wait timed out ({}); "
+                            "row barriers, inboxes, KV state, and decode graphs reset",
+                            caller, world, flags_str);
   }
 
   void merge_sharded_argmax(int M, int32_t* out_argmax) const {
