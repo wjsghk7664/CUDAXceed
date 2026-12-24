@@ -2115,14 +2115,27 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
   const bool want_lora = has_opt(opt, "lora");
   const bool want_remote_aux =
       has_opt(opt, "remote-aux") || (std::getenv("VX_M5_REMOTE_AUX") && *std::getenv("VX_M5_REMOTE_AUX"));
+  auto eq_ci_opt = [](std::string s) {
+    s = cli::trim_ascii(s);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+  };
+  const std::string par_low = has_opt(opt, "parallel") ? eq_ci_opt(opt.at("parallel")) : std::string();
+  const std::string pp_env_low =
+      (std::getenv("VX_M5_PP") && *std::getenv("VX_M5_PP")) ? eq_ci_opt(std::getenv("VX_M5_PP")) : std::string();
+  const bool want_pp =
+      has_opt(opt, "pp-peer") ||
+      (std::getenv("VX_M5_PP_PEER") && *std::getenv("VX_M5_PP_PEER")) ||
+      par_low == "pp" || par_low == "pp-pure" ||
+      pp_env_low == "1" || pp_env_low == "true" || pp_env_low == "on" || pp_env_low == "pure";
   const bool want_dflash2 =
       (std::getenv("VX_DFLASH2_MODEL") && *std::getenv("VX_DFLASH2_MODEL")) ||
       (std::getenv("VX_DFLASH2_TAP_DIR") && *std::getenv("VX_DFLASH2_TAP_DIR"));
 
-  if ((want_lora || want_remote_aux) && !has_vtq_routed_experts) {
+  if ((want_lora || want_remote_aux || want_pp) && !has_vtq_routed_experts) {
     fail("mistral5: {} requires a VTQ-quantized Mistral 5 GGUF (routed ffn_up_exps/ffn_down_exps in VTQ format); "
          "non-VTQ/FITQ models are not supported by vtq_mod",
-         want_lora ? "--lora" : "--remote-aux");
+         want_lora ? "--lora" : (want_remote_aux ? "--remote-aux" : "--pp-peer / PP mode"));
   }
 
   if (const char* env = std::getenv("VX_M5_ENGINE"); env && *env) {
@@ -2142,8 +2155,8 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
   // vtq_mod strictly requires VTQ routed experts; never route FITQ or non-VTQ GGUF models there.
   if (!has_vtq_routed_experts) return false;
 
-  // 40GbE RemoteAux, LoRA adapters, and DFlash2/DMTP Mistral 5 features live in vtq_mod.
-  if (want_lora || want_remote_aux || want_dflash2) return true;
+  // 40GbE RemoteAux, Hybrid TP x PP, LoRA adapters, and DFlash2/DMTP Mistral 5 features live in vtq_mod.
+  if (want_lora || want_remote_aux || want_pp || want_dflash2) return true;
 
   // Normalize GPU selection aliases (--device / --gpus / --devices / --tensor-split) before probing.
   Opt norm = opt;

@@ -832,7 +832,8 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
       } else {
         fail("deepseek_v41: tokenizer.json or GGUF vocab not found near '{}' (pass --tok-dir DIR)", mpath);
       }
-      if (v.chat_template.empty()) {
+      // Official DeepSeek-V4.1 chat_template.jinja uses Python `dict(msg, ...)` kwargs which minja cannot evaluate.
+      if (v.chat_template.empty() || v.chat_template.find("dict(") != std::string::npos) {
         v.chat_template = default_deepseek_v41_chat_template();
       }
     } else
