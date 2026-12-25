@@ -553,18 +553,24 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
       const size_t dma_b = std::max(
           static_cast<size_t>(max_batch_) * hidden_size_ * sizeof(__half),
           static_cast<size_t>(max_batch_) * Hy4Constants::kMoeLatentDim * sizeof(float));
+      bool dma_ok = true;
       for (int r = 0; r < W; ++r) {
         cudaSetDevice(ranks_[r]->device);
         ranks_[r]->p2p_dma_bytes = dma_b;
         ranks_[r]->p2p_dma_buf[0] = static_cast<uint8_t*>(ranks_[r]->gpu_alloc(dma_b + 4096));
         ranks_[r]->p2p_dma_buf[1] = static_cast<uint8_t*>(ranks_[r]->gpu_alloc(dma_b + 4096));
+        if (!ranks_[r]->p2p_dma_buf[0] || !ranks_[r]->p2p_dma_buf[1]) dma_ok = false;
         if (r < 2) {
           ranks_[r]->p2p_pcie_buf = static_cast<uint8_t*>(ranks_[r]->gpu_alloc(dma_b + 4096));
+          if (!ranks_[r]->p2p_pcie_buf) dma_ok = false;
         }
         (void)cudaEventCreateWithFlags(&ranks_[r]->ev_ar_in, cudaEventDisableTiming);
         (void)cudaEventCreateWithFlags(&ranks_[r]->ev_ar_rs, cudaEventDisableTiming);
         (void)cudaEventCreateWithFlags(&ranks_[r]->ev_ar_ag, cudaEventDisableTiming);
         (void)cudaEventCreateWithFlags(&ranks_[r]->ev_ar_bc, cudaEventDisableTiming);
+      }
+      if (!dma_ok) {
+        for (int r = 0; r < W; ++r) ranks_[r]->p2p_dma_bytes = 0;
       }
       p2p_all_ok_ = true;
     }
@@ -968,7 +974,8 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
     const bool non_sm70_scr_ok =
         (rk.cc == 70) ||
         (rk.sc_mid_act128 != nullptr && rk.sc_eng_raw_4[0] && rk.sc_eng_raw_4[1] &&
-         rk.sc_eng_raw_4[2] && rk.sc_eng_raw_4[3]);
+         rk.sc_eng_raw_4[2] && rk.sc_eng_raw_4[3] &&
+         (W <= 1 || !p2p_enabled_ || (rk.d_p2p_f16 != nullptr && rk.d_p2p_f32 != nullptr)));
     const bool scratch_ok = rk.sc_pos && rk.sc_exp_mid && rk.sc_emb && rk.sc_h4 && rk.sc_x &&
                             rk.sc_lat_in && rk.sc_lat_out && rk.sc_lat_out16 && rk.sc_shexp_out &&
                             rk.sc_sub && rk.sc_final_h && sm70_scr_ok && non_sm70_scr_ok &&
@@ -1735,7 +1742,10 @@ void Hy4Engine::allreduce_f16_inplace(std::vector<__half*>& rank_bufs, int elems
   }
 
   // Fast GPU-direct P2P / NVLink path: ZERO host bounce, ZERO CPU sync, 100% race-free!
-  if (p2p_enabled_ && elems <= max_batch_ * hidden_size_ && ranks_[0]->d_p2p_f16) {
+  const bool p2p_f16_ready =
+      p2p_enabled_ && elems <= max_batch_ * hidden_size_ && ranks_[0]->d_p2p_f16 &&
+      (W != 2 || ranks_[1]->d_p2p_f16 != nullptr);
+  if (p2p_f16_ready) {
     static const bool no_ar2 = []() {
       const char* s = std::getenv("VX_HY4_NO_NVLINK_AR2");
       return (s && s[0] == '1');
@@ -1745,7 +1755,12 @@ void Hy4Engine::allreduce_f16_inplace(std::vector<__half*>& rank_bufs, int elems
       return !(s && s[0] == '1');
     }();
     const int ar2_stride_f16 = 16 * hidden_size_ * 2;
-    if (!no_ar2 && W == 2 && elems <= 16 * hidden_size_ && ranks_[0]->d_ar2_stage && ranks_[1]->d_ar2_stage) {
+    const bool ar2_ready =
+        !no_ar2 && W == 2 && elems <= 16 * hidden_size_ &&
+        ranks_[0]->d_ar2_stage && ranks_[1]->d_ar2_stage &&
+        ranks_[0]->d_ar2_seq && ranks_[1]->d_ar2_seq &&
+        ranks_[0]->d_ar2_flags && ranks_[1]->d_ar2_flags;
+    if (ar2_ready) {
       auto& rk0 = *ranks_[0];
       auto& rk1 = *ranks_[1];
       if (use_lamport_ar && (elems & 7) == 0) {
@@ -1865,13 +1880,21 @@ void Hy4Engine::allreduce_f32_inplace(std::vector<float*>& rank_bufs, int elems)
   }
 
   // Fast GPU-direct P2P / NVLink path: ZERO host bounce, ZERO CPU sync, 100% race-free!
-  if (p2p_enabled_ && elems <= max_batch_ * Hy4Constants::kMoeLatentDim && ranks_[0]->d_p2p_f32) {
+  const bool p2p_f32_ready =
+      p2p_enabled_ && elems <= max_batch_ * Hy4Constants::kMoeLatentDim && ranks_[0]->d_p2p_f32 &&
+      (W != 2 || ranks_[1]->d_p2p_f32 != nullptr);
+  if (p2p_f32_ready) {
     static const bool no_ar2 = []() {
       const char* s = std::getenv("VX_HY4_NO_NVLINK_AR2");
       return (s && s[0] == '1');
     }();
     const int ar2_stride_f32 = 16 * hidden_size_;
-    if (!no_ar2 && W == 2 && elems <= 16 * Hy4Constants::kMoeLatentDim && ranks_[0]->d_ar2_stage && ranks_[1]->d_ar2_stage) {
+    const bool ar2_ready =
+        !no_ar2 && W == 2 && elems <= 16 * Hy4Constants::kMoeLatentDim &&
+        ranks_[0]->d_ar2_stage && ranks_[1]->d_ar2_stage &&
+        ranks_[0]->d_ar2_seq && ranks_[1]->d_ar2_seq &&
+        ranks_[0]->d_ar2_flags && ranks_[1]->d_ar2_flags;
+    if (ar2_ready) {
       auto& rk0 = *ranks_[0];
       auto& rk1 = *ranks_[1];
       cudaSetDevice(rk0.device);
@@ -3487,7 +3510,9 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
       return (s && s[0] == '1');
     }();
     const bool use_dual_native = (W == 2 && p2p_enabled_ && !no_ar2 &&
-                                  ranks_[0]->d_ar2_stage != nullptr && ranks_[1]->d_ar2_stage != nullptr);
+                                  ranks_[0]->d_ar2_stage != nullptr && ranks_[1]->d_ar2_stage != nullptr &&
+                                  ranks_[0]->d_ar2_seq != nullptr && ranks_[1]->d_ar2_seq != nullptr &&
+                                  ranks_[0]->d_ar2_flags != nullptr && ranks_[1]->d_ar2_flags != nullptr);
     if (W == 2 && !use_dual_native) {
       cudaSetDevice(ranks_[1]->device);
       cudaEventRecord(ranks_[1]->ev_pre, ranks_[1]->stream);
