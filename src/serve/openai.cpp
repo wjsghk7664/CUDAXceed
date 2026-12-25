@@ -290,13 +290,15 @@ class Router {
 
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
          bool mistral_dialect = false, bool strict_tools = false, int32_t require_tool_token_id = -1,
-         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false, bool parallel_tools = true)
+         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false, bool parallel_tools = true,
+         bool hy4_dialect = false)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
         parallel_tools_(parallel_tools),
         mistral_dialect_(mistral_dialect),
         gemma4_dialect_(gemma4_dialect),
-        strip_think_leading_nl_(reasoning && gemma4_dialect),
+        hy4_dialect_(hy4_dialect),
+        strip_think_leading_nl_(reasoning && (gemma4_dialect || hy4_dialect)),
         strict_tools_(strict_tools),
         require_tool_token_id_(require_tool_token_id),
         require_think_end_token_id_(require_think_end_token_id),
@@ -416,25 +418,29 @@ class Router {
     MistralHeader,
     MistralArgs,
     Gemma4Call,
+    Hy4Call,
   };
 
   const std::string& think_open_tag() const {
     static const std::string kQ = "<think>";
     static const std::string kM = "[THINK]";
     static const std::string kG = "<|channel>thought";
-    return gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ);
+    static const std::string kH = "<think:opensource>";
+    return hy4_dialect_ ? kH : (gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ));
   }
   const std::string& think_close_tag() const {
     static const std::string kQ = "</think>";
     static const std::string kM = "[/THINK]";
     static const std::string kG = "<channel|>";
-    return gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ);
+    static const std::string kH = "</think:opensource>";
+    return hy4_dialect_ ? kH : (gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ));
   }
   const std::string& tool_open_tag() const {
     static const std::string kQ = "<tool_call>";
     static const std::string kM = "[TOOL_CALLS]";
     static const std::string kG = "<|tool_call>";
-    return gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ);
+    static const std::string kH = "<tool_call:opensource>";
+    return hy4_dialect_ ? kH : (gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ));
   }
 
   static std::string trim_ws(std::string_view sv) {
@@ -614,6 +620,8 @@ class Router {
         emit(Part::Content, "[TOOL_CALLS]" + m_raw_hdr_ + "[ARGS]" + cur_tc_.args);
       } else if (gemma4_dialect_) {
         emit(Part::Content, "<|tool_call>" + g4_raw_body_ + "<tool_call|>");
+      } else if (hy4_dialect_) {
+        emit(Part::Content, "<tool_call:opensource>" + g4_raw_body_ + "</tool_call:opensource>");
       }
     } else {
       ++n_tools_;
@@ -632,8 +640,9 @@ class Router {
   }
 
   void reset_tool_state() {
-    tool_phase_ = gemma4_dialect_ ? ToolPhase::Gemma4Call
-                                  : (mistral_dialect_ ? ToolPhase::MistralHeader : ToolPhase::Header);
+    tool_phase_ = hy4_dialect_ ? ToolPhase::Hy4Call
+                               : (gemma4_dialect_ ? ToolPhase::Gemma4Call
+                                                  : (mistral_dialect_ ? ToolPhase::MistralHeader : ToolPhase::Header));
     tool_started_ = false;
     suppressed_tool_ = false;
     cur_tc_ = ToolCall{};
@@ -860,6 +869,51 @@ class Router {
     return true;
   }
 
+  // Parser for Tencent Hy4.1-flash native tool-call XML:
+  //   NAME<arg_key:opensource>KEY</arg_key:opensource><arg_value:opensource>VAL</arg_value:opensource>...
+  // Also accepts JSON object fallback `{ "name": ..., "arguments": ... }`.
+  static bool parse_hy4_tool_call(const std::string& body, ToolCall& tc) {
+    static constexpr std::string_view kAkOpen = "<arg_key:opensource>";
+    static constexpr std::string_view kAkClose = "</arg_key:opensource>";
+    static constexpr std::string_view kAvOpen = "<arg_value:opensource>";
+    static constexpr std::string_view kAvClose = "</arg_value:opensource>";
+    const std::string trimmed = trim_ws(body);
+    if (trimmed.empty()) return false;
+    if (trimmed[0] == '{') return parse_json_call(trimmed, tc);
+    const size_t first_key = trimmed.find(kAkOpen);
+    if (first_key == std::string::npos) {
+      tc.name = trimmed;
+      tc.args = "{}";
+      return !tc.name.empty();
+    }
+    tc.name = trim_ws(std::string_view(trimmed.data(), first_key));
+    if (tc.name.empty()) return false;
+    json args = json::object();
+    size_t pos = first_key;
+    while (pos < trimmed.size()) {
+      const size_t ko = trimmed.find(kAkOpen, pos);
+      if (ko == std::string::npos) break;
+      const size_t kc = trimmed.find(kAkClose, ko + kAkOpen.size());
+      if (kc == std::string::npos) return false;
+      const std::string key = trim_ws(std::string_view(trimmed.data() + ko + kAkOpen.size(), kc - (ko + kAkOpen.size())));
+      const size_t vo = trimmed.find(kAvOpen, kc + kAkClose.size());
+      if (vo == std::string::npos) return false;
+      const size_t vc = trimmed.find(kAvClose, vo + kAvOpen.size());
+      if (vc == std::string::npos) return false;
+      const std::string raw_val = trimmed.substr(vo + kAvOpen.size(), vc - (vo + kAvOpen.size()));
+      if (!key.empty()) {
+        try {
+          args[key] = parse_json_bounded(raw_val);
+        } catch (const std::exception&) {
+          args[key] = raw_val;
+        }
+      }
+      pos = vc + kAvClose.size();
+    }
+    tc.args = args.dump(-1, ' ', false, json::error_handler_t::replace);
+    return true;
+  }
+
   enum class ParamCloseKind : uint8_t { None, ParamTag, OuterClose };
   struct ParamCloseMatch {
     ParamCloseKind kind = ParamCloseKind::None;
@@ -971,6 +1025,19 @@ class Router {
         finish_tool_call();
       } else {
         emit(Part::Content, "<|tool_call>" + rb_);
+      }
+      reset_tool_state();
+      return;
+    }
+    if (tool_phase_ == ToolPhase::Hy4Call) {
+      ToolCall tc;
+      if (!strict_tools_ && parse_hy4_tool_call(rb_, tc)) {
+        g4_raw_body_ = rb_;
+        start_tool_call(tc.name);
+        emit_tool_arg_delta(tc.args);
+        finish_tool_call();
+      } else {
+        emit(Part::Content, "<tool_call:opensource>" + rb_);
       }
       reset_tool_state();
       return;
@@ -1097,7 +1164,7 @@ class Router {
           if (rb_.compare(0, open_think.size(), open_think) == 0) {
             think_ws_.clear();
             rb_.erase(0, open_think.size());
-            strip_think_leading_nl_ = gemma4_dialect_;
+            strip_think_leading_nl_ = gemma4_dialect_ || hy4_dialect_;
             state_ = State::Reasoning;
             continue;
           }
@@ -1151,6 +1218,14 @@ class Router {
             return;
           }
           const std::string& open = tool_open_tag();
+          if (hy4_dialect_) {
+            static const std::string kHy4WrapOpen = "<tool_calls:opensource>";
+            static const std::string kHy4WrapClose = "</tool_calls:opensource>";
+            for (const std::string* w : {&kHy4WrapOpen, &kHy4WrapClose}) {
+              const size_t wp = rb_.find(*w);
+              if (wp != std::string::npos) rb_.erase(wp, w->size());
+            }
+          }
           const size_t p = rb_.find(open);
           if (p != std::string::npos) {
             std::string before = rb_.substr(0, p);
@@ -1525,6 +1600,25 @@ class Router {
               state_ = State::ContentStart;
               continue;
             }
+            case ToolPhase::Hy4Call: {
+              static const std::string close_h4 = "</tool_call:opensource>";
+              const size_t p_close = rb_.find(close_h4);
+              if (p_close == std::string::npos) return;
+              const std::string body = rb_.substr(0, p_close);
+              rb_.erase(0, p_close + close_h4.size());
+              ToolCall tc;
+              if (parse_hy4_tool_call(body, tc)) {
+                g4_raw_body_ = body;
+                start_tool_call(tc.name);
+                emit_tool_arg_delta(tc.args);
+                finish_tool_call();
+              } else {
+                emit(Part::Content, "<tool_call:opensource>" + body + close_h4);
+              }
+              reset_tool_state();
+              state_ = State::ContentStart;
+              continue;
+            }
           }
           return;
         }
@@ -1538,6 +1632,7 @@ class Router {
   bool suppressed_tool_ = false;
   bool mistral_dialect_ = false;
   bool gemma4_dialect_ = false;
+  bool hy4_dialect_ = false;
   bool strip_think_leading_nl_ = false;
   bool strict_tools_ = false;
   int32_t require_tool_token_id_ = -1;
@@ -2321,6 +2416,7 @@ struct Api::Impl {
   int32_t think_end = -1;
   bool mistral_dialect = false;
   bool gemma4_dialect = false;
+  bool hy4_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
   mutable std::mutex resp_store_mu;
   std::shared_ptr<ResponseStore> resp_store;
@@ -2372,11 +2468,15 @@ struct Api::Impl {
     const int32_t g_think_s = find_active("<|channel>");
     const int32_t g_think_e = find_active("<channel|>");
     const int32_t g_tool = find_active("<|tool_call>");
+    const int32_t h_think_s = find_active("<think:opensource>");
+    const int32_t h_think_e = find_active("</think:opensource>");
+    const int32_t h_tool = find_active("<tool_call:opensource>");
     mistral_dialect = (m_think_s >= 0 || m_tool >= 0) && q_think_s < 0 && q_tool < 0;
     gemma4_dialect = !mistral_dialect && (g_think_e >= 0 || g_tool >= 0) && q_think_s < 0 && q_tool < 0;
-    think_start = (q_think_s >= 0) ? q_think_s : (m_think_s >= 0 ? m_think_s : g_think_s);
+    hy4_dialect = !mistral_dialect && !gemma4_dialect && (h_think_s >= 0 || h_think_e >= 0 || h_tool >= 0) && q_think_s < 0;
+    think_start = (q_think_s >= 0) ? q_think_s : (m_think_s >= 0 ? m_think_s : (g_think_s >= 0 ? g_think_s : h_think_s));
     think_header = gemma4_dialect ? find_active("thought") : -1;
-    think_end = (q_think_e >= 0) ? q_think_e : (m_think_e >= 0 ? m_think_e : g_think_e);
+    think_end = (q_think_e >= 0) ? q_think_e : (m_think_e >= 0 ? m_think_e : (g_think_e >= 0 ? g_think_e : h_think_e));
     auto ws = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(std::max<int32_t>(0, nv)), 0);
     for (int32_t id = 0; id < nv; ++id) {
       if (tok.is_special(id) || tok.type(id) == kTokUnused) continue;
@@ -2991,6 +3091,44 @@ struct Api::Impl {
   // (integer / number / boolean / string enum exact; other strings and objects as multi-line free text allowing
   // HTML/JSX/XML/C++ '<' lines and excluding only the exact '</parameter>' closing tag line).
   std::string tool_gbnf(const json& tools, const std::string& only, bool parallel, bool after_trigger = false) const {
+    if (hy4_dialect) {
+      std::string g, alts;
+      int n_fn = 0;
+      for (const auto& t : tools) {
+        const json& fn = t.contains("function") ? t["function"] : t;
+        const std::string name = fn.value("name", std::string());
+        if (name.empty() || (!only.empty() && name != only)) continue;
+        std::string arg_alts;
+        if (fn.contains("parameters") && fn["parameters"].is_object() &&
+            fn["parameters"].contains("properties") && fn["parameters"]["properties"].is_object()) {
+          for (const auto& [pname, _] : fn["parameters"]["properties"].items()) {
+            const std::string piece =
+                "\"<arg_key:opensource>\" " + gbnf_literal(pname) +
+                " \"</arg_key:opensource><arg_value:opensource>\" vxh4val \"</arg_value:opensource>\"";
+            arg_alts += (arg_alts.empty() ? "" : " | ") + piece;
+          }
+        }
+        const std::string rf = std::format("vxh4f{}", n_fn);
+        if (!arg_alts.empty()) {
+          g += rf + " ::= " + gbnf_literal(name) + " (" + arg_alts + ")* \"</tool_call:opensource>\"\n";
+        } else {
+          g += rf + " ::= " + gbnf_literal(name) + " \"</tool_call:opensource>\"\n";
+        }
+        alts += (alts.empty() ? "" : " | ") + rf;
+        ++n_fn;
+      }
+      if (n_fn == 0) throw ApiError(400, "tool_choice names no declared function", "invalid_request_error", "tool_choice");
+      if (after_trigger) {
+        g += parallel ? ("root ::= (" + alts + ") (vxws vxcall)*\n")
+                      : ("root ::= (" + alts + ")\n");
+      } else {
+        g += parallel ? "root ::= vxcall (vxws vxcall)*\n" : "root ::= vxcall\n";
+      }
+      g += "vxcall ::= \"<tool_call:opensource>\" (" + alts + ")\n";
+      g += "vxws ::= [ \\t\\n]{0,4}\n";
+      g += "vxh4val ::= [^<]{0,4096}\n";
+      return g;
+    }
     if (gemma4_dialect) {
       std::string g, alts, schema_rules;
       int n_fn = 0;
@@ -3251,6 +3389,16 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
     }
     if (!kw.contains("enable_thinking") && !c.thinking_default) kw["enable_thinking"] = false;
+    if (hy4_dialect) {
+      if (kw.contains("reasoning_effort") && kw["reasoning_effort"].is_string()) {
+        const std::string re = kw["reasoning_effort"].get<std::string>();
+        if (re == "none" || re == "off" || re == "false") kw["reasoning_effort"] = "no_think";
+      } else if (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) {
+        kw["reasoning_effort"] = kw["enable_thinking"].get<bool>() ? "high" : "no_think";
+      } else {
+        kw["reasoning_effort"] = c.thinking_default ? "high" : "no_think";
+      }
+    }
     return kw;
   }
 
@@ -3441,15 +3589,16 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>/[THINK],
     // so earlier turns never cause a false positive.
     size_t tail_pos = std::string::npos;
-    for (const std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "[/INST]", "[/TOOL_RESULTS]", "<|turn>model"}) {
+    for (const std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "[/INST]", "[/TOOL_RESULTS]", "<|turn>model",
+                                          "<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>"}) {
       const size_t p = rendered_raw.rfind(marker);
       if (p != std::string::npos && (tail_pos == std::string::npos || p > tail_pos)) tail_pos = p;
     }
     const std::string_view tail = (tail_pos != std::string::npos)
         ? std::string_view(rendered_raw).substr(tail_pos)
         : std::string_view(rendered_raw);
-    const std::string_view open_tag = gemma4_dialect ? "<|channel>" : (mistral_dialect ? "[THINK]" : "<think>");
-    const std::string_view close_tag = gemma4_dialect ? "<channel|>" : (mistral_dialect ? "[/THINK]" : "</think>");
+    const std::string_view open_tag = hy4_dialect ? "<think:opensource>" : (gemma4_dialect ? "<|channel>" : (mistral_dialect ? "[THINK]" : "<think>"));
+    const std::string_view close_tag = hy4_dialect ? "</think:opensource>" : (gemma4_dialect ? "<channel|>" : (mistral_dialect ? "[/THINK]" : "</think>"));
     const size_t o = tail.rfind(open_tag), cl = tail.rfind(close_tag);
     reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
@@ -3817,7 +3966,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       gbnf = tool_gbnf(tools, only, parallel_tools);
       gbnf_param = "tools";
     } else if (choice == "auto" && !tools.is_null() && has_strict_tool(tools)) {
-      const char* trig_str = gemma4_dialect ? "<|tool_call>" : (mistral_dialect ? "[TOOL_CALLS]" : "<tool_call>");
+      const char* trig_str = hy4_dialect ? "<tool_call:opensource>" : (gemma4_dialect ? "<|tool_call>" : (mistral_dialect ? "[TOOL_CALLS]" : "<tool_call>"));
       const int32_t tc_trig = tok.find(trig_str);
       if (tc_trig < 0) {
         throw ApiError(400,
@@ -3903,7 +4052,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const std::string cmpl_id = "chatcmpl-" + random_hex(8);
     if (n_choices == 1) {
       Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools, hy4_dialect);
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs));
       return submit(std::move(g), sink, stream, is_closed);
@@ -3928,7 +4077,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       gk.seed = base_seed + static_cast<uint64_t>(k);
       gk.sampler.seed = gk.seed;
       Router router(reasoning, allow_think_open, tools_active, stops, tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools, hy4_dialect);
       auto sk = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                           std::string(), k, ms, nullptr, k == 0);

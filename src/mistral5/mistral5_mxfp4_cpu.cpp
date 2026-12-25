@@ -2525,7 +2525,7 @@ void vtq_gemm_rows_q14_vnni(const uint8_t* W, int row0, int n_rows, int K,
 // =================================================================================================
 inline void run_quant_unrot_q8(CpuIsa isa, const float* src, int K, Q8Data32* dst_q, float* dst_sc) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) { quantize_unrot_q8_avx2(src, K, dst_q, dst_sc); return; }
+  if (isa >= CpuIsa::Avx2) { quantize_unrot_q8_avx2(src, K, dst_q, dst_sc); return; }
 #else
   (void)isa;
 #endif
@@ -2534,7 +2534,7 @@ inline void run_quant_unrot_q8(CpuIsa isa, const float* src, int K, Q8Data32* ds
 
 inline void run_quant_vtq_rot_q8(CpuIsa isa, const float* src, int K, Q8Data32* dst_q, float* dst_sc) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) { quantize_vtq_rot_q8_avx2(src, K, dst_q, dst_sc); return; }
+  if (isa >= CpuIsa::Avx2) { quantize_vtq_rot_q8_avx2(src, K, dst_q, dst_sc); return; }
 #else
   (void)isa;
 #endif
@@ -2543,7 +2543,7 @@ inline void run_quant_vtq_rot_q8(CpuIsa isa, const float* src, int K, Q8Data32* 
 
 inline void run_quant_vtq_rot_q14(CpuIsa isa, const float* src, int K, Q14Split32* dst_q, float* dst_sc) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) { quantize_vtq_rot_q14_avx2(src, K, dst_q, dst_sc); return; }
+  if (isa >= CpuIsa::Avx2) { quantize_vtq_rot_q14_avx2(src, K, dst_q, dst_sc); return; }
 #else
   (void)isa;
 #endif
@@ -2554,7 +2554,7 @@ inline void run_mxfp4_gemm_rows(CpuIsa isa, const uint8_t* W, int row0, int n_ro
                                 const float* const* x_ptrs, int cn,
                                 float* y_out, int y_stride, bool apply_relu2, float clamp_c) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     const bool use512_t4 = cpu_supports_avx512_mxfp4();
     for (int tb = 0; tb < cn; tb += 4) {
       const int cnt = std::min(4, cn - tb);
@@ -2580,7 +2580,7 @@ inline void run_mxfp4_nm_accum(CpuIsa isa, const uint8_t* W_nm, int D_lat,
                                float* const* y_ptrs) {
   if (n_act <= 0) return;
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     if (cpu_supports_avx512_mxfp4()) {
       mxfp4_nm_accum_avx512(W_nm, D_lat, act_idx, act_hw, n_act, cn, y_ptrs);
     } else {
@@ -2596,7 +2596,7 @@ inline void run_mxfp4_nm_accum(CpuIsa isa, const uint8_t* W_nm, int D_lat,
 
 inline float run_q2opt_dot_q8(CpuIsa isa, const uint8_t* w_row, const Q8Data32* qx, const float* sx, int K) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     if (cpu_supports_avx512_vnni()) return q2opt_dot_q8_vnni(w_row, qx, sx, K);
     return q2opt_dot_q8_avx2(w_row, qx, sx, K);
   }
@@ -2610,7 +2610,7 @@ inline void run_q2opt_dot_q8_multi(CpuIsa isa, const uint8_t* w_row,
                                    const Q8Data32* const* qx_ptrs, const float* const* sx_ptrs,
                                    int cnt, int K, float* out) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     const bool use_vnni = cpu_supports_avx512_vnni();
     for (int tb = 0; tb < cnt; tb += 4) {
       const int n = std::min(4, cnt - tb);
@@ -2628,7 +2628,7 @@ inline void run_q2opt_dot_q8_multi(CpuIsa isa, const uint8_t* w_row,
 inline void run_q2opt_dot_q8_2rows(CpuIsa isa, const uint8_t* w0, const uint8_t* w1,
                                    const Q8Data32* qx, const float* sx, int K, float& o0, float& o1) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     if (cpu_supports_avx512_vnni()) { q2opt_dot_q8_2rows_vnni(w0, w1, qx, sx, K, o0, o1); return; }
     q2opt_dot_q8_2rows_avx2(w0, w1, qx, sx, K, o0, o1);
     return;
@@ -2642,7 +2642,7 @@ inline void run_q2opt_dot_q8_2rows(CpuIsa isa, const uint8_t* w0, const uint8_t*
 
 inline void run_clamped_relu2_vec(CpuIsa isa, const float* src, float* dst, int n, float clamp_c) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) { clamped_relu2_vec_avx2(src, dst, n, clamp_c); return; }
+  if (isa >= CpuIsa::Avx2) { clamped_relu2_vec_avx2(src, dst, n, clamp_c); return; }
 #else
   (void)isa;
 #endif
@@ -2654,7 +2654,7 @@ inline void run_vtq_gemm_rows_q8_t(CpuIsa isa, const uint8_t* W, int row0, int n
                                    const Q8Data32* const* q_ptrs, const float* const* s_ptrs, int cn,
                                    float* y_out, int y_stride, bool apply_relu2, float clamp_c) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     const bool use_vnni = cpu_supports_avx512_vnni();
     for (int tb = 0; tb < cn; tb += 4) {
       const int cnt = std::min(4, cn - tb);
@@ -2692,7 +2692,7 @@ inline void run_vtq_gemm_rows_q14_t(CpuIsa isa, const uint8_t* W, int row0, int 
                                     const Q14Split32* const* q_ptrs, const float* const* s_ptrs, int cn,
                                     float* y_out, int y_stride) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     const bool use_vnni = cpu_supports_avx512_vnni();
     for (int tb = 0; tb < cn; tb += 4) {
       const int cnt = std::min(4, cn - tb);
@@ -2727,7 +2727,7 @@ inline void run_vtq_gemm_rows_q14(CpuIsa isa, CpuWeightFmt fmt, const uint8_t* W
 
 inline void run_axpy(CpuIsa isa, float* dst, const float* src, float w, int n) {
 #if defined(VX_M5_MXFP4_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa >= CpuIsa::Avx2) {
     if (cpu_supports_avx512_mxfp4()) axpy_avx512(dst, src, w, n);
     else axpy_avx2(dst, src, w, n);
     return;

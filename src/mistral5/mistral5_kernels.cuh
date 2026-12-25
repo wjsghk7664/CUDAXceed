@@ -350,6 +350,14 @@ void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
                       const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
                       float* sum_exp_out = nullptr);
 
+// Exact double-precision per-row temperature stats over local vocab shard [v0, v0 + V_local):
+// writes local max(z * inv_t), local sum_i exp(double(z_i * inv_t) - double(local_max)),
+// and local logit z[probe_tok[r] - v0] (or -INF if probe_tok[r] is outside this shard).
+void launch_m5_temp_verify_stats(const float* logits, int R, int V_local, int v0, float inv_t,
+                                 const int32_t* d_probe_tok,
+                                 double* max_out, double* sum_exp_out, float* probe_val_out,
+                                 cudaStream_t s);
+
 // Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
 // using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).
 // When `id_map` is non-null (ascending global IDs), entry `i` maps to global token ID `id_map[i]` instead of `v0 + i`.

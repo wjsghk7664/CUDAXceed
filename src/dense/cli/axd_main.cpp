@@ -3877,6 +3877,7 @@ bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
     std::string arch_lo = arch;
     for (char& c : arch_lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (arch_lo.empty() || arch_lo == "clip" || arch_lo == "qwen4exp" || arch_lo == "mistral5" ||
+        arch_lo == "hy_v4_flash" || arch_lo == "hy_v4_dfly" || arch_lo == "hy_v4_engram" ||
         arch_lo.rfind("deepseek_v41", 0) == 0 ||
         arch_lo.find("moe") != std::string::npos ||
         arch_lo.find("dflash") != std::string::npos ||

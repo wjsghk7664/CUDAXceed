@@ -890,12 +890,13 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
   } else {
     const bool is_m5 = m.mb && m.mb->hp.is_mistral5();
     bool is_g4 = m.mb && m.mb->hp.is_gemma4();
+    const bool is_h4 = m.mb && m.mb->hp.is_hy4();
 #if defined(CX_ENABLE_DENSE_MODELS)
     if (!is_g4 && m.is_dense && m.dense_meta.arch.find("gemma4") != std::string::npos) {
       is_g4 = true;
     }
 #endif
-    m.tmpl = make_fallback_chat_template(*m.tok, is_m5, is_g4);
+    m.tmpl = make_fallback_chat_template(*m.tok, is_m5, is_g4, is_h4);
     std::fprintf(stderr, "[vx] note: GGUF has no tokenizer.chat_template; using built-in fallback chat template\n");
   }
   int32_t trie_vocab = m.tok->n_vocab();
@@ -922,7 +923,8 @@ std::vector<int32_t> end_tokens(const Tokenizer& t, int32_t max_vocab = 0) {
   const int32_t lim = (max_vocab > 0 && max_vocab < t.n_vocab()) ? max_vocab : t.n_vocab();
   std::vector<int32_t> e;
   for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>", "<|tool_response>",
-                        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", "<|EOT|>"})
+                        "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>", "<|EOT|>",
+                        "<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C>"})
     if (int32_t id = t.find(s); id >= 0 && id < lim) e.push_back(id);
   if (t.data().eos >= 0 && t.data().eos < lim && std::find(e.begin(), e.end(), t.data().eos) == e.end())
     e.push_back(t.data().eos);
@@ -1544,6 +1546,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
           def_model_id = gname->s;
         }
       }
+    } else if (hp.is_hy4()) {
+      def_model_id = "hy4.1-flash";
+      c.model_meta.parameter_size = "214B-A12B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
     } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
@@ -1733,7 +1744,7 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
     if (m.mb) {
       const bool eff_tp_ep =
           (bi && bi->tp_ep) || plan::resolve_cli_parallel_is_tp_ep(a.get("parallel", ""), in.cards.size()) ||
-          ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && in.cards.size() > 1);
+          ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4() || m.mb->hp.is_hy4()) && in.cards.size() > 1);
       plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, eff_tp_ep);
     }
     const auto rp = platform::ram_probe();
@@ -2165,6 +2176,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       } else if (next_rt->m.mb && next_rt->m.mb->hp.is_gemma4()) {
         const kern::Selection next_sel = parse_selection(next_a);
         plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
+      } else if (next_rt->m.mb && next_rt->m.mb->hp.is_hy4()) {
+        const kern::Selection next_sel = parse_selection(next_a);
+        plan::validate_hy4_cli_opts(next_a.opt, next_sel);
       }
       (void)api_config(next_a, &next_rt->m, nullptr);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
@@ -2270,6 +2284,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
               plan::validate_mistral5_cli_opts(a_serve.opt, sel);
             } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
               plan::validate_gemma4_cli_opts(a_serve.opt, sel);
+            } else if (init_rt->m.mb && init_rt->m.mb->hp.is_hy4()) {
+              plan::validate_hy4_cli_opts(a_serve.opt, sel);
             }
             if (want_gpu && active_pr && active_pr->model_storage.kind == platform::StorageKind::Hdd && init_rt->m.mb) {
               const plan::Inputs pin = plan_inputs(init_rt->m, &*active_pr, a_serve, nullptr);
@@ -3176,7 +3192,7 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.tp_ep =
       plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) ||
-      ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && plan_cards.size() > 1);
+      ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4() || m.mb->hp.is_hy4()) && plan_cards.size() > 1);
   if (m.mb->hp.is_mistral5()) {
     bi.drafter = mvp.mistral5_mtp_active;
     ni.mtp_found = mvp.mistral5_mtp_active;
@@ -3859,12 +3875,16 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const bool is_gemma4 = !is_mistral &&
                            ((m.mb && m.mb->hp.is_gemma4()) ||
                             (m.tok->find("<|turn>") >= 0 && m.tok->find("<|im_start|>") < 0));
+    const bool is_hy4 = !is_mistral && !is_gemma4 &&
+                        ((m.mb && m.mb->hp.is_hy4()) ||
+                         m.tok->find("<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>") >= 0);
     const auto fu = m.tok->encode(
         m.is_ds41
             ? "<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C><\xEF\xBD\x9C" "User\xEF\xBD\x9C>Go on, in two more sentences.<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C></think>"
-            : (is_gemma4 ? "<turn|>\n<|turn>user\nGo on, in two more sentences.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-                         : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
-                                       : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")),
+            : (is_hy4 ? "<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C><\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>user<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C>Go on, in two more sentences.<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C><\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>assistant<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C><think:opensource>\n\n</think:opensource>\n\n"
+                      : (is_gemma4 ? "<turn|>\n<|turn>user\nGo on, in two more sentences.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+                                   : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                                                 : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"))),
         true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {

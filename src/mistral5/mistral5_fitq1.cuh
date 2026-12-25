@@ -71,7 +71,8 @@ void launch_m5_fitq1_moe_rot_a8(const float* h_in, const Fitq1ExpertDesc* dn_des
                                 bool apply_relu2, float clamp_c,
                                 int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
                                 float* f32_tmp, cudaStream_t s, const int32_t* d_counts = nullptr,
-                                int known_rot_in = 0);
+                                int known_rot_in = 0,
+                                const Fitq1ExpertDesc* up_descs_invrot = nullptr);
 
 void launch_m5_fitq1_moe_rot_f32(const float* h_in, const Fitq1ExpertDesc* dn_descs,
                                  const int32_t* starts, int ng_max, int cells_max, int K,
@@ -184,16 +185,23 @@ void launch_m5_fitq1_router_topk_bucket_resident(
     int32_t* d_counts, float* d_ar_buf_zero, cudaStream_t s);
 
 // Grouped MoE Up: h_out [cell, M] = R_out^-1(W~_up[g] * z_in_rot[cell_row[cell]])
+// When `skip_inv_rot` is true on decode_fast (dp4a_ks4), leaves raw y~ in `h_out` so
+// `launch_m5_fitq1_moe_rot_a8(..., up_descs_invrot)` fuses R_out^-1 + ReLU^2 + R_in + A8 in 1 pass.
 void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             bool exact_mode, bool det_mode, bool decode_fast,
                             const Fitq1ExpertDesc* d_up_descs, const int32_t* d_starts,
                             const int32_t* d_cell_row,
                             const int8_t* z_i8, const float* z_scale, const int32_t* z_sum,
                             const float* z_rot_f32,
-                            float* h_out, cudaStream_t s, const int32_t* d_counts = nullptr);
+                            float* h_out, cudaStream_t s, const int32_t* d_counts = nullptr,
+                            int est_cells_per_exp = 0, bool skip_inv_rot = false,
+                            const Fitq1ExpertDesc* h_up_descs = nullptr,
+                            const int32_t* h_starts = nullptr);
 
 // Grouped MoE Down: z_out += cell_w[cell] * R_out^-1(W~_dn[g] * h_rot[cell])
 // `cell_tmp` must hold at least `cells_max * M` floats (used for intermediate y~ before R_out^-1 + weighted scatter).
+// When `R_reduce > 0` and `!atomic_out`, fuses R_out^-1 + cell_w + deterministic row reduction straight into `z_out`
+// and sets `*fused_reduced_out = true` (eliminating `d_exp_cell_out` traffic and `launch_m5_moe_reduce_cells`).
 void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               bool exact_mode, bool det_mode, bool atomic_out, bool decode_fast,
                               const Fitq1ExpertDesc* d_dn_descs, const int32_t* d_starts,
@@ -201,9 +209,16 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               const int8_t* h_i8, const float* h_scale, const int32_t* h_sum,
                               const float* h_rot_f32,
                               float* cell_tmp, float* z_out, cudaStream_t s,
-                              const int32_t* d_counts = nullptr);
+                              const int32_t* d_counts = nullptr,
+                              int est_cells_per_exp = 0, int R_reduce = 0,
+                              bool* fused_reduced_out = nullptr,
+                              const Fitq1ExpertDesc* h_dn_descs = nullptr,
+                              const int32_t* h_starts = nullptr);
 
 // Synthetic Ampere GPU verification for all FITQ 1.0 kernels (returns 0 on pass).
 int run_fitq1_synthetic_kcheck(int dev);
+
+// Pre-allocate & zero per-(device, stream) bit-exact int32 Grid-Z Split-K scratch BEFORE CUDA Graph capture.
+void prewarm_splitk_scratch(cudaStream_t s);
 
 }  // namespace vx::mistral5::fitq1

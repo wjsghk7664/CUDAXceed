@@ -5668,6 +5668,59 @@ int cpu_moe_numa_node_id(int shard_idx) {
   return CpuMoePool::instance().numa_node_id(shard_idx);
 }
 
+void cpu_moe_pin_current_thread_to_numa(int numa_node_id) {
+#ifdef __linux__
+  if (numa_node_id < 0) return;
+  auto nodes = detect_numa_nodes();
+  for (const auto& nd : nodes) {
+    if (nd.os_node_id == numa_node_id && !nd.phys_cpus.empty()) {
+      cpu_set_t cs;
+      CPU_ZERO(&cs);
+      for (int c : nd.phys_cpus) {
+        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
+      }
+      (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+      return;
+    }
+  }
+#else
+  (void)numa_node_id;
+#endif
+}
+
+void cpu_moe_memcpy_nt(void* dst, const void* src, size_t n) {
+  if (n == 0 || !dst || !src) return;
+#if VXDS_HAVE_AVX2
+  if (n >= 65536ULL) {
+    uint8_t* d = static_cast<uint8_t*>(dst);
+    const uint8_t* s = static_cast<const uint8_t*>(src);
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(d) & 31ULL;
+    if (mis != 0) {
+      const size_t head = 32ULL - mis;
+      std::memcpy(d, s, head);
+      d += head;
+      s += head;
+      n -= head;
+    }
+    const size_t vec_bytes = n & ~127ULL;
+    for (size_t i = 0; i < vec_bytes; i += 128ULL) {
+      __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 0));
+      __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 32));
+      __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 64));
+      __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 96));
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 0), v0);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 32), v1);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 64), v2);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 96), v3);
+    }
+    _mm_sfence();
+    if (n > vec_bytes) std::memcpy(d + vec_bytes, s + vec_bytes, n - vec_bytes);
+    return;
+  }
+#endif
+  std::memcpy(dst, src, n);
+}
+
 #ifdef __linux__
 static bool read_numa_node_meminfo_bytes(int numa_node_id, uint64_t* out_free_b, uint64_t* out_avail_b) {
   if (numa_node_id < 0) return false;

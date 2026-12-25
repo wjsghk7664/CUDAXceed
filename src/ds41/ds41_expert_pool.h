@@ -142,16 +142,30 @@ class GpuExpertPool {
                           bool defer_gpu_cold = false,
                           int override_cpu_max_nt = -1,
                           bool skip_cpu_cold_dispatch = false,
-                          int force_gpu_cold_expert = -1);
+                          int force_gpu_cold_expert = -1,
+                          const int* extra_gpu_cold_experts = nullptr,
+                          int n_extra_gpu_cold = 0);
 
   // Non-blocking poll of any completed background S3-FIFO promotion (freezes `vram_ptrs_` before early cold scan).
   void poll_s3_promo();
+
+  // Lightweight host-side S3-FIFO frequency tracking & async background promotion for CUDA-Graphed MoE paths
+  // (Zero-Cold Graph & Split-MoE Graph 2A). MUST be called AFTER the layer's CUDA Graph launch on `compute_stream`
+  // so `promo_compute_ev_` & `evict_one` order strictly after the active graph read!
+  void track_s3_for_graph(int layer_id, const int32_t* indices_host, const float* weights_host,
+                          int M, int topk, cudaStream_t compute_stream, bool allow_promote);
 
   // Reap any in-flight background S3-FIFO promotion synchronously (for accurate final stats before shutdown).
   void flush_s3_promo();
 
   // Monotonic generation bumped on every S3-FIFO VRAM eviction or promotion (for CUDA Graph invalidation).
   uint64_t s3_generation() const { return s3_gen_; }
+  uint64_t s3_layer_generation(int layer_idx) const {
+    if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < s3_layer_gen_.size()) {
+      return s3_layer_gen_[static_cast<size_t>(layer_idx)];
+    }
+    return s3_gen_;
+  }
 
   // Optional binding of GPU-driven expert pointer & tier tables so S3-FIFO promotion/eviction keeps them synchronized.
   void bind_gpu_expert_tables(const std::vector<const uint8_t**>& d_ptrs,
@@ -413,6 +427,7 @@ class GpuExpertPool {
   //   Region 1 [vram_pinned_cnt_ .. vram_cap_): uniform `dyn_slot_stride_` dynamic S3-FIFO slots starting at `dyn_arena_base_`)
   bool s3_promo_enabled_ = false;
   uint64_t s3_gen_ = 0;
+  std::vector<uint64_t> s3_layer_gen_;
   size_t dyn_arena_off_ = 0;
   uint8_t* dyn_arena_base_ = nullptr;
   size_t dyn_slot_stride_ = 0;

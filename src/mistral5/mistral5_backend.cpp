@@ -6,9 +6,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +26,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -153,7 +156,7 @@ bool strict_grammar_mode(const spec::SamplerConfig& cfg) {
 }
 
 bool can_use_gpu_shaped(const spec::SamplerConfig& cfg, bool use_relax, bool need_q_conf,
-                        bool gpu_topk_enabled, int& out_topk) {
+                        bool gpu_topk_enabled, int& out_topk, bool is_draft_proposal = false) {
   out_topk = 0;
   if (!gpu_topk_enabled || need_q_conf) return false;
   if (!std::isfinite(cfg.temperature)) return false;
@@ -174,7 +177,116 @@ bool can_use_gpu_shaped(const spec::SamplerConfig& cfg, bool use_relax, bool nee
     out_topk = std::min(128, cfg.top_k + 16);
     return true;
   }
+  // Lossless Speculative Drafting (Leviathan et al. 2023): ANY proposal distribution q is 100% lossless
+  // under rejection sampling against exact full-vocab target p! Using Q4 Draft LM + GPU Top-64 proposal
+  // eliminates full-vocab D2H + CPU make_dist(131072) on every MTP draft step while preserving exact p!
+  if (is_draft_proposal && cfg.top_k == 0 && !pen) {
+    out_topk = 64;
+    return true;
+  }
   return false;
+}
+
+bool can_use_gpu_temp_verify(const spec::SamplerConfig& cfg) {
+  if (cfg.greedy() || !std::isfinite(cfg.temperature) || cfg.temperature <= 0.0f) return false;
+  if (cfg.top_k > 0 || cfg.top_p < 1.0f || cfg.min_p > 0.0f || cfg.top_nsigma > 0.0f || cfg.xtc_probability > 0.0f) {
+    return false;
+  }
+  if (cfg.grammar != nullptr || !cfg.logit_bias.empty() || cfg.dry_multiplier > 0.0f) return false;
+  if (cfg.penalty_last_n != 0 &&
+      (cfg.repeat_penalty != 1.0f || cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f)) {
+    return false;
+  }
+  return true;
+}
+
+// Lightweight persistent worker pool for parallel bit-exact verify make_dist across R <= 12 rows (T > 0).
+struct VerifyDistPool {
+  static constexpr int kMaxWorkers = 7;  // + caller thread = up to 8 concurrent rows
+  std::mutex mu;
+  std::condition_variable cv_work;
+  std::condition_variable cv_done;
+  std::vector<std::thread> workers;
+  std::function<void(int)> fn;
+  int n_tasks = 0;
+  std::atomic<int> next_idx{0};
+  int active = 0;
+  uint64_t gen = 0;
+  bool stop = false;
+  bool started = false;
+
+  void ensure_started() {
+    if (started) return;
+    started = true;
+    workers.reserve(kMaxWorkers);
+    for (int i = 0; i < kMaxWorkers; ++i) {
+      workers.emplace_back([this]() {
+        uint64_t my_gen = 0;
+        for (;;) {
+          std::function<void(int)> cur_fn;
+          int cur_n = 0;
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+            if (stop) return;
+            my_gen = gen;
+            cur_fn = fn;
+            cur_n = n_tasks;
+          }
+          for (;;) {
+            const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= cur_n) break;
+            cur_fn(idx);
+          }
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            if (--active == 0) cv_done.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  void run(int n, std::function<void(int)> task) {
+    if (n <= 1) {
+      if (n == 1) task(0);
+      return;
+    }
+    ensure_started();
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      fn = std::move(task);
+      n_tasks = n;
+      next_idx.store(0, std::memory_order_relaxed);
+      active = static_cast<int>(workers.size());
+      ++gen;
+    }
+    cv_work.notify_all();
+    for (;;) {
+      const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= n) break;
+      fn(idx);
+    }
+    std::unique_lock<std::mutex> lk(mu);
+    cv_done.wait(lk, [&]() { return active == 0; });
+    fn = nullptr;
+  }
+
+  ~VerifyDistPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+    }
+    cv_work.notify_all();
+    for (auto& th : workers) {
+      if (th.joinable()) th.join();
+    }
+  }
+};
+
+VerifyDistPool& verify_dist_pool() {
+  static VerifyDistPool pool;
+  return pool;
 }
 
 void build_logit_shape_row(const spec::SamplerConfig& cfg, const spec::SamplerState& st,
@@ -1108,7 +1220,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           fast_greedy[k] = is_unconstrained_greedy(cfgs[k]) ? 1 : 0;
           const bool need_q_conf = (it.policy.q_conf > 0.0f);
           int dtk = 0;
-          if (!fast_greedy[k] && can_use_gpu_shaped(cfgs[k], false, need_q_conf, gpu_topk_enabled_, dtk)) {
+          if (!fast_greedy[k] && can_use_gpu_shaped(cfgs[k], false, need_q_conf, gpu_topk_enabled_, dtk, /*is_draft_proposal=*/true)) {
             draft_gpu_shaped[k] = 1;
             draft_topk[k] = dtk;
           }
@@ -1393,6 +1505,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         std::vector<spec::DraftTree> trees(wb);
         std::vector<ChainVerifyIn> vin(wb);
         std::vector<uint8_t> ver_gpu_shaped(wb, 0);
+        std::vector<uint8_t> ver_gpu_temp(wb, 0);
         std::vector<int> ver_topk(wb, 0);
         bool any_vin_logits = false;
         for (size_t k = 0; k < wb; ++k) {
@@ -1487,6 +1600,29 @@ class Mistral5GpuBackend final : public serve::Backend {
               vin[k].want_logits = true;
               any_vin_logits = true;
             }
+          } else if (!want_lp && !use_relax && !cfg_.reproducible && wb == 1 && can_use_gpu_temp_verify(cfgs[k])) {
+            bool linear_chain = true;
+            const size_t nn = trees[k].nodes.size();
+            std::vector<int32_t> probes(nn, -1);
+            for (size_t v = 0; v < nn; ++v) {
+              const auto& nd = trees[k].nodes[v];
+              if (nd.order.size() > 1) { linear_chain = false; break; }
+              if (nd.order.size() == 1) {
+                const int32_t c = nd.order[0];
+                if (!trees[k].nodes[static_cast<size_t>(c)].pruned) {
+                  probes[v] = trees[k].nodes[static_cast<size_t>(c)].token;
+                }
+              }
+            }
+            if (linear_chain) {
+              ver_gpu_temp[k] = 1;
+              vin[k].want_logits = false;
+              vin[k].temp_inv = 1.0f / cfgs[k].temperature;
+              vin[k].temp_probe_toks = std::move(probes);
+            } else {
+              vin[k].want_logits = true;
+              any_vin_logits = true;
+            }
           } else {
             vin[k].want_logits = true;
             any_vin_logits = true;
@@ -1494,11 +1630,14 @@ class Mistral5GpuBackend final : public serve::Backend {
         }
         if (any_vin_logits) {
           for (size_t k = 0; k < wb; ++k) {
-            if (ver_gpu_shaped[k]) {
+            if (ver_gpu_shaped[k] || ver_gpu_temp[k]) {
               ver_gpu_shaped[k] = 0;
+              ver_gpu_temp[k] = 0;
               ver_topk[k] = 0;
               vin[k].want_logits = true;
               vin[k].top_k = 0;
+              vin[k].temp_inv = 0.0f;
+              vin[k].temp_probe_toks.clear();
               vin[k].shapes.clear();
             }
           }
@@ -1573,15 +1712,142 @@ class Mistral5GpuBackend final : public serve::Backend {
                 }
                 return pd[vi];
               }, decs[k]);
+            } else if (ver_gpu_temp[k] && !vo.temp_probe_prob.empty()) {
+              // Exact GPU-accelerated pure-temperature verification (100% lossless, identical Philox stream!):
+              // Uses exact full-vocab p_v(d_v) from GPU for all accepted nodes, and copies ONLY the 1 stop/bonus row!
+              int32_t v = 0;
+              for (;;) {
+                const auto& nv = t.nodes[static_cast<size_t>(v)];
+                const int32_t pos = t.root_pos + nv.depth + 1;
+                int32_t accepted = -1, tries = 0;
+                spec::Dist q;
+                if (nv.kind == spec::ProposalMode::Sampled && !nv.order.empty()) q = t.arena.load(nv.qref);
+                if (!nv.order.empty()) {
+                  const int32_t c = nv.order[0];
+                  const auto& nc = t.nodes[static_cast<size_t>(c)];
+                  if (!nc.pruned) {
+                    const double px = vo.temp_probe_prob[static_cast<size_t>(v)];
+                    double a;
+                    if (nv.kind == spec::ProposalMode::Deterministic) {
+                      a = px;
+                    } else {
+                      const double qx = q.prob(nc.token);
+                      if (qx <= 0.0) fail("spec: sampled draft {} has q' = 0", nc.token);
+                      a = std::min(1.0, px / qx);
+                    }
+                    const bool ok = a >= 1.0 ? true : (a <= 0.0 ? false : decs[k].coin(a, pos, nv.id, 0));
+                    if (ok) {
+                      accepted = c;
+                    } else {
+                      tries = 1;
+                    }
+                  }
+                }
+                if (accepted >= 0) {
+                  ar.path.push_back(accepted);
+                  ar.tokens.push_back(t.nodes[static_cast<size_t>(accepted)].token);
+                  v = accepted;
+                  continue;
+                }
+                // Stop node (first rejection or bonus leaf): fetch ONLY this 1 row via pinned D2H + 8-thread parallel exp!
+                std::vector<float> z_one;
+                eng_->fetch_last_verify_row_logits(static_cast<int>(k), v, z_one);
+                const int32_t n_v = info_.n_vocab;
+                const float inv_t = 1.0f / cfgs[k].temperature;
+                const double gmax = vo.temp_row_max[static_cast<size_t>(v)];
+                constexpr int kChunks = 8;
+                const int32_t chunk_sz = (n_v + kChunks - 1) / kChunks;
+                std::vector<double> probs_all(static_cast<size_t>(n_v), 0.0);
+                std::array<double, kChunks> csums{};
+                std::array<int, kChunks> c_has_nonfin{};
+                verify_dist_pool().run(kChunks, [&](int ci) {
+                  const int32_t t0 = ci * chunk_sz;
+                  const int32_t t1 = std::min(n_v, t0 + chunk_sz);
+                  double s_loc = 0.0;
+                  int nf = 0;
+                  for (int32_t ti = t0; ti < t1; ++ti) {
+                    const float zt = z_one[static_cast<size_t>(ti)];
+                    if (std::isfinite(zt)) {
+                      const double e = std::exp(static_cast<double>(zt * inv_t) - gmax);
+                      probs_all[static_cast<size_t>(ti)] = e;
+                      s_loc += e;
+                    } else {
+                      nf = 1;
+                    }
+                  }
+                  csums[static_cast<size_t>(ci)] = s_loc;
+                  c_has_nonfin[static_cast<size_t>(ci)] = nf;
+                });
+                double total_s = 0.0;
+                bool any_nonfin = false;
+                for (int ci = 0; ci < kChunks; ++ci) {
+                  total_s += csums[static_cast<size_t>(ci)];
+                  if (c_has_nonfin[static_cast<size_t>(ci)]) any_nonfin = true;
+                }
+                spec::Dist p;
+                if (!any_nonfin && total_s > 0.0) {
+                  const double inv_s = 1.0 / total_s;
+                  p.tok.resize(static_cast<size_t>(n_v));
+                  p.p.resize(static_cast<size_t>(n_v));
+                  verify_dist_pool().run(kChunks, [&](int ci) {
+                    const int32_t t0 = ci * chunk_sz;
+                    const int32_t t1 = std::min(n_v, t0 + chunk_sz);
+                    for (int32_t ti = t0; ti < t1; ++ti) {
+                      p.tok[static_cast<size_t>(ti)] = ti;
+                      p.p[static_cast<size_t>(ti)] = probs_all[static_cast<size_t>(ti)] * inv_s;
+                    }
+                  });
+                } else {
+                  spec::SamplerState s = it.st ? *it.st : spec::SamplerState{};
+                  p = spec::make_dist(z_one.data(), n_v, cfgs[k], s);
+                }
+                if (tries > 0) {
+                  const int32_t c = nv.order[0];
+                  const auto& nc = t.nodes[static_cast<size_t>(c)];
+                  p = (nv.kind == spec::ProposalMode::Deterministic) ? spec::remove_token(p, nc.token)
+                                                                     : spec::residual(p, q);
+                  if (p.empty()) fail("spec: empty residual after a rejection of positive probability");
+                }
+                const int32_t ix = decs[k].pick(p, pos, nv.id, tries, spec::Draw::Residual);
+                ar.tokens.push_back(p.tok[static_cast<size_t>(ix)]);
+                ar.final_from_residual = tries > 0;
+                ar.rejections = tries;
+                break;
+              }
             } else {
-              std::vector<spec::Dist> pd(t.nodes.size());
-              ar = spec::verify_tree(t, [&](int32_t v) -> const spec::Dist& {
-                spec::SamplerState s = it.st ? *it.st : spec::SamplerState{};
-                for (int32_t i = 0; i <= v; ++i) s = spec::advance(s, cfgs[k], t.nodes[static_cast<size_t>(i)].token);
-                pd[static_cast<size_t>(v)] =
-                    spec::make_dist(vo.logits[static_cast<size_t>(v)].data(), info_.n_vocab, cfgs[k], s);
-                return pd[static_cast<size_t>(v)];
-              }, decs[k]);
+              const size_t nn = t.nodes.size();
+              std::vector<spec::Dist> pd(nn);
+              if (nn >= 2 && !cfg_.reproducible) {
+                const spec::SamplerState base_s = it.st ? *it.st : spec::SamplerState{};
+                std::vector<spec::SamplerState> node_st(nn);
+                for (size_t v = 0; v < nn; ++v) {
+                  const spec::SamplerState& prev = (v == 0) ? base_s : node_st[static_cast<size_t>(t.nodes[v].parent)];
+                  node_st[v] = spec::advance(prev, cfgs[k], t.nodes[v].token);
+                }
+                std::exception_ptr ep = nullptr;
+                std::mutex ep_mu;
+                verify_dist_pool().run(static_cast<int>(nn), [&](int vi) {
+                  try {
+                    const size_t vu = static_cast<size_t>(vi);
+                    pd[vu] = spec::make_dist(vo.logits[vu].data(), info_.n_vocab, cfgs[k], node_st[vu]);
+                  } catch (...) {
+                    std::lock_guard<std::mutex> lk(ep_mu);
+                    if (!ep) ep = std::current_exception();
+                  }
+                });
+                if (ep) std::rethrow_exception(ep);
+                ar = spec::verify_tree(t, [&](int32_t v) -> const spec::Dist& {
+                  return pd[static_cast<size_t>(v)];
+                }, decs[k]);
+              } else {
+                ar = spec::verify_tree(t, [&](int32_t v) -> const spec::Dist& {
+                  spec::SamplerState s = it.st ? *it.st : spec::SamplerState{};
+                  for (int32_t i = 0; i <= v; ++i) s = spec::advance(s, cfgs[k], t.nodes[static_cast<size_t>(i)].token);
+                  pd[static_cast<size_t>(v)] =
+                      spec::make_dist(vo.logits[static_cast<size_t>(v)].data(), info_.n_vocab, cfgs[k], s);
+                  return pd[static_cast<size_t>(v)];
+                }, decs[k]);
+              }
             }
 
             if (it.want_top_logprobs >= 0) {
@@ -2172,7 +2438,7 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
       if (g.index == devs[0] && g.error.empty()) {
         // Route Volta sm_70 VTQ GGUFs (without Pixtral vision) to the sm_70 HMMA.884 / Wave 6C-2 engine.
         // Keep Blackwell sm_12x (and Ampere/Ada) VTQ models on primary vx::mistral5 so bw_mistral5_sm120 executes.
-        if (g.cc_major == 7 && g.cc_minor == 0 && !vision::has_vision_tensors(mf)) return true;
+        if (((g.cc_major == 7 && g.cc_minor == 0) || g.cc_major == 8) && !vision::has_vision_tensors(mf)) return true;
         break;
       }
     }

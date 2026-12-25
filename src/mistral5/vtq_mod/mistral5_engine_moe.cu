@@ -1237,8 +1237,10 @@ bool Mistral5Engine::Impl::try_run_resident_moe_cublas_prefill(int R, int layer_
   for (int r = r_beg; r < r_end; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+    // Resident cuBLAS prefill runs one bucket (<=8 experts, capped by scratch_f32_elems) or one expert
+    // (nc <= R) at a time reusing d_exp_h from offset 0 — never all R*K_top cells simultaneously!
     const size_t need_f32_h =
-        static_cast<size_t>(R) * static_cast<size_t>(K_top) * static_cast<size_t>(std::max(1, Rk.max_exp_ff)) * sizeof(float);
+        static_cast<size_t>(R) * static_cast<size_t>(std::max(1, Rk.max_exp_ff)) * sizeof(float);
     if (!Rk.cublas.usable || m.layer_max_ff <= 0 || R * K_top > Rk.bucket_cells_cap ||
         R > Rk.max_cells_cap || Rk.exp_h_bytes < need_f32_h ||
         !Rk.d_cold_starts || !Rk.h_exp_counts[0] || !Rk.copy_stream) {

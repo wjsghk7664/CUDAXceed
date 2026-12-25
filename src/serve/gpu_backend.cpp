@@ -56,6 +56,9 @@
 #if defined(CX_ENABLE_DS41)
 #include "serve/ds41_backend.h"
 #endif
+#if defined(CX_ENABLE_HY4)
+#include "hy4/hy4_backend.h"
+#endif
 #if defined(CX_ENABLE_DENSE_MODELS)
 #include "serve/dense_backend.h"
 #endif
@@ -4122,6 +4125,16 @@ std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::Model
     spec::dflash2::set_runtime_model_dir("");
     return gemma4::make_gpu_backend(mf, mb, o, notes);
   }
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) {
+    spec::dflash2::set_runtime_model_dir("");
+    std::vector<int32_t> eos;
+    if (const auto* v = mf.kv("tokenizer.ggml.eos_token_id")) {
+      eos.push_back(static_cast<int32_t>(v->as_int()));
+    }
+    return hy4::make_gpu_backend(mf, mb, eos, o, notes);
+  }
+#endif
   return std::make_unique<GpuBackend>(mf, mb, o, notes);
 }
 

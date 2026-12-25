@@ -642,6 +642,7 @@ struct MoeLayerWeights {
   bool is_fitq1 = false;
   const uint32_t* fitq1_up_sign_in = nullptr;
   int fitq1_up_rot_in = 1;
+  int fitq1_up_uniform_rot_out = 0; // >0 when all local up experts share identical rot_out (enables fused inv_rot128!)
   int fitq1_dn_uniform_rot_in = 0;  // >0 when all local down experts share identical rot_in (trims dynamic SMEM!)
   bool fitq1_dn_has_rot1 = false;   // true if any local down expert has rot_in <= 1 (FORMAT.md §9.2 requires A16)
   std::vector<Fitq1ExpMeta> fitq1_up_meta;
@@ -1164,6 +1165,10 @@ struct RankCtx {
   float* d_topk_vals = nullptr;             // [kLl8MaxRows, kMaxGpuTopK]
   int32_t* d_topk_ids = nullptr;            // [kLl8MaxRows, kMaxGpuTopK]
   int32_t* d_topk_cnt = nullptr;            // [kLl8MaxRows]
+  int32_t* d_temp_probe_tok = nullptr;      // [kLl8MaxRows]
+  double* d_temp_max = nullptr;             // [kLl8MaxRows]
+  double* d_temp_se = nullptr;              // [kLl8MaxRows]
+  float* d_temp_pval = nullptr;             // [kLl8MaxRows]
   float* d_trace7 = nullptr;        // [7]
 
   // Pinned host buffers for low-latency H2D/D2H
@@ -1176,6 +1181,11 @@ struct RankCtx {
   float* h_topk_vals = nullptr;
   int32_t* h_topk_ids = nullptr;
   int32_t* h_topk_cnt = nullptr;
+  int32_t* h_temp_probe_tok = nullptr;
+  double* h_temp_max = nullptr;
+  double* h_temp_se = nullptr;
+  float* h_temp_pval = nullptr;
+  float* h_logits_row_pinned = nullptr;     // [V_l] 1-row pinned bounce for exact T>0 stop-node fetch
   // Optional VRAM-resident Layer-First super-chunk prefill buffers (allocated ONLY when offloading in non-det mode!)
   int super_rows_cap = 0;           // 0 when disabled (0 bytes on 100%-resident GPUs or exact/reproducible!)
   int8_t* d_super_z_i8 = nullptr;   // [super_rows_cap, D_lat] (FITQ 1.0)
@@ -1656,16 +1666,25 @@ struct Mistral5Engine::Impl {
       }
     }
 
-    // Inspect optional MTP sidecar expert count & hidden width upfront (allows REAP trunk E != MTP E and pruned exp_ff).
+    // Inspect optional MTP sidecar expert count & hidden width upfront (allows REAP trunk E != MTP E and pruned/ragged exp_ff).
     mtp_E = 0;
     mtp_exp_ff = 0;
     if (mtp_mf) {
-      if (const auto* tu = find_role(*mtp_mf, "mtp.blk.0.", "ffn_up_exps", false)) {
-        if (tu->shape.size() >= 3 && tu->shape[2] > 0) mtp_E = static_cast<int>(tu->shape[2]);
-        if (tu->shape.size() >= 2 && tu->shape[1] > 0) mtp_exp_ff = static_cast<int>(tu->shape[1]);
+      if (const auto* teff = find_role(*mtp_mf, mtp_blk_pfx, "ffn_exp_ff", false);
+          teff && teff->type == static_cast<uint32_t>(GgmlType::I32) && teff->n_elems > 0 &&
+          teff->nbytes >= teff->n_elems * sizeof(int32_t)) {
+        mtp_E = static_cast<int>(teff->n_elems);
+        const auto* ffs = reinterpret_cast<const int32_t*>(mtp_mf->tensor_data(*teff));
+        int max_ff = 0;
+        for (int e = 0; e < mtp_E; ++e) max_ff = std::max(max_ff, static_cast<int>(ffs[e]));
+        if (max_ff > 0) mtp_exp_ff = max_ff;
+      }
+      if (const auto* tu = find_role(*mtp_mf, mtp_blk_pfx, "ffn_up_exps", false)) {
+        if (mtp_E <= 0 && tu->shape.size() >= 3 && tu->shape[2] > 0) mtp_E = static_cast<int>(tu->shape[2]);
+        if (mtp_exp_ff <= 0 && tu->shape.size() >= 3 && tu->shape[1] > 0) mtp_exp_ff = static_cast<int>(tu->shape[1]);
       }
       if (mtp_E <= 0) {
-        if (const auto* tg = find_role(*mtp_mf, "mtp.blk.0.", "ffn_gate_inp", false)) {
+        if (const auto* tg = find_role(*mtp_mf, mtp_blk_pfx, "ffn_gate_inp", false)) {
           if (tg->shape.size() >= 2 && tg->shape[1] > 0) mtp_E = static_cast<int>(tg->shape[1]);
         }
       }
@@ -1680,7 +1699,7 @@ struct Mistral5Engine::Impl {
       if (mtp_E < W) {
         fail("mistral5: MTP expert_count={} must be >= device count {}", mtp_E, W);
       }
-      if (mtp_exp_ff < 128 || (mtp_exp_ff % 128) != 0) {
+      if (mtp_exp_ff < 64 || (mtp_exp_ff % 64) != 0) {
         fail("mistral5: MTP expert_feed_forward_length={} must be >= 128 and divisible by 128", mtp_exp_ff);
       }
     }
@@ -1688,7 +1707,7 @@ struct Mistral5Engine::Impl {
     max_exp_ff = std::max(exp_ff, mtp_exp_ff);
     for (int eff : hp.exp_ff_lengths) {
       if (eff > 0) {
-        if (eff < 128 || (eff % 128) != 0) {
+        if (eff < 64 || (eff % 64) != 0) {
           fail("mistral5: per-layer expert_feed_forward_length={} must be >= 128 and divisible by 128", eff);
         }
         max_exp_ff = std::max(max_exp_ff, eff);
@@ -1850,6 +1869,9 @@ struct Mistral5Engine::Impl {
       // 8 GB GPUs stay at 256 to maximize VRAM residency; 10-14 GB GPUs use 512 (+97 MB) to halve prefill sweeps.
       const int auto_chunk = (min_vram_total <= (9ULL << 30)) ? 256 : 512;
       cfg.prefill_chunk = std::min(cfg.prefill_chunk, auto_chunk);
+    } else if (!low_vram && !cfg.prefill_chunk_explicit && min_vram_total >= (64ULL << 30) && cfg.prefill_chunk < 2048) {
+      // High-VRAM (>= 64 GiB, e.g. A100/H100 80GB): chunk=2048 halves dense FITQ1/VTQ weight unpacks & boosts TC fill!
+      cfg.prefill_chunk = 2048;
     }
 
     // Initialize CUDA devices, streams, P2P NVLink access
@@ -2215,17 +2237,28 @@ struct Mistral5Engine::Impl {
       if (rank_mmap) any_mmap_offload = true;
     }
     // Evict duplicate OS page-cache pages after pinned host slabs are populated (prevents 192-256 GB host RAM
-    // double-residency OOM on 422B FITQ models!) and switch mmap offload from sequential readahead to random!
+    // double-residency OOM on offloaded 422B FITQ models!). When 100% VRAM-resident with ample free host RAM,
+    // preserve warm OS page cache so subsequent loads finish in seconds instead of re-reading 150 GB from disk.
     if (mf->is_fitq() && mf->fitq()) {
       const auto& ff = *mf->fitq();
-      ff.mapped_file().drop_cache(!any_mmap_offload);
+      bool want_drop = any_offload;
+      if (!want_drop) {
+        const auto mi_post = platform::memory_info();
+        want_drop = (mi_post.available < (32ULL << 30));
+      }
+      if (const char* dc = std::getenv("VX_M5_DROP_CACHE"); dc && *dc) {
+        want_drop = (std::atoi(dc) != 0);
+      }
+      if (want_drop) {
+        ff.mapped_file().drop_cache(!any_mmap_offload);
+      }
       if (any_mmap_offload) {
         ff.mapped_file().advise_random();
       }
     }
 
     all_resident = !any_offload;
-    if (any_offload && planned_super > 0) {
+    if (planned_super > 0) {
       int min_super = std::numeric_limits<int>::max();
       for (int r = 0; r < W; ++r) {
         min_super = std::min(min_super, ranks[static_cast<size_t>(r)].super_rows_cap);
@@ -2340,7 +2373,7 @@ struct Mistral5Engine::Impl {
         if (has_cpu_pool_offload) {
           const auto isa = fitq1_cpu::select_cpu_isa();
           const int n_thr = fitq1_cpu::default_cpu_threads();
-          if (force_hyb || (isa == fitq1_cpu::CpuIsa::Avx2 && n_thr >= 2)) {
+          if (force_hyb || (isa >= fitq1_cpu::CpuIsa::Avx2 && n_thr >= 2)) {
             mxfp4_cpu_pool = std::make_unique<mxfp4_cpu::Mxfp4CpuPool>(n_thr, isa);
             mxfp4_cpu_hybrid_enabled = true;
             if (dec_cpu_frac_override >= 0.0) {
@@ -2380,6 +2413,13 @@ struct Mistral5Engine::Impl {
     const bool graph_want = !(graph_env && *graph_env && std::atoi(graph_env) == 0);
     const bool graph_force = (graph_env && *graph_env && std::atoi(graph_env) > 0);
     graphs_enabled = graph_want && all_resident && !trace_on && !prof_on && !cfg.exact_mode && (W == 1 || ll8_enabled);
+    if (mf->is_fitq() && !cfg.exact_mode && !det_mode()) {
+      for (int r = 0; r < W; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        fitq1::prewarm_splitk_scratch(Rk.stream);
+      }
+    }
     bool mtp_all_res = (mtp_mf != nullptr);
     for (int r = 0; r < W && mtp_all_res; ++r) {
       const auto& mm = ranks[static_cast<size_t>(r)].mtp.moe;
@@ -2859,6 +2899,10 @@ struct Mistral5Engine::Impl {
     free_dev(reinterpret_cast<void*&>(Rk.d_topk_vals));
     free_dev(reinterpret_cast<void*&>(Rk.d_topk_ids));
     free_dev(reinterpret_cast<void*&>(Rk.d_topk_cnt));
+    free_dev(reinterpret_cast<void*&>(Rk.d_temp_probe_tok));
+    free_dev(reinterpret_cast<void*&>(Rk.d_temp_max));
+    free_dev(reinterpret_cast<void*&>(Rk.d_temp_se));
+    free_dev(reinterpret_cast<void*&>(Rk.d_temp_pval));
     free_dev(reinterpret_cast<void*&>(Rk.d_trace7));
 
     if (Rk.h_top_ids) { cudaFreeHost(Rk.h_top_ids); Rk.h_top_ids = nullptr; }
@@ -2870,6 +2914,11 @@ struct Mistral5Engine::Impl {
     if (Rk.h_topk_vals) { cudaFreeHost(Rk.h_topk_vals); Rk.h_topk_vals = nullptr; }
     if (Rk.h_topk_ids) { cudaFreeHost(Rk.h_topk_ids); Rk.h_topk_ids = nullptr; }
     if (Rk.h_topk_cnt) { cudaFreeHost(Rk.h_topk_cnt); Rk.h_topk_cnt = nullptr; }
+    if (Rk.h_temp_probe_tok) { cudaFreeHost(Rk.h_temp_probe_tok); Rk.h_temp_probe_tok = nullptr; }
+    if (Rk.h_temp_max) { cudaFreeHost(Rk.h_temp_max); Rk.h_temp_max = nullptr; }
+    if (Rk.h_temp_se) { cudaFreeHost(Rk.h_temp_se); Rk.h_temp_se = nullptr; }
+    if (Rk.h_temp_pval) { cudaFreeHost(Rk.h_temp_pval); Rk.h_temp_pval = nullptr; }
+    if (Rk.h_logits_row_pinned) { cudaFreeHost(Rk.h_logits_row_pinned); Rk.h_logits_row_pinned = nullptr; }
     if (Rk.h_cpu_z_i8) { cudaFreeHost(Rk.h_cpu_z_i8); Rk.h_cpu_z_i8 = nullptr; }
     if (Rk.h_cpu_z_scale) { cudaFreeHost(Rk.h_cpu_z_scale); Rk.h_cpu_z_scale = nullptr; }
     if (Rk.h_cpu_z_sum) { cudaFreeHost(Rk.h_cpu_z_sum); Rk.h_cpu_z_sum = nullptr; }
@@ -3309,7 +3358,7 @@ struct Mistral5Engine::Impl {
       }
       if (le == 0 && ru->shape.size() == 2 && ru->shape[0] > 0) {
         const int eff = static_cast<int>(ru->shape[0]);
-        if (eff < 128 || (eff % 128) != 0 || eff > max_exp_ff) {
+        if (eff < 64 || (eff % 64) != 0 || eff > max_exp_ff) {
           fail("mistral5 fitq1: routed expert '{}' width={} invalid (must be in [128..{}] and divisible by 128)",
                ep, eff, max_exp_ff);
         }
@@ -3354,6 +3403,11 @@ struct Mistral5Engine::Impl {
       m.fitq1_up_meta[static_cast<size_t>(le)] = mu;
       m.fitq1_up_recs[static_cast<size_t>(le)] = ru;
       m.up_exp_bytes = std::max(m.up_exp_bytes, mu.blob_bytes);
+      if (le == 0) {
+        m.fitq1_up_uniform_rot_out = ru->rot_out;
+      } else if (m.fitq1_up_uniform_rot_out != ru->rot_out) {
+        m.fitq1_up_uniform_rot_out = 0;
+      }
 
       MoeLayerWeights::Fitq1ExpMeta md{};
       md.code = static_cast<uint8_t>(rd->code);
@@ -3616,7 +3670,7 @@ struct Mistral5Engine::Impl {
       }
     } else {
       int layer_eff = (tu->shape.size() >= 2 && tu->shape[1] > 0) ? static_cast<int>(tu->shape[1]) : exp_ff;
-      if (layer_eff < 128 || (layer_eff % 128) != 0 || layer_eff > max_exp_ff) {
+      if (layer_eff < 64 || (layer_eff % 64) != 0 || layer_eff > max_exp_ff) {
         fail("mistral5: '{}' expert_feed_forward_length={} out of valid range [128..{}] (128-aligned)",
              tu->name, layer_eff, max_exp_ff);
       }
@@ -4513,6 +4567,10 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_topk_vals, static_cast<size_t>(kLl8MaxRows) * kMaxGpuTopK * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_topk_ids, static_cast<size_t>(kLl8MaxRows) * kMaxGpuTopK * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_topk_cnt, static_cast<size_t>(kLl8MaxRows) * sizeof(int32_t)));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_probe_tok, static_cast<size_t>(kLl8MaxRows) * sizeof(int32_t)));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_max, static_cast<size_t>(kLl8MaxRows) * sizeof(double)));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_se, static_cast<size_t>(kLl8MaxRows) * sizeof(double)));
+    VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_pval, static_cast<size_t>(kLl8MaxRows) * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_trace7, 7 * sizeof(float)));
 
     cudaDeviceProp map_prop{};
@@ -4557,6 +4615,11 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaHostAlloc(&Rk.h_topk_vals, static_cast<size_t>(kLl8MaxRows) * kMaxGpuTopK * sizeof(float), cudaHostAllocPortable));
     VX_CK_ALLOC(cudaHostAlloc(&Rk.h_topk_ids, static_cast<size_t>(kLl8MaxRows) * kMaxGpuTopK * sizeof(int32_t), cudaHostAllocPortable));
     VX_CK_ALLOC(cudaHostAlloc(&Rk.h_topk_cnt, static_cast<size_t>(kLl8MaxRows) * sizeof(int32_t), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_temp_probe_tok, static_cast<size_t>(kLl8MaxRows) * sizeof(int32_t), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_temp_max, static_cast<size_t>(kLl8MaxRows) * sizeof(double), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_temp_se, static_cast<size_t>(kLl8MaxRows) * sizeof(double), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_temp_pval, static_cast<size_t>(kLl8MaxRows) * sizeof(float), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_logits_row_pinned, static_cast<size_t>(Rk.V_l) * sizeof(float), cudaHostAllocPortable));
   }
 
   void compute_rank_vram_budget(const RankCtx& Rk, uint64_t& out_vram_free,
@@ -4679,7 +4742,6 @@ struct Mistral5Engine::Impl {
     if (total_need == 0) return 0;
     uint64_t vram_free = 0, margin_b = 0, budget = 0;
     compute_rank_vram_budget(Rk, vram_free, margin_b, budget);
-    if (total_need <= budget) return 0;  // 100%-resident rank: zero super-chunk overhead!
 
     int env_super = -1;  // -1 = auto, 0 = disabled, >0 = explicit row cap
     if (const char* se = std::getenv("VX_M5_SUPER_CHUNK"); se && *se) {
@@ -4693,13 +4755,34 @@ struct Mistral5Engine::Impl {
     }
     if (env_super == 0) return 0;
 
-    uint64_t stage_b = 0;
-    (void)compute_rank_stage_slots(budget, max_up_b, max_dn_b, stage_b);
-    const uint64_t rem_budget = (budget > stage_b) ? (budget - stage_b) : 0ULL;
     const int br = Rk.buf_rows;
     uint64_t stream_row_b = 0, row_b = 0;
     compute_super_chunk_row_bytes(stream_row_b, row_b);
     const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
+    const int align_step = std::max(1, std::min(cfg.prefill_chunk, 512));
+
+    // 100%-resident MoE rank with ample VRAM slack (e.g. 2x A100 80GB FITQ 1.0): unlock Layer-First
+    // Super-Chunk strictly inside slack minus 768 MiB cushion so 100% VRAM residency & CUDA Graphs
+    // are untouched while 4K..32K prefill reads all 512 experts ONCE instead of 8x..64x!
+    if (total_need <= budget) {
+      if (!mf->is_fitq() && env_super < 0) return 0;
+      const uint64_t slack = budget - total_need;
+      constexpr uint64_t kResReserve = 768ULL << 20;
+      if (slack <= kResReserve) return 0;
+      const uint64_t free_for_super = slack - kResReserve;
+      const uint64_t avail_cap = (env_super > 0)
+                                     ? free_for_super
+                                     : std::min<uint64_t>(free_for_super, 3072ULL << 20);
+      const int hard_max = std::min(cfg.max_context, (env_super > 0) ? std::min(env_super, 32768) : 32768);
+      int cand = static_cast<int>(std::min<uint64_t>(
+          static_cast<uint64_t>(hard_max), (avail_cap + existing_stream_b) / std::max<uint64_t>(1ULL, row_b)));
+      cand = (cand / align_step) * align_step;
+      return (cand >= 2 * cfg.prefill_chunk && cand > br) ? cand : 0;
+    }
+
+    uint64_t stage_b = 0;
+    (void)compute_rank_stage_slots(budget, max_up_b, max_dn_b, stage_b);
+    const uint64_t rem_budget = (budget > stage_b) ? (budget - stage_b) : 0ULL;
     // Pack #5A+: Scale auto super-chunk VRAM cap to 1600 MiB on heavy-offload (>50% RAM) models like
     // Flash-422B (D=6144, row_b ~86 KB) so 16K prefill sweeps 210 GB offloaded experts ONCE instead of 3x!
     const uint64_t auto_super_cap = (total_need > 2ULL * rem_budget) ? (1600ULL << 20) : (760ULL << 20);
@@ -4730,7 +4813,6 @@ struct Mistral5Engine::Impl {
     const int hard_max = std::min(cfg.max_context, (env_super > 0) ? std::min(env_super, 32768) : auto_hard_max);
     int cand = static_cast<int>(std::min<uint64_t>(
         static_cast<uint64_t>(hard_max), (avail_cap + existing_stream_b) / std::max<uint64_t>(1ULL, row_b)));
-    const int align_step = std::max(1, std::min(cfg.prefill_chunk, 512));
     cand = (cand / align_step) * align_step;
     return (cand >= 2 * cfg.prefill_chunk && cand > br) ? cand : 0;
   }
@@ -4787,17 +4869,20 @@ struct Mistral5Engine::Impl {
         stage_b += tr_b;
       }
       budget = (budget > stage_b) ? (budget - stage_b) : 0ULL;
+    }
 
-      // Dynamic Layer-First Super-Chunk Prefill reservation (ONLY when common target_super_cap > buf_rows!).
-      // Zero bytes allocated on 100%-resident GPUs, asymmetric multi-GPU where any rank is resident, or det/trace!
-      const int br = Rk.buf_rows;
-      if (target_super_cap >= 2 * cfg.prefill_chunk && target_super_cap > br &&
-          !det_mode() && !trace_on) {
-        const int cand = target_super_cap;
-        uint64_t stream_row_b = 0, row_b = 0;
-        compute_super_chunk_row_bytes(stream_row_b, row_b);
-        const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
-        const uint64_t net_b = static_cast<uint64_t>(cand) * row_b - existing_stream_b;
+    // Dynamic Layer-First Super-Chunk Prefill reservation (ONLY when common target_super_cap > buf_rows!).
+    // On 100%-resident ranks (!need_offload), strictly enforce >= 512 MiB slack above total_need so
+    // zero experts are ever evicted and CUDA Graphs remain enabled.
+    const int br = Rk.buf_rows;
+    if (target_super_cap >= 2 * cfg.prefill_chunk && target_super_cap > br &&
+        !det_mode() && !trace_on) {
+      const int cand = target_super_cap;
+      uint64_t stream_row_b = 0, row_b = 0;
+      compute_super_chunk_row_bytes(stream_row_b, row_b);
+      const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
+      const uint64_t net_b = static_cast<uint64_t>(cand) * row_b - existing_stream_b;
+      if (need_offload || budget >= total_need + net_b + (512ULL << 20)) {
         float* new_streams = nullptr;
         int8_t* new_zi8 = nullptr;
         float* new_zsc = nullptr;
@@ -5037,7 +5122,7 @@ struct Mistral5Engine::Impl {
     auto pack_fitq1_range = [&](const fitq::FitqFile& ff, const MoeLayerWeights& m, int le0, int le1,
                                 uint8_t* dst_u, uint8_t* dst_d) {
       const int cnt = le1 - le0;
-      const int nt = std::min(std::min(load_threads, 8), cnt / 16);
+      const int nt = std::min(std::min(load_threads, 16), cnt / 16);
       run_parallel_range(nt, le0, le1, [&](int a, int b) {
         for (int le = a; le < b; ++le) {
           const size_t ule = static_cast<size_t>(le);
@@ -5065,6 +5150,35 @@ struct Mistral5Engine::Impl {
         }
       });
     };
+
+    // Reusable pinned host staging slab for fast 100%-resident FITQ 1.0 VRAM upload (avoids 136 GB vector zero-init + pageable bounce).
+    struct PinnedSlabGuard {
+      uint8_t* ptr = nullptr;
+      size_t cap = 0;
+      bool is_pinned = false;
+      void ensure(size_t need) {
+        if (need <= cap) return;
+        release();
+        if (cudaHostAlloc(&ptr, need, cudaHostAllocPortable) == cudaSuccess) {
+          cap = need;
+          is_pinned = true;
+        } else {
+          (void)cudaGetLastError();
+          ptr = new uint8_t[need];
+          cap = need;
+          is_pinned = false;
+        }
+      }
+      void release() {
+        if (!ptr) return;
+        if (is_pinned) cudaFreeHost(ptr);
+        else delete[] ptr;
+        ptr = nullptr;
+        cap = 0;
+        is_pinned = false;
+      }
+      ~PinnedSlabGuard() { release(); }
+    } fitq1_u_stage, fitq1_d_stage;
 
     // Pass 1: Allocate and upload all VRAM-resident expert slabs first so post-VRAM host memory_info()
     // accurately reflects WDDM VRAM backing & resident working set before sizing pinned host RAM slabs.
@@ -5118,12 +5232,14 @@ struct Mistral5Engine::Impl {
             ub += m.fitq1_up_meta[static_cast<size_t>(le)].blob_bytes;
             db += m.fitq1_dn_meta[static_cast<size_t>(le)].blob_bytes;
           }
-          std::vector<uint8_t> h_u(ub), h_d(db);
-          pack_fitq1_range(ff, m, 0, m.n_res, h_u.data(), h_d.data());
+          fitq1_u_stage.ensure(ub);
+          fitq1_d_stage.ensure(db);
+          pack_fitq1_range(ff, m, 0, m.n_res, fitq1_u_stage.ptr, fitq1_d_stage.ptr);
           VX_CK_ALLOC(cudaMalloc(&m.d_up_slab, ub));
           VX_CK_ALLOC(cudaMalloc(&m.d_down_slab, db));
-          VX_CK(cudaMemcpy(m.d_up_slab, h_u.data(), ub, cudaMemcpyHostToDevice));
-          VX_CK(cudaMemcpy(m.d_down_slab, h_d.data(), db, cudaMemcpyHostToDevice));
+          VX_CK(cudaMemcpyAsync(m.d_up_slab, fitq1_u_stage.ptr, ub, cudaMemcpyHostToDevice, Rk.stream));
+          VX_CK(cudaMemcpyAsync(m.d_down_slab, fitq1_d_stage.ptr, db, cudaMemcpyHostToDevice, Rk.stream));
+          VX_CK(cudaStreamSynchronize(Rk.stream));
           out_res_bytes += ub + db;
 
           if (m.n_res == m.E_l) {
@@ -5263,6 +5379,8 @@ struct Mistral5Engine::Impl {
         }
       }
     }
+    fitq1_u_stage.release();
+    fitq1_d_stage.release();
 
     // Query real post-VRAM host RAM / commit availability before deciding full vs partial pinned offload!
     const auto mi = platform::memory_info();
@@ -5985,9 +6103,10 @@ struct Mistral5Engine::Impl {
       fb.mode = (tp_topo.world <= 1) ? M5FusedArMode::BypassSingleGpu : M5FusedArMode::FallbackUnfused;
       return fb;
     }
-    const int eff_pack_mode = (ll8_f16_policy == M5P2pPolicy::ForceOff) ? 0 : 3;
+    const int eff_pack_mode = (ll8_f16_policy == M5P2pPolicy::ForceOff) ? 0 : (p2p_nvlink ? 4 : 3);
     return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
-                                    eff_pack_mode, det_mode(), /*has_hier=*/false, ll16_fused_env);
+                                    eff_pack_mode, det_mode(), /*has_hier=*/false, ll16_fused_env,
+                                    /*force_ll8=*/false, /*allow_tail_ll16=*/p2p_nvlink);
   }
 
   void begin_ll8_pass() {
@@ -6695,6 +6814,9 @@ struct Mistral5Engine::Impl {
     if (m.is_fitq1) {
       const bool up_a16 = cfg.exact_mode || fitq1_force_a16 || (m.fitq1_up_rot_in <= 1);
       const bool dn_a16 = cfg.exact_mode || fitq1_force_a16 || m.fitq1_dn_has_rot1;
+      const int est_cpe = (layer_E > 0) ? ((rb * K_top) / layer_E) : 0;
+      const bool fuse_up_invrot = decode_fast && !up_a16 && !dn_a16 &&
+                                  (m.fitq1_up_uniform_rot_out == 128) && ((layer_eff & 127) == 0);
       if (up_a16) {
         fitq1::launch_m5_fitq1_rot_f32(Rk.d_z_in, m.fitq1_up_sign_in, rb, D_lat, m.fitq1_up_rot_in,
                                        false, 0.0f, Rk.d_z_rot_f32, Rk.stream);
@@ -6707,7 +6829,7 @@ struct Mistral5Engine::Impl {
           ng_max, cells_max, D_lat, layer_eff, up_a16, use_det, decode_fast,
           Rk.d_fitq1_act_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
           Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum, Rk.d_z_rot_f32,
-          Rk.d_exp_h, Rk.stream, Rk.d_exp_counts);
+          Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, est_cpe, fuse_up_invrot);
       if (dn_a16) {
         fitq1::launch_m5_fitq1_moe_rot_f32(
             Rk.d_exp_h, Rk.d_fitq1_act_dn, Rk.d_exp_starts, ng_max, cells_max, layer_eff,
@@ -6716,14 +6838,18 @@ struct Mistral5Engine::Impl {
         fitq1::launch_m5_fitq1_moe_rot_a8(
             Rk.d_exp_h, Rk.d_fitq1_act_dn, Rk.d_exp_starts, ng_max, cells_max, layer_eff,
             true, clamp_c, Rk.d_fitq1_exp_i8, Rk.d_fitq1_exp_scale, Rk.d_fitq1_exp_sum,
-            Rk.d_exp_h_rot, Rk.stream, Rk.d_exp_counts, m.fitq1_dn_uniform_rot_in);
+            Rk.d_exp_h_rot, Rk.stream, Rk.d_exp_counts, m.fitq1_dn_uniform_rot_in,
+            fuse_up_invrot ? Rk.d_fitq1_act_up : nullptr);
       }
+      const bool want_fused_reduce = cell_reduce && !dn_a16 && decode_fast && (rb <= 8) && ((D_lat & 127) == 0);
+      bool did_fused_reduce = false;
       fitq1::launch_m5_fitq1_moe_down(
           ng_max, cells_max, layer_eff, D_lat, dn_a16, use_det, atomic_out, decode_fast,
           Rk.d_fitq1_act_dn, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
           Rk.d_fitq1_exp_i8, Rk.d_fitq1_exp_scale, Rk.d_fitq1_exp_sum, Rk.d_exp_h_rot,
-          Rk.d_fitq1_cell_tmp, down_dst, Rk.stream, Rk.d_exp_counts);
-      if (cell_reduce) {
+          Rk.d_fitq1_cell_tmp, want_fused_reduce ? ar_sub : down_dst, Rk.stream, Rk.d_exp_counts,
+          est_cpe, want_fused_reduce ? rb : 0, &did_fused_reduce);
+      if (cell_reduce && !did_fused_reduce) {
         kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
                                          ar_sub, Rk.stream, Rk.d_exp_counts);
       }
@@ -9612,12 +9738,15 @@ struct Mistral5Engine::Impl {
       return;
     }
 
-    auto launch_super_sub = [&](RankCtx& Rk, int sub_ng, int sub_cells, int dn_rot_in) {
+    auto launch_super_sub = [&](RankCtx& Rk, int sub_ng, int sub_cells, int dn_rot_in,
+                                const fitq1::Fitq1ExpertDesc* h_up_opt = nullptr,
+                                const fitq1::Fitq1ExpertDesc* h_dn_opt = nullptr,
+                                const int32_t* h_st_opt = nullptr) {
       fitq1::launch_m5_fitq1_moe_up(
           sub_ng, sub_cells, D_lat, layer_eff, false, false, false,
           Rk.d_fitq1_act_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
           Rk.d_super_z_i8, Rk.d_super_z_scale, Rk.d_super_z_sum, nullptr,
-          Rk.d_exp_h, Rk.stream);
+          Rk.d_exp_h, Rk.stream, nullptr, 0, false, h_up_opt, h_st_opt);
       fitq1::launch_m5_fitq1_moe_rot_a8(
           Rk.d_exp_h, Rk.d_fitq1_act_dn, Rk.d_exp_starts, sub_ng, sub_cells, layer_eff,
           true, clamp_c, Rk.d_fitq1_exp_i8, Rk.d_fitq1_exp_scale, Rk.d_fitq1_exp_sum,
@@ -9626,7 +9755,7 @@ struct Mistral5Engine::Impl {
           sub_ng, sub_cells, layer_eff, D_lat, false, false, true, false,
           Rk.d_fitq1_act_dn, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
           Rk.d_fitq1_exp_i8, Rk.d_fitq1_exp_scale, Rk.d_fitq1_exp_sum, Rk.d_exp_h_rot,
-          Rk.d_fitq1_cell_tmp, Rk.d_super_z_out, Rk.stream);
+          Rk.d_fitq1_cell_tmp, Rk.d_super_z_out, Rk.stream, nullptr, 0, 0, nullptr, h_dn_opt, h_st_opt);
     };
 
     auto exec_super_batch = [&](RankCtx& Rk, int dn_rot_in,
@@ -9648,7 +9777,8 @@ struct Mistral5Engine::Impl {
             const int32_t sub_st[2] = {0, cn};
             upload_fitq1_meta_async(Rk, &d_up[static_cast<size_t>(g0)], &d_dn[static_cast<size_t>(g0)],
                                     sub_st, crow.data() + cb, cw.data() + cb, 1, cn);
-            launch_super_sub(Rk, 1, cn, dn_rot_in);
+            launch_super_sub(Rk, 1, cn, dn_rot_in,
+                             &d_up[static_cast<size_t>(g0)], &d_dn[static_cast<size_t>(g0)], sub_st);
           }
           g0 = g0 + 1;
           continue;
@@ -9661,7 +9791,7 @@ struct Mistral5Engine::Impl {
         }
         upload_fitq1_meta_async(Rk, d_up.data() + g0, d_dn.data() + g0,
                                 rel_st.data(), crow.data() + c_base, cw.data() + c_base, sub_ng, sub_cells);
-        launch_super_sub(Rk, sub_ng, sub_cells, dn_rot_in);
+        launch_super_sub(Rk, sub_ng, sub_cells, dn_rot_in, d_up.data() + g0, d_dn.data() + g0, rel_st.data());
         g0 = g1;
       }
     };
@@ -9683,6 +9813,10 @@ struct Mistral5Engine::Impl {
       int cur_o0 = 0;
       int buf_idx = 0;
       int dn_rot_in = 0;
+      int res_g0 = 0;
+      std::vector<fitq1::Fitq1ExpertDesc> res_up, res_dn;
+      std::vector<int32_t> res_st, res_row;
+      std::vector<float> res_w;
       std::vector<int> gpu_off_les;
       std::vector<int> gpu_off_victim;
       std::vector<int> cpu_off_les;
@@ -9893,11 +10027,62 @@ struct Mistral5Engine::Impl {
         st.expert_misses += static_cast<uint64_t>(srs.n_off);
         srs.cur_sb = enqueue_super_chunk(r, 0, std::min(srs.cap, srs.n_off), 0);
       }
-      if (!res_up.empty()) {
-        exec_super_batch(Rk, srs.dn_rot_in, res_up, res_dn, res_st, res_row, res_w,
-                         static_cast<int>(res_up.size()), static_cast<int>(res_row.size()));
-        if (m.lru_enabled && srs.n_off == 0) VX_CK(cudaEventRecord(Rk.stage_free[0], Rk.stream));
+      srs.res_up = std::move(res_up);
+      srs.res_dn = std::move(res_dn);
+      srs.res_st = std::move(res_st);
+      srs.res_row = std::move(res_row);
+      srs.res_w = std::move(res_w);
+      srs.res_g0 = 0;
+    }
+
+    // Round-robin resident sub-batch dispatch across ALL GPUs concurrently (prevents kMetaSlots=4 sync on
+    // Rank 0 from stalling Rank 1 during 100%-resident 16K/32K super-chunk sweeps!).
+    for (;;) {
+      bool any_res = false;
+      for (int r = 0; r < W; ++r) {
+        SuperRankState& srs = rs[static_cast<size_t>(r)];
+        const int ng_tot = static_cast<int>(srs.res_up.size());
+        if (srs.res_g0 >= ng_tot) continue;
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        const int batch_cells_cap = Rk.max_cells_cap;
+        const int g0 = srs.res_g0;
+        int g1 = g0;
+        const int c_base = srs.res_st[static_cast<size_t>(g0)];
+        while (g1 < ng_tot && (srs.res_st[static_cast<size_t>(g1 + 1)] - c_base) <= batch_cells_cap) ++g1;
+        if (g1 == g0) {
+          const int c_end = srs.res_st[static_cast<size_t>(g0 + 1)];
+          for (int cb = c_base; cb < c_end; cb += batch_cells_cap) {
+            const int cn = std::min(batch_cells_cap, c_end - cb);
+            const int32_t sub_st[2] = {0, cn};
+            upload_fitq1_meta_async(Rk, &srs.res_up[static_cast<size_t>(g0)], &srs.res_dn[static_cast<size_t>(g0)],
+                                    sub_st, srs.res_row.data() + cb, srs.res_w.data() + cb, 1, cn);
+            launch_super_sub(Rk, 1, cn, srs.dn_rot_in,
+                             &srs.res_up[static_cast<size_t>(g0)], &srs.res_dn[static_cast<size_t>(g0)], sub_st);
+          }
+          srs.res_g0 = g0 + 1;
+        } else {
+          const int sub_ng = g1 - g0;
+          const int sub_cells = srs.res_st[static_cast<size_t>(g1)] - c_base;
+          std::vector<int32_t> rel_st(static_cast<size_t>(sub_ng + 1));
+          for (int i = 0; i <= sub_ng; ++i) {
+            rel_st[static_cast<size_t>(i)] = srs.res_st[static_cast<size_t>(g0 + i)] - c_base;
+          }
+          upload_fitq1_meta_async(Rk, srs.res_up.data() + g0, srs.res_dn.data() + g0,
+                                  rel_st.data(), srs.res_row.data() + c_base, srs.res_w.data() + c_base,
+                                  sub_ng, sub_cells);
+          launch_super_sub(Rk, sub_ng, sub_cells, srs.dn_rot_in,
+                           srs.res_up.data() + g0, srs.res_dn.data() + g0, rel_st.data());
+          srs.res_g0 = g1;
+        }
+        if (srs.res_g0 < ng_tot) {
+          any_res = true;
+        } else {
+          MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+          if (m.lru_enabled && srs.n_off == 0) VX_CK(cudaEventRecord(Rk.stage_free[0], Rk.stream));
+        }
       }
+      if (!any_res) break;
     }
 
     // Phase 1.5: Submit first rank's CPU batch (if any) to overlap with ALL GPUs' resident + offloaded execution!
@@ -11812,7 +11997,11 @@ struct Mistral5Engine::Impl {
                            std::vector<int32_t>& argmax_out, std::vector<std::vector<float>>* logits_out,
                            int top_k = 0, const LogitShapeRow* shapes = nullptr,
                            std::vector<TopKRow>* topk_out = nullptr,
-                           std::vector<float>* conf_out = nullptr) {
+                           std::vector<float>* conf_out = nullptr,
+                           float temp_inv = 0.0f, const int32_t* temp_probe_toks = nullptr,
+                           std::vector<double>* temp_prob_out = nullptr,
+                           std::vector<double>* temp_max_out = nullptr,
+                           std::vector<double>* temp_zsum_out = nullptr) {
     const int R = static_cast<int>(tokens.size());
     const int n_chains = static_cast<int>(ch_slots.size());
     const bool need_sparse = (max_kv_len > idx_topk);
@@ -11828,10 +12017,12 @@ struct Mistral5Engine::Impl {
     bool any_mask = false, any_pen = false;
     if (!want_logits && shapes) prepare_gpu_shapes(shapes, R, 0, any_mask, any_pen);
     const int eff_topk = (!want_logits && top_k > 0 && topk_out != nullptr) ? std::min(top_k, kMaxGpuTopK) : 0;
+    const bool use_temp_stats = (!want_logits && eff_topk == 0 && !any_mask && !any_pen &&
+                                 temp_inv > 0.0f && temp_probe_toks != nullptr && temp_prob_out != nullptr);
     const bool is_mtp_pass = (kind == FastPassKind::MtpTrunk || kind == FastPassKind::MtpSelf);
-    const bool use_draft_q4 = is_mtp_pass && draft_lm_enabled && !want_logits && !any_pen;
+    const bool use_draft_q4 = is_mtp_pass && draft_lm_enabled && !want_logits && !any_pen && !use_temp_stats;
     const bool need_epilogue = !want_logits && (eff_topk > 0 || any_pen);
-    const bool graph_want_logits = want_logits || need_epilogue;
+    const bool graph_want_logits = want_logits || need_epilogue || use_temp_stats;
     const bool graph_has_mask = (!graph_want_logits && any_mask);
 
     const GraphKey key{static_cast<int>(kind), R, n_chains, need_sparse ? 1 : 0,
@@ -11961,6 +12152,22 @@ struct Mistral5Engine::Impl {
           }
         }
       }
+    } else if (use_temp_stats) {
+      for (int r = 0; r < W; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        std::memcpy(Rk.h_temp_probe_tok, temp_probe_toks, static_cast<size_t>(R) * sizeof(int32_t));
+        VX_CK(cudaMemcpyAsync(Rk.d_temp_probe_tok, Rk.h_temp_probe_tok,
+                              static_cast<size_t>(R) * sizeof(int32_t), cudaMemcpyHostToDevice, Rk.stream));
+        kern::launch_m5_temp_verify_stats(Rk.d_logits, R, Rk.V_l, Rk.v0, temp_inv, Rk.d_temp_probe_tok,
+                                          Rk.d_temp_max, Rk.d_temp_se, Rk.d_temp_pval, Rk.stream);
+        VX_CK(cudaMemcpyAsync(Rk.h_temp_max, Rk.d_temp_max, static_cast<size_t>(R) * sizeof(double),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_temp_se, Rk.d_temp_se, static_cast<size_t>(R) * sizeof(double),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_temp_pval, Rk.d_temp_pval, static_cast<size_t>(R) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.stream));
+      }
     } else if (want_logits && logits_out) {
       logits_out->resize(static_cast<size_t>(R));
       for (int i = 0; i < R; ++i) (*logits_out)[static_cast<size_t>(i)].resize(static_cast<size_t>(V));
@@ -11984,6 +12191,38 @@ struct Mistral5Engine::Impl {
     st.expert_cells += static_cast<uint64_t>(R) * K_top *
                        static_cast<uint64_t>((kind == FastPassKind::MtpTrunk || kind == FastPassKind::MtpSelf) ? 1 : n_moe);
 
+    if (use_temp_stats) {
+      temp_prob_out->assign(static_cast<size_t>(R), 0.0);
+      if (temp_max_out) temp_max_out->assign(static_cast<size_t>(R), -std::numeric_limits<double>::infinity());
+      if (temp_zsum_out) temp_zsum_out->assign(static_cast<size_t>(R), 0.0);
+      for (int i = 0; i < R; ++i) {
+        double gmax = -1.7976931348623157e+308;
+        for (int r = 0; r < W; ++r) {
+          const double rm = ranks[static_cast<size_t>(r)].h_temp_max[i];
+          if (rm > gmax) gmax = rm;
+        }
+        double gzsum = 0.0;
+        float pval = -std::numeric_limits<float>::infinity();
+        const int32_t pt = temp_probe_toks[i];
+        for (int r = 0; r < W; ++r) {
+          const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          const double rm = Rk.h_temp_max[i];
+          const double rse = Rk.h_temp_se[i];
+          if (rm > -1e300 && std::isfinite(rse) && rse > 0.0) {
+            gzsum += rse * std::exp(rm - gmax);
+          }
+          if (pt >= Rk.v0 && pt < Rk.v0 + Rk.V_l) {
+            pval = Rk.h_temp_pval[i];
+          }
+        }
+        if (temp_max_out) (*temp_max_out)[static_cast<size_t>(i)] = gmax;
+        if (temp_zsum_out) (*temp_zsum_out)[static_cast<size_t>(i)] = gzsum;
+        if (pt >= 0 && std::isfinite(pval) && gzsum > 0.0 && gmax > -1e300) {
+          (*temp_prob_out)[static_cast<size_t>(i)] =
+              std::exp(static_cast<double>(pval * temp_inv) - gmax) / gzsum;
+        }
+      }
+    }
     argmax_out.assign(static_cast<size_t>(R), -1);
     if (conf_out) conf_out->assign(static_cast<size_t>(R), 0.0f);
     if (eff_topk > 0) {
@@ -12354,10 +12593,13 @@ struct Mistral5Engine::Impl {
 
     std::vector<int32_t> tokens, sids, pids, ch_slots, ch_offs, ch_lens;
     std::vector<LogitShapeRow> all_shapes;
+    std::vector<int32_t> all_probe_toks;
     bool any_logits = false;
     bool any_shape = false;
     bool any_pen = false;
     int max_topk = 0;
+    float common_temp_inv = 0.0f;
+    bool all_same_temp = (n_ch > 0);
     for (int ci = 0; ci < n_ch; ++ci) {
       const auto& ch = chains[static_cast<size_t>(ci)];
       const int sl = ch.slot;
@@ -12372,10 +12614,20 @@ struct Mistral5Engine::Impl {
       ch_slots.push_back(sl);
       ch_offs.push_back(static_cast<int32_t>(tokens.size()));
       ch_lens.push_back(cl);
+      const bool ch_temp_ok = (!ch.want_logits && ch.top_k == 0 && ch.shapes.empty() &&
+                               ch.temp_inv > 0.0f && static_cast<int>(ch.temp_probe_toks.size()) == cl);
+      if (!ch_temp_ok) {
+        all_same_temp = false;
+      } else if (ci == 0) {
+        common_temp_inv = ch.temp_inv;
+      } else if (ch.temp_inv != common_temp_inv) {
+        all_same_temp = false;
+      }
       for (int t = 0; t < cl; ++t) {
         tokens.push_back(ch.tokens[static_cast<size_t>(t)]);
         sids.push_back(sl);
         pids.push_back(slots[static_cast<size_t>(sl)].pos + t);
+        all_probe_toks.push_back(ch_temp_ok ? ch.temp_probe_toks[static_cast<size_t>(t)] : -1);
         if (!ch.want_logits && static_cast<int>(ch.shapes.size()) == cl) {
           const auto& sh = ch.shapes[static_cast<size_t>(t)];
           if (sh.has_mask() || sh.has_penalties()) any_shape = true;
@@ -12398,13 +12650,27 @@ struct Mistral5Engine::Impl {
 
     const int R = static_cast<int>(tokens.size());
     if (R > ranks[0].buf_rows) fail("mistral5: verify_chains rows {} exceeds buf_rows {}", R, ranks[0].buf_rows);
-    const int eff_topk = any_logits ? 0 : std::min(max_topk, kMaxGpuTopK);
-    const LogitShapeRow* shapes_ptr = (!any_logits && any_shape) ? all_shapes.data() : nullptr;
+    const bool want_temp_fast = all_same_temp && common_temp_inv > 0.0f && !any_logits && max_topk == 0 && !any_shape &&
+                                R <= ranks[0].logits_rows_cap &&
+                                can_use_fast_graph(R, true, 0, false);
+    if (!want_temp_fast && all_same_temp && common_temp_inv > 0.0f) {
+      any_logits = true;  // safe fallback when graph is unavailable
+    }
+    const int eff_topk = (any_logits || want_temp_fast) ? 0 : std::min(max_topk, kMaxGpuTopK);
+    const LogitShapeRow* shapes_ptr = (!any_logits && !want_temp_fast && any_shape) ? all_shapes.data() : nullptr;
 
     std::vector<int32_t> all_am;
     std::vector<std::vector<float>> all_lg;
     std::vector<TopKRow> all_tk;
-    if (can_use_fast_graph(R, any_logits, eff_topk, !any_logits && any_pen)) {
+    std::vector<double> all_tprob, all_tmax, all_tzsum;
+    if (want_temp_fast) {
+      int max_kv_len = 1;
+      for (int32_t p : pids) max_kv_len = std::max(max_kv_len, p + 1);
+      run_fast_graph_pass(FastPassKind::Verify, tokens, sids, pids, ch_slots, ch_offs, ch_lens,
+                          max_kv_len, false, all_am, nullptr,
+                          0, nullptr, nullptr, nullptr,
+                          common_temp_inv, all_probe_toks.data(), &all_tprob, &all_tmax, &all_tzsum);
+    } else if (can_use_fast_graph(R, any_logits, eff_topk, !any_logits && any_pen)) {
       int max_kv_len = 1;
       for (int32_t p : pids) max_kv_len = std::max(max_kv_len, p + 1);
       run_fast_graph_pass(FastPassKind::Verify, tokens, sids, pids, ch_slots, ch_offs, ch_lens,
@@ -12433,7 +12699,11 @@ struct Mistral5Engine::Impl {
       const int off = ch_offs[static_cast<size_t>(ci)];
       const int cl = ch_lens[static_cast<size_t>(ci)];
       out[static_cast<size_t>(ci)].argmax.assign(all_am.begin() + off, all_am.begin() + off + cl);
-      if (ch.want_logits) {
+      if (want_temp_fast) {
+        out[static_cast<size_t>(ci)].temp_probe_prob.assign(all_tprob.begin() + off, all_tprob.begin() + off + cl);
+        out[static_cast<size_t>(ci)].temp_row_max.assign(all_tmax.begin() + off, all_tmax.begin() + off + cl);
+        out[static_cast<size_t>(ci)].temp_row_zsum.assign(all_tzsum.begin() + off, all_tzsum.begin() + off + cl);
+      } else if (ch.want_logits || (all_same_temp && common_temp_inv > 0.0f)) {
         out[static_cast<size_t>(ci)].logits.resize(static_cast<size_t>(cl));
         for (int t = 0; t < cl; ++t) {
           out[static_cast<size_t>(ci)].logits[static_cast<size_t>(t)] = std::move(all_lg[static_cast<size_t>(off + t)]);
@@ -12466,6 +12736,27 @@ struct Mistral5Engine::Impl {
     st.decode_windows += 1;
     st.mtp_windows += 1;
     st.decode_ms += ms_since(t0);
+  }
+
+  void fetch_last_verify_row_logits(int chain_idx, int row_in_chain, std::vector<float>& logits_out) {
+    if (chain_idx < 0 || static_cast<size_t>(chain_idx) >= last_ver_offs.size() ||
+        row_in_chain < 0 || row_in_chain >= last_ver_lens[static_cast<size_t>(chain_idx)]) {
+      fail("mistral5: fetch_last_verify_row_logits out of bounds ({}, {})", chain_idx, row_in_chain);
+    }
+    const int row = last_ver_offs[static_cast<size_t>(chain_idx)] + row_in_chain;
+    logits_out.resize(static_cast<size_t>(V));
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaMemcpyAsync(Rk.h_logits_row_pinned, Rk.d_logits + static_cast<size_t>(row) * Rk.V_l,
+                            static_cast<size_t>(Rk.V_l) * sizeof(float), cudaMemcpyDeviceToHost, Rk.stream));
+    }
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      VX_CK(cudaStreamSynchronize(Rk.stream));
+      std::memcpy(logits_out.data() + Rk.v0, Rk.h_logits_row_pinned, static_cast<size_t>(Rk.V_l) * sizeof(float));
+    }
   }
 
   // ---- Exact GDP/Conv/KV/MTP Commit & Rollback ----
@@ -12957,6 +13248,10 @@ void Mistral5Engine::mtp_draft_batch_shaped(const std::vector<int>& slots, const
 
 void Mistral5Engine::verify_chains(const std::vector<ChainVerifyIn>& chains, std::vector<ChainVerifyOut>& out) {
   impl_->verify_chains(chains, out);
+}
+
+void Mistral5Engine::fetch_last_verify_row_logits(int chain_idx, int row_in_chain, std::vector<float>& logits_out) {
+  impl_->fetch_last_verify_row_logits(chain_idx, row_in_chain, logits_out);
 }
 
 void Mistral5Engine::commit_chains(const std::vector<ChainCommitIn>& commits) {

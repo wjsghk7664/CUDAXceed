@@ -25,6 +25,7 @@ enum class ModelFamily {
   Mistral5 = 2,     // Mistral 5 / NemoChonk-Nano-95B Latent MoE + GDP/DSA
   Gemma4Moe = 3,    // Gemma 4 26B-A4B MoE + DFlash B=16
   DeepSeekV41 = 4,  // DeepSeek-V4.1-Flash CED MoE + Engram + DSpark
+  HyV4Flash = 5,    // Tencent Hy4.1-flash Hybrid Gated-MLA (DSA+SWA) + LatentMoE + Engram + DFly2.1
 };
 
 struct SupportStatus {
@@ -152,8 +153,41 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Volta sm_70 native HMMA.884 Register-FP8/MXFP4 & Zero-Serial specialized"};
       }
+      if (has_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ampere sm_80/86 native mma.m16n8k16/k32 IMMA + cp.async CSA2 + TP2 Graphs + 40MB L2 Persistence specialized"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Volta sm_70 & Blackwell sm_120a/121a)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Ampere sm_80/86 & Blackwell sm_120a/121a)"};
+#endif
+
+    case ModelFamily::HyV4Flash:
+#if !defined(CX_ENABLE_HY4)
+      return {ExecutionTier::Unsupported, "unsupported",
+              "Hy4.1-flash backend disabled in this build (CX_ENABLE_HY4=OFF)"};
+#else
+      if (has_blackwell_sm12x || has_blackwell) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Blackwell sm_100a/120a/121a native MXFP8/VTQ/FITQ Hybrid Gated-MLA + LatentMoE + DFly2.1"};
+      }
+      if (has_ada || has_ada_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ada sm_89 native AdaPair-S8 + FP8 E4M3 prefill + 17.7 MiB SWA L2 Pinning + DFly2.1"};
+      }
+      if (has_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ampere sm_80/86 native IMMA.16832 / HMMA.16816 VTQ+FITQ Gated-MLA + LatentMoE + DFly2.1"};
+      }
+      if (is_turing_sm) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Turing sm_75 native IMMA.8816 / HMMA.1688 (<=32 KiB/CTA) VTQ+FITQ Gated-MLA + LatentMoE + DFly2.1"};
+      }
+      if (has_volta) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Volta sm_70 native HMMA.884 / DirectRegBook VTQ + Asymmetric TP+EP + DFly2.1"};
+      }
+      return {ExecutionTier::PortableCompat, "portable_compat",
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89 & Blackwell sm_120a/121a)"};
 #endif
   }
   return {};

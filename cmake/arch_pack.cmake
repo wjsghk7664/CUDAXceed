@@ -61,6 +61,10 @@ option(CX_ENABLE_DS41 "Enable DeepSeek-V4.1 (ds41) CED MoE + Engram engine when 
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   add_compile_definitions(CX_ENABLE_DS41=1)
 endif()
+option(CX_ENABLE_HY4 "Enable Hy4.1-flash (hy_v4_flash) Hybrid Gated-MLA + LatentMoE + Engram + DFly2.1 engine when MoE models are enabled" ON)
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_HY4)
+  add_compile_definitions(CX_ENABLE_HY4=1)
+endif()
 
 # Helper: extract numeric SM version from a CMake CUDA architecture token (e.g. "120a-real" -> 120, "70-real" -> 70).
 function(_cx_extract_sm_num arch_tok out_var)

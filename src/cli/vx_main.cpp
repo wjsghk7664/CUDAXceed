@@ -116,7 +116,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "verify", "reproducible", "no-prefill", "no-drafter", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
+    "verify", "reproducible", "no-prefill", "no-drafter", "no-draft", "no-engram", "no-think", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
 
 const std::set<std::string> kMainTriAuto01Flags = {"kv-ram"};
 
@@ -131,7 +131,8 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "gpu-mode", "gpu-share", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "stages", "split", "parallel", "gpu-mode", "gpu-share", "draft", "draft-depth", "draft-conf", "drafter", "dfly", "engram", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "temp", "temperature", "top-p", "seed", "prompt", "prompt-file",
     "lang-guard", "lang-profile",
     "bind", "port", "gpus", "aux-peer", "pp-peer", "remote-aux", "listen", "vram-reserve-mb"};
 
@@ -468,6 +469,26 @@ int cmd_inspect(const Args& a) {
       pattern += (l < static_cast<int>(hp.layer_is_swa.size()) && hp.layer_is_swa[static_cast<size_t>(l)]) ? 'S' : 'F';
     }
     std::printf("  layers: %s  (S = SWA-1024, F = Global Full)\n", pattern.c_str());
+  } else if (hp.is_hy4()) {
+    int n_swa = 0, n_dsa = 0;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      if (l < static_cast<int>(hp.layer_is_swa.size()) && hp.layer_is_swa[static_cast<size_t>(l)]) ++n_swa;
+      else ++n_dsa;
+    }
+    std::printf("Model  %s: %d layers (%d DSA H=%d, %d SWA-%d H=%d), hidden %d, vocab %d, context %d\n",
+                hp.arch.c_str(), hp.n_layer, n_dsa, hp.n_head, n_swa, hp.sliding_window, hp.n_head_swa,
+                hp.n_embd, hp.n_vocab, hp.ctx_train);
+    std::printf("  iHC=%d | Gated-MLA q_lora=%d kv_lora=%d qk=%d+%d v=%d | Indexer %dx%d kpool=%d top-%d\n",
+                hp.hc_count, hp.q_lora_rank, hp.kv_lora_rank, hp.qk_nope_head_dim, hp.qk_rope_head_dim,
+                hp.value_length, hp.indexer_heads, hp.indexer_key_length, hp.indexer_compress_ratio, hp.indexer_top_k);
+    std::printf("  LatentMoE D=%d->%d: %dE top-%d ff=%d (clamp=%.1f) + shared=%d | L0 dense=%d\n",
+                hp.n_embd, hp.moe_latent_dim, hp.n_expert, hp.n_expert_used, hp.expert_ff,
+                hp.swiglu_limit, hp.shared_ff, hp.dense_ff);
+    if (!hp.engram_file.empty() || !hp.dfly_file.empty()) {
+      std::printf("  Sidecars: engram=%s | dfly=%s\n",
+                  hp.engram_file.empty() ? "(auto)" : hp.engram_file.c_str(),
+                  hp.dfly_file.empty() ? "(auto)" : hp.dfly_file.c_str());
+    }
   } else {
     std::printf("Model  %s: %d layers, hidden %d, vocab %d, context %d\n", hp.arch.c_str(), hp.n_layer, hp.n_embd, hp.n_vocab, hp.ctx_train);
     std::printf("  experts %d (top-%d), expert ffn %d, shared ffn %d\n", hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff);
@@ -808,7 +829,7 @@ int cmd_plan(const Args& a) {
     const auto mvp = plan::evaluate_cli_vram_plan(mf, mb, in.cards, sel, cli_vp);
     const bool plan_tp_ep =
         plan::resolve_cli_parallel_is_tp_ep(par_s, in.cards.size()) ||
-        ((mb.hp.is_mistral5() || mb.hp.is_gemma4()) && in.cards.size() > 1);
+        ((mb.hp.is_mistral5() || mb.hp.is_gemma4() || mb.hp.is_hy4()) && in.cards.size() > 1);
     if (mvp.total_dense_rq_savings > 0) {
       in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;
     }
@@ -948,6 +969,9 @@ int cmd_ref(const Args& a) {
   }
   if (mb.hp.is_gemma4()) {
     fail("vx ref is the CPU reference for qwen4exp; for gemma4 use `vx run <model.gguf> --mode exact` or `vx gpu-kcheck --synthetic`");
+  }
+  if (mb.hp.is_hy4()) {
+    fail("vx ref is the CPU reference for qwen4exp; for hy_v4_flash use `vx run <model.gguf> --mode exact` or `vx gpu-kcheck --synthetic`");
   }
   std::vector<int32_t> prompt;
   if (a.has("tokens")) prompt = parse_ids(a.get("tokens"));
@@ -2807,7 +2831,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "no-draft", "no-engram", "no-think", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();

@@ -3438,6 +3438,30 @@ void Mistral5Engine::Impl::load_rank_dense_and_scratch(RankCtx& Rk, std::vector<
     if (Rk.n_gdp_local > 0) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_S_ver,
                              static_cast<size_t>(Rk.max_ver_rows) * Rk.n_gdp_local * Rk.H_l * 64 * 128 * sizeof(float)));
+      // Frontier A9: Pin recurrent GDP state (Rk.d_gdp_S, ~18 MiB) in A100 40 MiB persisting L2 cache
+      // so streaming 422B MoE expert weights never evict hot GDP states across 36 GDP layers!
+      {
+        int cc_maj_l2 = 0, max_persist_l2 = 0, max_win_l2 = 0;
+        (void)cudaDeviceGetAttribute(&cc_maj_l2, cudaDevAttrComputeCapabilityMajor, Rk.dev);
+        (void)cudaDeviceGetAttribute(&max_persist_l2, cudaDevAttrMaxPersistingL2CacheSize, Rk.dev);
+        (void)cudaDeviceGetAttribute(&max_win_l2, cudaDevAttrMaxAccessPolicyWindowSize, Rk.dev);
+        if (cc_maj_l2 >= 8 && max_persist_l2 > 0 && max_win_l2 > 0 && Rk.stream != nullptr && Rk.d_gdp_S != nullptr) {
+          const size_t gdp_s_bytes =
+              static_cast<size_t>(Rk.n_gdp_local) * Rk.H_l * 64ULL * 128ULL * sizeof(float);
+          const size_t want_persist = std::min<size_t>(static_cast<size_t>(max_persist_l2), 16ULL << 20);
+          if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want_persist) == cudaSuccess) {
+            cudaStreamAttrValue sattr{};
+            sattr.accessPolicyWindow.base_ptr = Rk.d_gdp_S;
+            sattr.accessPolicyWindow.num_bytes =
+                std::min<size_t>(static_cast<size_t>(max_win_l2), std::min<size_t>(gdp_s_bytes, want_persist));
+            sattr.accessPolicyWindow.hitRatio = 1.0f;
+            sattr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+            sattr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+            (void)cudaStreamSetAttribute(Rk.stream, cudaStreamAttributeAccessPolicyWindow, &sattr);
+          }
+          (void)cudaGetLastError();
+        }
+      }
       if (fused_gdp_conv_enabled && !det_mode()) {
         // Wave 6A Rank #6: compact 1x raw qkv_in verify pool (3x smaller than 3x conv_ver_pool, saves 9 MB/GPU!).
         VX_CK_ALLOC(cudaMalloc(&Rk.d_gdp_qkv_ver,

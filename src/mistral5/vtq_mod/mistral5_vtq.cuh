@@ -295,9 +295,11 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
   if (tile >= m_tiles) return;
 
   const int row = tile * 8;
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
   const int ra = (lane & 1) + 4 * (lane >> 4);
   const int ca = 4 * q + (lane & 2);
   const int rr = 4 * q + (lane & 1) + (lane & 16);
+#endif
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     int NB_g = stride_NB;
@@ -346,6 +348,48 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
           if (nc == 2) m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + 1, row + j, acc1);
         }
       } else if (nc <= 8) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        // Native Ampere sm_80+ direct mma.m16n8k16 (clean-room MIT): 1 bijection permute on packed mw[z], 0 epilogue shuffles!
+        const int gid = lane >> 2;
+        const int tid4 = lane & 3;
+        const int w_src = (tid4 << 2) | (gid & 3) | ((gid >> 2) << 4);
+        const int src = ec + (gid < nc ? gid : 0);
+        const int id = IsDown ? src : __ldg(cell_row + src);
+        const VtqAct128* ax_base = xq + static_cast<int64_t>(id) * stride_NB;
+        float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB_g; ++b) {
+          const VtqAct128* ax = ax_base + b;
+          const int4 p = __ldg(reinterpret_cast<const int4*>(ax->qs[tid4]));
+          const int4 t = __ldg(reinterpret_cast<const int4*>(ax->qs[tid4]) + 1);
+          const int32_t packed[8] = {p.x, p.y, p.z, p.w, t.x, t.y, t.z, t.w};
+          const float sx = __ldg(&ax->scale);
+          const float sc0 = __shfl_sync(0xffffffffu, sx, tid4 * 8);
+          const float sc1 = __shfl_sync(0xffffffffu, sx, tid4 * 8 + 4);
+          float d;
+          uint32_t mw[8];
+          direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
+          const float d_s = __shfl_sync(0xffffffffu, d, w_src);
+          float sub0 = 0.0f, sub1 = 0.0f, dead2 = 0.0f, dead3 = 0.0f;
+#pragma unroll
+          for (int z = 0; z < 8; ++z) {
+            const uint32_t mw_s = __shfl_sync(0xffffffffu, mw[z], w_src);
+            uint32_t a0, a2, b0, b1;
+            bytes4_to_half2x2_0x6000(mw_s, a0, a2);
+            s8x4_to_half2x2(packed[z], b0, b1);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(sub0), "+f"(sub1), "+f"(dead2), "+f"(dead3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+          }
+          acc0 = fmaf(d_s * sc0, sub0, acc0);
+          acc1 = fmaf(d_s * sc1, sub1, acc1);
+        }
+        const int c0 = tid4 * 2;
+        if (c0 < nc) m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + c0, row + gid, acc0);
+        if (c0 + 1 < nc) m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + c0 + 1, row + gid, acc1);
+#else
         const int src = ec + (j < nc ? j : 0);
         const int id = IsDown ? src : __ldg(cell_row + src);
         const VtqAct128* ax_base = xq + static_cast<int64_t>(id) * stride_NB;
@@ -387,7 +431,84 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
             m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + c, row + ra + (i & 2), acc[i]);
           }
         }
+#endif
       } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        // Native Ampere sm_80+ direct mma.m16n8k16 for nc in 9..16: reuses shuffled mw[8] across both 8-token halves!
+        const int gid = lane >> 2;
+        const int tid4 = lane & 3;
+        const int w_src = (tid4 << 2) | (gid & 3) | ((gid >> 2) << 4);
+        const int nc1 = nc - 8;
+        const int src0 = ec + gid;
+        const int src1 = ec + 8 + (gid < nc1 ? gid : 0);
+        const int id0 = IsDown ? src0 : __ldg(cell_row + src0);
+        const int id1 = IsDown ? src1 : __ldg(cell_row + src1);
+        const VtqAct128* ax0_base = xq + static_cast<int64_t>(id0) * stride_NB;
+        const VtqAct128* ax1_base = xq + static_cast<int64_t>(id1) * stride_NB;
+        float acc0_0 = 0.0f, acc0_1 = 0.0f, acc1_0 = 0.0f, acc1_1 = 0.0f;
+#pragma unroll 1
+        for (int b = 0; b < NB_g; ++b) {
+          float d;
+          uint32_t mw[8];
+          direct_decode_reg<VTYPE>(w + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
+          const float d_s = __shfl_sync(0xffffffffu, d, w_src);
+#pragma unroll
+          for (int z = 0; z < 8; ++z) {
+            mw[z] = __shfl_sync(0xffffffffu, mw[z], w_src);
+          }
+          {
+            const VtqAct128* ax0 = ax0_base + b;
+            const int4 p0 = __ldg(reinterpret_cast<const int4*>(ax0->qs[tid4]));
+            const int4 t0 = __ldg(reinterpret_cast<const int4*>(ax0->qs[tid4]) + 1);
+            const int32_t pk0[8] = {p0.x, p0.y, p0.z, p0.w, t0.x, t0.y, t0.z, t0.w};
+            const float sx0 = __ldg(&ax0->scale);
+            const float sc0 = __shfl_sync(0xffffffffu, sx0, tid4 * 8);
+            const float sc1 = __shfl_sync(0xffffffffu, sx0, tid4 * 8 + 4);
+            float sub0 = 0.0f, sub1 = 0.0f, dead2 = 0.0f, dead3 = 0.0f;
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+              uint32_t a0, a2, b0, b1;
+              bytes4_to_half2x2_0x6000(mw[z], a0, a2);
+              s8x4_to_half2x2(pk0[z], b0, b1);
+              asm volatile(
+                  "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(sub0), "+f"(sub1), "+f"(dead2), "+f"(dead3)
+                  : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+            }
+            acc0_0 = fmaf(d_s * sc0, sub0, acc0_0);
+            acc0_1 = fmaf(d_s * sc1, sub1, acc0_1);
+          }
+          {
+            const VtqAct128* ax1 = ax1_base + b;
+            const int4 p1 = __ldg(reinterpret_cast<const int4*>(ax1->qs[tid4]));
+            const int4 t1 = __ldg(reinterpret_cast<const int4*>(ax1->qs[tid4]) + 1);
+            const int32_t pk1[8] = {p1.x, p1.y, p1.z, p1.w, t1.x, t1.y, t1.z, t1.w};
+            const float sx1 = __ldg(&ax1->scale);
+            const float sc0 = __shfl_sync(0xffffffffu, sx1, tid4 * 8);
+            const float sc1 = __shfl_sync(0xffffffffu, sx1, tid4 * 8 + 4);
+            float sub0 = 0.0f, sub1 = 0.0f, dead2 = 0.0f, dead3 = 0.0f;
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+              uint32_t a0, a2, b0, b1;
+              bytes4_to_half2x2_0x6000(mw[z], a0, a2);
+              s8x4_to_half2x2(pk1[z], b0, b1);
+              asm volatile(
+                  "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(sub0), "+f"(sub1), "+f"(dead2), "+f"(dead3)
+                  : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+            }
+            acc1_0 = fmaf(d_s * sc0, sub0, acc1_0);
+            acc1_1 = fmaf(d_s * sc1, sub1, acc1_1);
+          }
+        }
+        const int c0 = tid4 * 2;
+        m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + c0, row + gid, acc0_0);
+        m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + c0 + 1, row + gid, acc0_1);
+        if (c0 < nc1) m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + 8 + c0, row + gid, acc1_0);
+        if (c0 + 1 < nc1) m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + 8 + c0 + 1, row + gid, acc1_1);
+#else
         const int nc1 = nc - 8;
         const int src0 = ec + j;
         const int src1 = ec + 8 + (j < nc1 ? j : 0);
@@ -464,6 +585,7 @@ __global__ void __launch_bounds__(128, 4) m5_vtq_grouped_kernel(
             if (c < nc1) m5_vtq_emit<IsDown, AtomicOut>(out, cell_row, cell_w, M, ec + 8 + c, row + ra + (i & 2), acc1[i]);
           }
         }
+#endif
       }
       ec = next_ec;
     }
@@ -690,9 +812,11 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_bm64_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
+#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800))
   const int q = lane_quadpair(lane);
   const int j = lane_row(lane);
   const int ra = (lane & 1) + 4 * (lane >> 4);
+#endif
   const int cta_tile0 = static_cast<int>(blockIdx.x) * 8;
   const int cta_row0 = cta_tile0 * 8;
   const int my_tile = cta_tile0 + warp;
@@ -704,6 +828,8 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_bm64_kernel(
   const int half_idx = static_cast<int>(blockIdx.x) & 1;
   const int blk_m = static_cast<int>(blockIdx.x) >> 1;
   const int nb_out = M >> 7;
+  const int ks_z = (IsDown && AtomicOut && EpilogueMode == 0) ? static_cast<int>(blockIdx.z) : 0;
+  const int ks_stride = (IsDown && AtomicOut && EpilogueMode == 0) ? static_cast<int>(gridDim.z) : 1;
 
   for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
     int NB_g = stride_NB;
@@ -717,7 +843,7 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_bm64_kernel(
         NB_g = __ldg(g_ff + g) >> 7;
       }
       if constexpr (AtomicOut) {
-        if (NB_g <= 0) continue;
+        if (NB_g <= 0 || ks_z >= NB_g) continue;
       }
     }
 
@@ -733,6 +859,136 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_bm64_kernel(
       __syncthreads();
 
       const int mode = (nc > 32) ? 2 : ((nc > 16) ? 1 : 0);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+      // Native Ampere sm_80+ direct zero-shuffle mma.m16n8k16 (clean-room MIT):
+      // 100% 16x8x16 Tensor Core fill, 0 shuffles, 4x fewer accumulator regs, 0 final quadpair reduction!
+      const int gid = lane >> 2;
+      const int tid4 = lane & 3;
+      const int w_lane = (tid4 << 2) | (gid & 3) | ((gid >> 2) << 4);
+      const int mp_start = (mode == 2) ? ((warp >> 2) * 2) : (warp >> 1);
+      const int mp_cnt = (mode == 2) ? 2 : 1;
+      const int n_start = (mode == 2) ? ((warp & 3) * 16) : ((mode == 1) ? ((warp & 1) * 16) : ((warp & 1) * 8));
+      const bool has_n0 = (n_start < nc);
+      const bool has_n1 = (mode >= 1) && (n_start + 8 < nc);
+
+      float acc[2][2][4];
+#pragma unroll
+      for (int mp = 0; mp < 2; ++mp) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) acc[mp][nt][i] = 0.0f;
+        }
+      }
+
+      const int total_u4 = nc << 4;
+      const int c0_idx = has_n0 ? min(n_start + gid, nc - 1) : 0;
+      const int c1_idx = has_n1 ? min(n_start + 8 + gid, nc - 1) : 0;
+
+#pragma unroll 1
+      for (int b = ks_z; b < NB_g; b += ks_stride) {
+        // 1a. Cooperative coalesced 128-bit load of x_sm[0..nc-1][0..15]
+        for (int idx = tid; idx < total_u4; idx += 256) {
+          const int c_loc = idx >> 4;
+          const int u4_i = idx & 15;
+          const int id = sh_ids[c_loc];
+          sm.k.x_sm[c_loc][u4_i] = __ldg(x_qp_u4 + (static_cast<int64_t>(id) * stride_NB + b) * 16 + u4_i);
+        }
+
+        // 1b. Parallel 8-warp VTQ decode (each warp decodes 1 of the 8 super-tiles -> w_sm[warp][z][lane]!)
+        {
+          float d;
+          uint32_t mw[8];
+          direct_decode_reg<VTYPE>(w_my + static_cast<int64_t>(b) * TB, lane, rbook, d, mw);
+          const __half2 d_h2 = __float2half2_rn(d * 8.0f);
+#pragma unroll
+          for (int z = 0; z < 8; ++z) {
+            uint32_t a0_u, a1_u;
+            bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
+            const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
+            const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
+            sm.k.w_sm[warp][z][lane] = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&ha0),
+                *reinterpret_cast<const uint32_t*>(&ha1));
+          }
+        }
+        __syncthreads();
+
+        // 2. Direct Ampere mma.m16n8k16 outer-product loop (0 shuffles, 0 bank conflicts on w_sm!)
+        if (has_n0) {
+#pragma unroll
+          for (int z = 0; z < 8; ++z) {
+            const int u2_off = tid4 * 8 + z;
+            const uint2 b0 = reinterpret_cast<const uint2*>(sm.k.x_sm[c0_idx])[u2_off];
+            const uint2 b1 = has_n1 ? reinterpret_cast<const uint2*>(sm.k.x_sm[c1_idx])[u2_off] : b0;
+
+            const uint2 wa0 = sm.k.w_sm[mp_start * 2 + 0][z][w_lane];
+            const uint2 wa1 = sm.k.w_sm[mp_start * 2 + 1][z][w_lane];
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[0][0][0]), "+f"(acc[0][0][1]), "+f"(acc[0][0][2]), "+f"(acc[0][0][3])
+                : "r"(wa0.x), "r"(wa1.x), "r"(wa0.y), "r"(wa1.y), "r"(b0.x), "r"(b0.y));
+            if (has_n1) {
+              asm volatile(
+                  "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(acc[0][1][0]), "+f"(acc[0][1][1]), "+f"(acc[0][1][2]), "+f"(acc[0][1][3])
+                  : "r"(wa0.x), "r"(wa1.x), "r"(wa0.y), "r"(wa1.y), "r"(b1.x), "r"(b1.y));
+            }
+            if (mp_cnt == 2) {
+              const uint2 wa2 = sm.k.w_sm[mp_start * 2 + 2][z][w_lane];
+              const uint2 wa3 = sm.k.w_sm[mp_start * 2 + 3][z][w_lane];
+              asm volatile(
+                  "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                  : "+f"(acc[1][0][0]), "+f"(acc[1][0][1]), "+f"(acc[1][0][2]), "+f"(acc[1][0][3])
+                  : "r"(wa2.x), "r"(wa3.x), "r"(wa2.y), "r"(wa3.y), "r"(b0.x), "r"(b0.y));
+              if (has_n1) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[1][1][0]), "+f"(acc[1][1][1]), "+f"(acc[1][1][2]), "+f"(acc[1][1][3])
+                    : "r"(wa2.x), "r"(wa3.x), "r"(wa2.y), "r"(wa3.y), "r"(b1.x), "r"(b1.y));
+              }
+            }
+          }
+        }
+        __syncthreads();  // Done reading x_sm/w_sm before next b or aliasing y_sm!
+      }
+
+      // 3. Direct scatter into aliased y_sm[64][65] (ZERO quadpair shuffles!)
+      if constexpr (IsDown) {
+        if (tid < nc) {
+          sh_w[tid] = __ldg(cell_w + ec + tid);
+          if constexpr (AtomicOut) {
+            sh_ids[tid] = __ldg(cell_row + ec + tid);
+          }
+        }
+      }
+      auto store_acc_tile_s80 = [&](const float (&a)[4], int mp, int n_off) {
+        const int c0 = n_off + tid4 * 2;
+        const int c1 = c0 + 1;
+        const int r0 = mp * 16 + gid;
+        const int r1 = r0 + 8;
+        if (c0 < nc) {
+          sm.y_sm[c0][r0] = a[0] * 0.125f;
+          sm.y_sm[c0][r1] = a[2] * 0.125f;
+        }
+        if (c1 < nc) {
+          sm.y_sm[c1][r0] = a[1] * 0.125f;
+          sm.y_sm[c1][r1] = a[3] * 0.125f;
+        }
+      };
+      if (has_n0) {
+        store_acc_tile_s80(acc[0][0], mp_start, n_start);
+        if (has_n1) store_acc_tile_s80(acc[0][1], mp_start, n_start + 8);
+        if (mp_cnt == 2) {
+          store_acc_tile_s80(acc[1][0], mp_start + 1, n_start);
+          if (has_n1) store_acc_tile_s80(acc[1][1], mp_start + 1, n_start + 8);
+        }
+      }
+#else
       const int m_start = (mode == 2) ? ((warp >> 2) * 4) : ((mode == 1) ? ((warp >> 1) * 2) : warp);
       const int m_cnt = (mode == 2) ? 4 : ((mode == 1) ? 2 : 1);
       const int n_start = (mode == 2) ? ((warp & 3) * 16) : ((mode == 1) ? ((warp & 1) * 16) : 0);
@@ -754,7 +1010,7 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_bm64_kernel(
       const int c1_idx = has_n1 ? min(n_start + 8 + j, nc - 1) : 0;
 
 #pragma unroll 1
-      for (int b = 0; b < NB_g; ++b) {
+      for (int b = ks_z; b < NB_g; b += ks_stride) {
         // 1a. Cooperative coalesced 128-bit load of x_sm[0..nc-1][0..15]
         for (int idx = tid; idx < total_u4; idx += 256) {
           const int c_loc = idx >> 4;
@@ -846,6 +1102,7 @@ __global__ void __launch_bounds__(256, 2) m5_vtq_prefill_bm64_kernel(
           if (has_n1) store_acc_tile(acc[3][1], m_start + 3, n_start + 8);
         }
       }
+#endif
       __syncthreads();
 
       // 4. Coalesced epilogue from y_sm[0..nc-1][0..63]
@@ -1357,7 +1614,17 @@ inline void launch_m5_vtq_prefill_bm64_dispatch(int vtype, int ng_max, int K, in
   if (ng_max <= 0 || M <= 0 || K <= 0) return;
   const int gx = M >> 6;
   const int gy = std::min(ng_max, 128);
-  const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+  int gz = 1;
+  if constexpr (IsDown && AtomicOut && EpilogueMode == 0) {
+    // Split-K across gridDim.z for small-M W_dn (M=1536 -> gx=24 -> 96 CTAs fills 89% of 108 A100 SMs!).
+    const int nb = K >> 7;
+    if (gx * gy < 54 && nb >= 16) {
+      gz = 4;
+    } else if (gx * gy < 108 && nb >= 8) {
+      gz = 2;
+    }
+  }
+  const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(gz));
   switch (vtype) {
     case vx::quant::vtq::kVTQ_T2:
       m5_vtq_prefill_bm64_kernel<vx::quant::vtq::kVTQ_T2, IsDown, AtomicOut, EpilogueMode><<<grid, 256, 0, s>>>(

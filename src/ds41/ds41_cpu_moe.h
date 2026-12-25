@@ -90,6 +90,8 @@ int cpu_moe_num_threads();
 int cpu_moe_num_numa_nodes();
 int cpu_moe_numa_node_id(int shard_idx);
 void* cpu_moe_alloc_numa(size_t bytes, int numa_node_id);
+void cpu_moe_pin_current_thread_to_numa(int numa_node_id);
+void cpu_moe_memcpy_nt(void* dst, const void* src, size_t n);
 void cpu_moe_enable_thp_deferred(void* ptr, size_t bytes);
 void cpu_moe_free_numa(void* ptr, size_t bytes);
 

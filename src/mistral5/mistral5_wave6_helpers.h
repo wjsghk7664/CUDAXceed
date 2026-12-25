@@ -282,6 +282,14 @@ inline constexpr M5PrefillChunkDecision choose_m5_prefill_chunk(
     }
     return {512, false, "remote_aux_tight"};
   }
+  constexpr uint64_t kMinSlack10G = 10ULL << 30;
+  constexpr uint64_t kMinSlack5G = 5ULL << 30;
+  if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack10G) {
+    return {4096, true, "vram_slack_4096"};
+  }
+  if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack5G) {
+    return {2048, true, "vram_slack_2048"};
+  }
   if (n_nv_ranks >= 1 && est_nv_slack_bytes >= kMinSlack2G) {
     return {1024, true, "vram_slack"};
   }
