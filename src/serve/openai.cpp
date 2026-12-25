@@ -362,9 +362,18 @@ class Router {
     if (stopped_) return false;
     pend_ += s;
     size_t cut = std::string::npos;
-    for (const auto& st : stops_)
-      if (!st.empty()) cut = std::min(cut, pend_.find(st));
+    const std::string* hit_st = nullptr;
+    for (const auto& st : stops_) {
+      if (st.empty()) continue;
+      const size_t pos = pend_.find(st);
+      if (pos != std::string::npos &&
+          (cut == std::string::npos || pos < cut || (pos == cut && hit_st && st.size() > hit_st->size()))) {
+        cut = pos;
+        hit_st = &st;
+      }
+    }
     if (cut != std::string::npos) {
+      if (hit_st) matched_stop_ = *hit_st;
       stop_cut_bytes_ = pend_.size() - cut;
       route(pend_.substr(0, cut));
       pend_.clear();
@@ -382,6 +391,7 @@ class Router {
   bool stopped() const { return stopped_; }
   bool has_stops() const { return !stops_.empty(); }
   size_t stop_cut_bytes() const { return stop_cut_bytes_; }
+  const std::string& matched_stop() const { return matched_stop_; }
 
   void flush() {
     route(pend_);
@@ -419,6 +429,7 @@ class Router {
     MistralArgs,
     Gemma4Call,
     Hy4Call,
+    DsmlCalls,
   };
 
   const std::string& think_open_tag() const {
@@ -914,6 +925,139 @@ class Router {
     return true;
   }
 
+  // P1-2: Parser for DeepSeek-V4.1 native DSML tool calls:
+  //   <｜DSML｜( )?(calls|function_calls)>
+  //     <｜DSML｜( )?invoke name="TOOL_NAME">
+  //       <｜DSML｜( )?parameter name="PARAM" string="true|false">VAL</｜DSML｜( )?parameter>
+  //     </｜DSML｜( )?invoke>
+  //   </｜DSML｜( )?(calls|function_calls)>
+  static std::string extract_dsml_attr(std::string_view attrs, std::string_view key) {
+    size_t p = 0;
+    while (p < attrs.size()) {
+      const size_t hit = attrs.find(key, p);
+      if (hit == std::string_view::npos) return {};
+      const bool boundary_ok =
+          (hit == 0 || attrs[hit - 1] == ' ' || attrs[hit - 1] == '\t' || attrs[hit - 1] == '\n' || attrs[hit - 1] == '\r');
+      size_t q = hit + key.size();
+      while (q < attrs.size() && (attrs[q] == ' ' || attrs[q] == '\t')) ++q;
+      if (boundary_ok && q < attrs.size() && attrs[q] == '=') {
+        ++q;
+        while (q < attrs.size() && (attrs[q] == ' ' || attrs[q] == '\t')) ++q;
+        if (q < attrs.size() && (attrs[q] == '"' || attrs[q] == '\'')) {
+          const char quote = attrs[q++];
+          const size_t end = attrs.find(quote, q);
+          if (end != std::string_view::npos) return std::string(attrs.substr(q, end - q));
+        }
+      }
+      p = hit + 1;
+    }
+    return {};
+  }
+
+  static bool find_dsml_tag(std::string_view s, size_t from, bool closing, std::string_view kind,
+                            size_t& tag_beg, size_t& attrs_beg, size_t& tag_end) {
+    static constexpr std::string_view kOpenPfx = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
+    static constexpr std::string_view kClosePfx = "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C";
+    const std::string_view pfx = closing ? kClosePfx : kOpenPfx;
+    size_t pos = from;
+    while (pos < s.size()) {
+      const size_t p = s.find(pfx, pos);
+      if (p == std::string_view::npos) return false;
+      size_t k = p + pfx.size();
+      while (k < s.size() && s[k] == ' ') ++k;
+      if (k + kind.size() <= s.size() && s.compare(k, kind.size(), kind) == 0) {
+        const size_t after = k + kind.size();
+        if (after < s.size() && (s[after] == '>' || s[after] == ' ' || s[after] == '\t' || s[after] == '\r' || s[after] == '\n')) {
+          const size_t gt = s.find('>', after);
+          if (gt == std::string_view::npos) return false;
+          tag_beg = p;
+          attrs_beg = after;
+          tag_end = gt + 1;
+          return true;
+        }
+      }
+      pos = p + pfx.size();
+    }
+    return false;
+  }
+
+  static bool find_dsml_calls_open(std::string_view s, size_t& tag_beg, size_t& tag_end) {
+    size_t b1 = std::string_view::npos, a1 = 0, e1 = 0;
+    size_t b2 = std::string_view::npos, a2 = 0, e2 = 0;
+    const bool ok1 = find_dsml_tag(s, 0, false, "calls", b1, a1, e1);
+    const bool ok2 = find_dsml_tag(s, 0, false, "function_calls", b2, a2, e2);
+    if (!ok1 && !ok2) return false;
+    if (ok1 && (!ok2 || b1 <= b2)) {
+      tag_beg = b1;
+      tag_end = e1;
+    } else {
+      tag_beg = b2;
+      tag_end = e2;
+    }
+    return true;
+  }
+
+  static bool find_dsml_calls_close(std::string_view s, size_t& tag_beg, size_t& tag_end) {
+    size_t b1 = std::string_view::npos, a1 = 0, e1 = 0;
+    size_t b2 = std::string_view::npos, a2 = 0, e2 = 0;
+    const bool ok1 = find_dsml_tag(s, 0, true, "calls", b1, a1, e1);
+    const bool ok2 = find_dsml_tag(s, 0, true, "function_calls", b2, a2, e2);
+    if (!ok1 && !ok2) return false;
+    if (ok1 && (!ok2 || b1 <= b2)) {
+      tag_beg = b1;
+      tag_end = e1;
+    } else {
+      tag_beg = b2;
+      tag_end = e2;
+    }
+    return true;
+  }
+
+  static bool parse_dsml_calls(std::string_view body, std::vector<ToolCall>& out) {
+    out.clear();
+    size_t pos = 0;
+    while (pos < body.size()) {
+      size_t ib = 0, ia = 0, ie = 0;
+      if (!find_dsml_tag(body, pos, false, "invoke", ib, ia, ie)) break;
+      const std::string_view inv_attrs = body.substr(ia, (ie > ia + 1) ? (ie - 1 - ia) : 0);
+      const std::string fn_name = extract_dsml_attr(inv_attrs, "name");
+      size_t cb = 0, ca = 0, ce = 0;
+      const bool has_close = find_dsml_tag(body, ie, true, "invoke", cb, ca, ce);
+      const std::string_view inv_body = has_close ? body.substr(ie, cb - ie) : body.substr(ie);
+      pos = has_close ? ce : body.size();
+      if (fn_name.empty()) continue;
+
+      json args = json::object();
+      size_t ppos = 0;
+      while (ppos < inv_body.size()) {
+        size_t pb = 0, pa = 0, pe = 0;
+        if (!find_dsml_tag(inv_body, ppos, false, "parameter", pb, pa, pe)) break;
+        const std::string_view pattrs = inv_body.substr(pa, (pe > pa + 1) ? (pe - 1 - pa) : 0);
+        const std::string pname = extract_dsml_attr(pattrs, "name");
+        const std::string pstr = extract_dsml_attr(pattrs, "string");
+        size_t pcb = 0, pca = 0, pce = 0;
+        if (!find_dsml_tag(inv_body, pe, true, "parameter", pcb, pca, pce)) break;
+        std::string raw_val(inv_body.substr(pe, pcb - pe));
+        ppos = pce;
+        if (pname.empty()) continue;
+        if (pstr == "true") {
+          args[pname] = raw_val;
+        } else {
+          try {
+            args[pname] = parse_json_bounded(trim_ws(raw_val));
+          } catch (const std::exception&) {
+            args[pname] = raw_val;
+          }
+        }
+      }
+      ToolCall tc;
+      tc.name = fn_name;
+      tc.args = args.dump(-1, ' ', false, json::error_handler_t::replace);
+      out.push_back(std::move(tc));
+    }
+    return !out.empty();
+  }
+
   enum class ParamCloseKind : uint8_t { None, ParamTag, OuterClose };
   struct ParamCloseMatch {
     ParamCloseKind kind = ParamCloseKind::None;
@@ -1039,6 +1183,21 @@ class Router {
       } else {
         emit(Part::Content, "<tool_call:opensource>" + rb_);
       }
+      reset_tool_state();
+      return;
+    }
+    if (tool_phase_ == ToolPhase::DsmlCalls) {
+      std::vector<ToolCall> tcs;
+      if (!strict_tools_ && parse_dsml_calls(rb_, tcs)) {
+        for (const auto& tc : tcs) {
+          start_tool_call(tc.name);
+          emit_tool_arg_delta(tc.args);
+          finish_tool_call();
+        }
+      } else {
+        emit(Part::Content, dsml_open_raw_ + rb_);
+      }
+      dsml_open_raw_.clear();
       reset_tool_state();
       return;
     }
@@ -1227,6 +1386,19 @@ class Router {
             }
           }
           const size_t p = rb_.find(open);
+          size_t dsml_beg = std::string_view::npos, dsml_end = 0;
+          const bool has_dsml = !strict_tools_ && find_dsml_calls_open(rb_, dsml_beg, dsml_end);
+          if (has_dsml && (p == std::string::npos || dsml_beg < p)) {
+            std::string before = rb_.substr(0, dsml_beg);
+            while (!before.empty() && (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) before.pop_back();
+            emit(Part::Content, before);
+            dsml_open_raw_ = rb_.substr(dsml_beg, dsml_end - dsml_beg);
+            rb_.erase(0, dsml_end);
+            reset_tool_state();
+            tool_phase_ = ToolPhase::DsmlCalls;
+            state_ = State::Tool;
+            continue;
+          }
           if (p != std::string::npos) {
             std::string before = rb_.substr(0, p);
             while (!before.empty() && (before.back() == '\n' || before.back() == ' ' || before.back() == '\t' || before.back() == '\r')) before.pop_back();
@@ -1236,7 +1408,16 @@ class Router {
             state_ = State::Tool;
             continue;
           }
-          size_t keep = rb_.size() - held_prefix(rb_, open);  // whitespace right before a call is not content
+          size_t hold = held_prefix(rb_, open);
+          if (!strict_tools_) {
+            static constexpr std::string_view kDsmlOpen1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>";
+            static constexpr std::string_view kDsmlOpen2 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
+            static constexpr std::string_view kDsmlOpen3 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>";
+            static constexpr std::string_view kDsmlOpen4 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C function_calls>";
+            hold = std::max({hold, held_prefix(rb_, kDsmlOpen1), held_prefix(rb_, kDsmlOpen2),
+                             held_prefix(rb_, kDsmlOpen3), held_prefix(rb_, kDsmlOpen4)});
+          }
+          size_t keep = rb_.size() - hold;  // whitespace right before a call is not content
           while (keep > 0 && (rb_[keep - 1] == '\n' || rb_[keep - 1] == ' ' || rb_[keep - 1] == '\t' || rb_[keep - 1] == '\r')) --keep;
           emit(Part::Content, rb_.substr(0, keep));
           rb_.erase(0, keep);
@@ -1619,6 +1800,27 @@ class Router {
               state_ = State::ContentStart;
               continue;
             }
+            case ToolPhase::DsmlCalls: {
+              size_t cb = 0, ce = 0;
+              if (!find_dsml_calls_close(rb_, cb, ce)) return;
+              const std::string body = rb_.substr(0, cb);
+              const std::string close_raw = rb_.substr(cb, ce - cb);
+              rb_.erase(0, ce);
+              std::vector<ToolCall> tcs;
+              if (parse_dsml_calls(body, tcs)) {
+                for (const auto& tc : tcs) {
+                  start_tool_call(tc.name);
+                  emit_tool_arg_delta(tc.args);
+                  finish_tool_call();
+                }
+              } else {
+                emit(Part::Content, dsml_open_raw_ + body + close_raw);
+              }
+              dsml_open_raw_.clear();
+              reset_tool_state();
+              state_ = State::ContentStart;
+              continue;
+            }
           }
           return;
         }
@@ -1657,9 +1859,11 @@ class Router {
   bool m_json_esc_ = false;
   std::string m_raw_hdr_;
   std::string g4_raw_body_;
+  std::string dsml_open_raw_;
   int n_tools_ = 0;
   bool stopped_ = false;
   size_t stop_cut_bytes_ = 0;
+  std::string matched_stop_;
 };
 
 struct MultiStreamState {
@@ -1697,6 +1901,7 @@ struct ApiSink final : Sink {
   std::shared_ptr<MultiStreamState> multi;
   std::shared_ptr<EventQueue> q;
   std::shared_ptr<std::atomic<int64_t>> reused_tokens_shared = std::make_shared<std::atomic<int64_t>>(0);
+  std::shared_ptr<std::string> matched_stop_shared = std::make_shared<std::string>();
   std::atomic<bool> cancel_flag{false};
   std::atomic<uint64_t> req_id{0};
   // optional OpenAI logprobs & completions echo state
@@ -1948,6 +2153,9 @@ struct ApiSink final : Sink {
         if (!router.stopped()) router.feed(dec.flush());
         router.flush();
       } catch (...) {
+      }
+      if (router.stopped() && !router.matched_stop().empty() && matched_stop_shared) {
+        *matched_stop_shared = router.matched_stop();
       }
     }
     std::lock_guard lk(mu);
@@ -3441,6 +3649,10 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         if (static_cast<unsigned char>(ch) < 0x20 || ch == '<' || ch == '>' || ch == '[' || ch == ']')
           throw ApiError(400, "invalid message role", "invalid_request_error", "messages");
       }
+      // P1-1: Normalize OpenAI/Codex `role: "developer"` -> `"system"` for chat templates that only match `"system"`.
+      if (role == "developer" && tmpl && tmpl->source().find("developer") == std::string::npos) {
+        m["role"] = "system";
+      }
       if (!m.contains("content") || m["content"].is_null()) {
         m["content"] = "";
       } else if (m["content"].is_string()) {
@@ -3556,6 +3768,25 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
           if (fn.contains("arguments") && !fn["arguments"].is_null() && !fn["arguments"].is_object())
             throw ApiError(400, "tool call arguments must decode to a JSON object", "invalid_request_error", "messages");
         }
+      }
+    }
+
+    // P0-6: Honor server-level `--reasoning-replay none|last-turn` policy on historical assistant messages.
+    if (c.reasoning_replay == "none" || c.reasoning_replay == "last-turn") {
+      int last_asst_idx = -1;
+      for (int i = static_cast<int>(msgs.size()) - 1; i >= 0; --i) {
+        if (msgs[static_cast<size_t>(i)].value("role", "") == "assistant") {
+          last_asst_idx = i;
+          break;
+        }
+      }
+      for (size_t i = 0; i < msgs.size(); ++i) {
+        auto& m = msgs[i];
+        if (m.value("role", "") != "assistant" || !m.contains("reasoning_content")) continue;
+        const bool has_tcs = m.contains("tool_calls") && m["tool_calls"].is_array() && !m["tool_calls"].empty();
+        const bool keep = (c.reasoning_replay == "last-turn") &&
+                          (static_cast<int>(i) == last_asst_idx || has_tcs);
+        if (!keep) m.erase("reasoning_content");
       }
     }
 
@@ -3790,6 +4021,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     Result r;
     r.prompt_tokens = prompt_toks;
     r.reused_tokens = sink->reused_tokens_shared;
+    r.matched_stop = sink->matched_stop_shared;
     r.request = s.submit(std::move(g));
     if (r.request != 0) r.requests.push_back(r.request);
     sink->req_id.store(r.request, std::memory_order_relaxed);
@@ -3928,6 +4160,17 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         throw ApiError(400, std::format("prompt token id {} is outside active vocabulary ({})", tid, max_v),
                        "invalid_request_error", "messages");
     }
+    // P0-3: Pre-validate prompt token length synchronously BEFORE streaming HTTP 200 SSE headers!
+    if (g.prompt.empty()) {
+      throw ApiError(400, "empty prompt", "invalid_request_error", "messages");
+    }
+    const int max_ctx = s.backend().info().max_context;
+    if (max_ctx > 0 && static_cast<int>(g.prompt.size()) >= max_ctx) {
+      throw ApiError(400,
+                     std::format("prompt length ({} tokens) exceeds the context window ({} tokens)",
+                                 g.prompt.size(), max_ctx),
+                     "invalid_request_error", "messages");
+    }
     const json kw = chat_kwargs(j);
     const bool thinking_enabled =
         (kw.contains("enable_thinking") && kw["enable_thinking"].is_boolean()) ? kw["enable_thinking"].get<bool>() : c.thinking_default;
@@ -4038,10 +4281,6 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const bool strict_tools_active =
         tools_active && has_strict_tool(tools, choice == "function" ? only : std::string());
     std::vector<std::string> stops = parse_stops(j);
-    if (strict_tools_active && !stops.empty()) {
-      throw ApiError(400, "stop sequences cannot be combined with strict:true tool schemas",
-                     "invalid_request_error", "stop");
-    }
     const int32_t require_tool_tok = (choice == "auto" && strict_tools_active && gbnf_trigger >= 0) ? gbnf_trigger : -1;
     // Keep Router synchronized with ANY lazy think_end-triggered grammar (response_format JSON, required/function tools)
     // so literal "</think>" text emitted as normal BPE tokens never exits Reasoning before GBNF activates.
@@ -4192,6 +4431,18 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (total_choices > kMaxBatchTotal) {
       throw ApiError(400, "total prompt count * n exceeds maximum of 64 choices", "invalid_request_error", "prompt");
     }
+    // P0-3: Pre-validate prompt token length synchronously BEFORE streaming HTTP 200 SSE headers!
+    const int max_ctx = s.backend().info().max_context;
+    if (max_ctx > 0) {
+      for (const auto& pe : prompts) {
+        if (static_cast<int>(pe.tokens.size()) >= max_ctx) {
+          throw ApiError(400,
+                         std::format("prompt length ({} tokens) exceeds the context window ({} tokens)",
+                                     pe.tokens.size(), max_ctx),
+                         "invalid_request_error", "prompt");
+        }
+      }
+    }
     const bool echo_on = bool_field(j, "echo", false);
     if (j.contains("response_format") && !j["response_format"].is_null()) {
       if (!j["response_format"].is_object())
@@ -4292,16 +4543,12 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     if (!j.contains("input") || j["input"].is_null())
       throw ApiError(400, "input is required", "invalid_request_error", "input");
 
-    // P1-8: Validate requested model against active runtime (reject unknown models with 404)
-    // and ALWAYS record the actual runtime `c.model_id` in both streaming and non-streaming Responses!
+    // P1-4: Validate `model` type and accept any client model alias in single-model mode
+    // (Router Mode unknown-model 404 enforcement runs upstream in HttpServer::ensure_router_model),
+    // while ALWAYS recording the active runtime `c.model_id` in both streaming and non-streaming Responses.
     if (j.contains("model") && !j["model"].is_null()) {
       if (!j["model"].is_string()) {
         throw ApiError(400, "model must be a string", "invalid_request_error", "model");
-      }
-      const std::string want_model = j["model"].get<std::string>();
-      if (!want_model.empty() && want_model != c.model_id) {
-        throw ApiError(404, std::format("model '{}' not found (active model is '{}')", want_model, c.model_id),
-                       "invalid_request_error", "model");
       }
     }
     const std::string active_model = c.model_id;

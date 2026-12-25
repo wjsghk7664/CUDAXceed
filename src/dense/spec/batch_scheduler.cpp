@@ -726,11 +726,8 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     if (allow_lcp) {
       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
       if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
-      if (lcp > 0 && dflash_drafter_ &&
-          !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp),
-                                                     static_cast<int>(job.req.prompt_tokens.size()))) {
-        lcp = 0;
-      }
+      // VoltaXceed-Dense#10: do NOT zero Target KV `lcp` when only DFlash SWA ring rolled back past 2048;
+      // `generate_speculative()` decouples Target truncate from DFlash reset + suffix re-warm cleanly.
     }
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
@@ -984,24 +981,39 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
             if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos)) {
               // Synchronized Target zero-copy Radix + DFlash D2D prefix reuse!
             } else {
-              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
+              // VoltaXceed-Dense#10: keep Target zero-copy Paged Radix prefix whenever DFlash is all-SWA
+              // (or same-slot linear layers still cover `shared`); reset only DFlash to re-warm on suffix taps.
+              if (allow_cache && dflash_drafter_->all_layers_swa()) {
+                shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, true);
+              } else {
+                shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
+              }
               dflash_drafter_->reset_slot_kv(chosen_sid);
             }
           } else {
-            shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
+            if (allow_cache && dflash_drafter_->all_layers_swa()) {
+              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, true);
+            } else {
+              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
+            }
             dflash_drafter_->reset_slot_kv(chosen_sid);
           }
         }
       } else {
-        // Contiguous multi-slot KV: same-slot LCP reuse
+        // Contiguous multi-slot KV: same-slot LCP reuse (decoupled from DFlash SWA rollback)
         if (allow_cache && best_lcp > 0) {
           const int cand_lcp = static_cast<int>(best_lcp);
           const int first_draft_pos = static_cast<int>(prompt_span.size());
           const bool ok_t = target_.can_reuse_slot_kv_prefix(chosen_sid, cand_lcp);
-          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos));
-          if (ok_t && ok_d) {
+          if (ok_t) {
             target_.truncate_slot_kv(chosen_sid, cand_lcp);
-            if (use_dflash_batched_) dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
+            if (use_dflash_batched_) {
+              if (dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos)) {
+                dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
+              } else {
+                dflash_drafter_->reset_slot_kv(chosen_sid);
+              }
+            }
             shared = cand_lcp;
           }
         }

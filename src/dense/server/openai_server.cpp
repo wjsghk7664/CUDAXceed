@@ -3157,15 +3157,18 @@ bool StopSequenceFilter::push(std::string_view chunk, std::string& emit_out) {
   pending_.append(chunk);
 
   size_t best_pos = std::string::npos;
+  const std::string* best_st = nullptr;
   for (const auto& st : stops_) {
     const size_t p = pending_.find(st);
     if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
       best_pos = p;
+      best_st = &st;
     }
   }
   if (best_pos != std::string::npos) {
     emit_out = pending_.substr(0, best_pos);
     pending_.clear();
+    if (best_st) matched_stop_ = *best_st;
     hit_ = true;
     return true;
   }
@@ -5008,8 +5011,42 @@ bool OpenAIServer::prepare_canonical_prompt(ActiveRuntime& rt,
   if (creq.raw_prompt) {
     raw_prompt_ids = tok.encode(creq.raw_prompt_text);
   } else {
-    const std::string formatted = format_chat_messages(target.spec().family, creq.messages, out.fmt_opts, &out.muse_init_chan);
-    raw_prompt_ids = tok.encode(formatted);
+    auto apply_replay = [&](std::vector<ChatMessage>& msgs) {
+      if (cfg_.reasoning_replay == "none") {
+        for (auto& m : msgs) m.reasoning_content.clear();
+      } else if (cfg_.reasoning_replay == "last-turn") {
+        int last_user = -1;
+        int last_asst = -1;
+        for (int i = 0; i < static_cast<int>(msgs.size()); ++i) {
+          if (msgs[static_cast<size_t>(i)].role == "user") last_user = i;
+          if (msgs[static_cast<size_t>(i)].role == "assistant") last_asst = i;
+        }
+        bool active_tool_loop = false;
+        for (int i = last_user + 1; i < static_cast<int>(msgs.size()); ++i) {
+          const auto& rm = msgs[static_cast<size_t>(i)];
+          if (rm.role == "tool" || (rm.role == "assistant" && !rm.tool_calls.empty())) {
+            active_tool_loop = true;
+            break;
+          }
+        }
+        if (!active_tool_loop) {
+          for (int i = 0; i < static_cast<int>(msgs.size()); ++i) {
+            if (msgs[static_cast<size_t>(i)].role == "assistant" && i < last_asst) {
+              msgs[static_cast<size_t>(i)].reasoning_content.clear();
+            }
+          }
+        }
+      }
+    };
+    if (cfg_.reasoning_replay == "none" || cfg_.reasoning_replay == "last-turn") {
+      std::vector<ChatMessage> filtered_msgs = creq.messages;
+      apply_replay(filtered_msgs);
+      const std::string formatted = format_chat_messages(target.spec().family, filtered_msgs, out.fmt_opts, &out.muse_init_chan);
+      raw_prompt_ids = tok.encode(formatted);
+    } else {
+      const std::string formatted = format_chat_messages(target.spec().family, creq.messages, out.fmt_opts, &out.muse_init_chan);
+      raw_prompt_ids = tok.encode(formatted);
+    }
   }
   if (raw_prompt_ids.empty()) {
     err_out = "Encoded prompt is empty";
@@ -5058,16 +5095,25 @@ bool OpenAIServer::run_canonical_chat(
     const std::function<bool(std::string_view content_delta, std::string_view reasoning_delta)>& on_delta,
     CanonicalChatResult& out_res,
     std::string& err_out,
-    const std::function<bool(const ToolCall&)>& on_tool_call) {
+    const std::function<bool(const ToolCall&)>& on_tool_call,
+    int* http_status_out,
+    const PreparedCanonicalPrompt* preprepared) {
   out_res = CanonicalChatResult{};
   err_out.clear();
+  if (http_status_out) *http_status_out = 500;
   const NativeSock csock = static_cast<NativeSock>(sock_handle);
   const auto& tok = rt.tok();
 
-  PreparedCanonicalPrompt prep;
-  if (!prepare_canonical_prompt(rt, creq, prep, err_out)) {
-    return false;
+  PreparedCanonicalPrompt owned_prep;
+  const PreparedCanonicalPrompt* prep_ptr = preprepared;
+  if (!prep_ptr) {
+    if (!prepare_canonical_prompt(rt, creq, owned_prep, err_out)) {
+      if (http_status_out) *http_status_out = 400;
+      return false;
+    }
+    prep_ptr = &owned_prep;
   }
+  const PreparedCanonicalPrompt& prep = *prep_ptr;
   const auto& fmt_opts = prep.fmt_opts;
   const bool is_muse = prep.is_muse;
   const bool tools_active = prep.tools_active;
@@ -5080,6 +5126,7 @@ bool OpenAIServer::run_canonical_chat(
   const int avail_gen = rt.max_context() - prompt_len - 16;
   if (avail_gen < 1) {
     err_out = "Prompt length (" + std::to_string(prompt_len) + ") exceeds server --ctx " + std::to_string(rt.max_context());
+    if (http_status_out) *http_status_out = 400;
     return false;
   }
   const int max_tokens = std::min(creq.has_max_tokens ? creq.max_tokens : cfg_.resolve_default_max_tokens(rt.max_context()),
@@ -5100,6 +5147,7 @@ bool OpenAIServer::run_canonical_chat(
       grammar = std::make_unique<spec::JsonSchemaGrammar>(grammar_schema, std::move(trie), rt.all_end_toks);
     } catch (const std::exception& e) {
       err_out = std::string("Invalid JSON Schema: ") + e.what();
+      if (http_status_out) *http_status_out = 400;
       return false;
     }
   }
@@ -5113,6 +5161,8 @@ bool OpenAIServer::run_canonical_chat(
   breq.cfg.top_k = creq.has_top_k ? creq.top_k : 0;
   breq.cfg.min_p = creq.has_min_p ? creq.min_p : 0.0f;
   breq.cfg.repetition_penalty = creq.has_repeat_penalty ? creq.repeat_penalty : 1.0f;
+  breq.cfg.presence_penalty = creq.has_presence_penalty ? creq.presence_penalty : 0.0f;
+  breq.cfg.frequency_penalty = creq.has_frequency_penalty ? creq.frequency_penalty : 0.0f;
   breq.cfg.seed = creq.has_seed ? creq.seed : (breq.cfg.temperature > 0.0f
                       ? static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) : 42ull);
   breq.cfg.window_size = (rt.owned->default_spec_window > 0) ? rt.owned->default_spec_window : cfg_.default_spec_window;
@@ -5225,6 +5275,11 @@ bool OpenAIServer::run_canonical_chat(
   const auto job_res = rt.scheduler->run(std::move(breq));
   if (!job_res.error.empty()) {
     err_out = job_res.error;
+    if (http_status_out) {
+      *http_status_out = (err_out.find("stopped") != std::string::npos || err_out.find("shutting down") != std::string::npos)
+                             ? 503
+                             : 500;
+    }
     return false;
   }
   if (disconnected.load()) {
@@ -5287,6 +5342,8 @@ bool OpenAIServer::run_canonical_chat(
   }
 
   out_res.prompt_tokens = prompt_len;
+  out_res.reused_prefix_tokens = std::max(0, job_res.spec.reused_prefix_tokens);
+  out_res.matched_stop = stop_filter.matched_stop();
   const int generated_total = static_cast<int>(job_res.spec.tokens.size());
   out_res.completion_tokens = std::max(0, generated_total - (job_res.spec.hit_stop_token ? 1 : 0));
   finalize_canonical_stop_reason(out_res, generated_total, requested_max_new_tokens,
@@ -5295,6 +5352,7 @@ bool OpenAIServer::run_canonical_chat(
   out_res.prompt_eval_duration_ns = static_cast<int64_t>(std::max(0.0, job_res.spec.prefill_ms) * 1e6);
   out_res.eval_duration_ns = static_cast<int64_t>(std::max(0.0, job_res.spec.gen_ms) * 1e6);
   out_res.total_duration_ns = out_res.prompt_eval_duration_ns + out_res.eval_duration_ns;
+  if (http_status_out) *http_status_out = 200;
   return true;
 }
 
@@ -5324,14 +5382,39 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
   const std::string model_id = active_rt_->model_id();
   const std::string msg_id = "msg_cx_" + std::to_string(req_seq_.fetch_add(1) + 1);
 
+  auto send_anth_err = [&](int st_code, const std::string& msg) {
+    const char* st_txt = (st_code == 400) ? "Bad Request"
+                       : (st_code == 404) ? "Not Found"
+                       : (st_code == 503) ? "Service Unavailable"
+                                          : "Internal Server Error";
+    const char* a_type = (st_code == 400) ? "invalid_request_error"
+                       : (st_code == 404) ? "not_found_error"
+                       : (st_code == 503) ? "overloaded_error"
+                                          : "api_error";
+    return send_http_response_impl(sock_handle, st_code, st_txt, "application/json; charset=utf-8",
+                                   format_anthropic_error(a_type, msg), false, keep_alive);
+  };
+
   if (!creq.stream) {
     CanonicalChatResult cres;
-    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err)) {
-      return send_http_response_impl(sock_handle, 500, "Internal Server Error", "application/json; charset=utf-8",
-                                     format_anthropic_error("api_error", err), false, keep_alive);
+    int chat_status = 500;
+    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err, {}, &chat_status)) {
+      return send_anth_err(chat_status, err);
     }
     return send_http_response_impl(sock_handle, 200, "OK", "application/json; charset=utf-8",
                                    format_anthropic_messages_response(msg_id, model_id, cres), false, keep_alive);
+  }
+
+  // P0-4 & P0-5: Pre-prepare prompt & check context budget BEFORE emitting HTTP 200 SSE headers,
+  // guaranteeing HTTP 400 on over-context/vision errors AND real non-zero `input_tokens` in `message_start`!
+  PreparedCanonicalPrompt prep;
+  if (!prepare_canonical_prompt(*active_rt_, creq, prep, err)) {
+    return send_anth_err(400, err);
+  }
+  const int pre_prompt_len = static_cast<int>(prep.prompt_ids.size());
+  if (active_rt_->max_context() - pre_prompt_len - 16 < 1) {
+    return send_anth_err(400, "Prompt length (" + std::to_string(pre_prompt_len) + ") exceeds server --ctx " +
+                                  std::to_string(active_rt_->max_context()));
   }
 
   // Anthropic SSE streaming
@@ -5356,7 +5439,12 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
         .key("id").value(msg_id).key("type").value("message").key("role").value("assistant")
         .key("model").value(model_id).key("content").begin_array().end_array()
         .key("stop_reason").null().key("stop_sequence").null()
-        .key("usage").begin_object().key("input_tokens").value(0).key("output_tokens").value(0).end_object()
+        .key("usage").begin_object()
+        .key("input_tokens").value(pre_prompt_len)
+        .key("output_tokens").value(0)
+        .key("cache_creation_input_tokens").value(0)
+        .key("cache_read_input_tokens").value(0)
+        .end_object()
         .end_object().end_object();
     return send_sse_chunk(csock, format_anthropic_sse_event("message_start", ms.str()), sse_chunked);
   };
@@ -5370,6 +5458,7 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
   };
 
   CanonicalChatResult cres;
+  int chat_status = 500;
   const bool ok = run_canonical_chat(
       *active_rt_, sock_handle, creq,
       [&](std::string_view c_d, std::string_view r_d) -> bool {
@@ -5381,7 +5470,8 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
             in_think_block = true;
             vx::JsonWriter st;
             st.begin_object().key("type").value("content_block_start").key("index").value(block_idx)
-                .key("content_block").begin_object().key("type").value("thinking").key("thinking").value("").end_object()
+                .key("content_block").begin_object().key("type").value("thinking").key("thinking").value("")
+                .key("signature").value("").end_object()
                 .end_object();
             if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_start", st.str()), sse_chunked)) return false;
           }
@@ -5410,12 +5500,11 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
         }
         return true;
       },
-      cres, err);
+      cres, err, {}, &chat_status, &prep);
 
   if (!ok) {
     if (!headers_sent) {
-      return send_http_response_impl(sock_handle, 500, "Internal Server Error", "application/json; charset=utf-8",
-                                     format_anthropic_error("api_error", err), false, keep_alive);
+      return send_anth_err(chat_status, err);
     }
     return false;
   }
@@ -5438,11 +5527,22 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
     sp.begin_object().key("type").value("content_block_stop").key("index").value(block_idx).end_object();
     if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_stop", sp.str()), sse_chunked)) return false;
   }
-  const char* sr = !cres.tool_calls.empty() ? "tool_use" : (cres.finish_reason == "length" ? "max_tokens" : "end_turn");
+  const bool emit_stop_seq = !cres.matched_stop.empty() && cres.tool_calls.empty();
+  const char* sr = !cres.tool_calls.empty() ? "tool_use"
+                 : (emit_stop_seq ? "stop_sequence"
+                                  : (cres.finish_reason == "length" ? "max_tokens" : "end_turn"));
   vx::JsonWriter md;
   md.begin_object().key("type").value("message_delta")
-      .key("delta").begin_object().key("stop_reason").value(sr).key("stop_sequence").null().end_object()
-      .key("usage").begin_object().key("output_tokens").value(cres.completion_tokens).end_object().end_object();
+      .key("delta").begin_object().key("stop_reason").value(sr);
+  if (emit_stop_seq) md.key("stop_sequence").value(cres.matched_stop);
+  else md.key("stop_sequence").null();
+  md.end_object()
+      .key("usage").begin_object()
+      .key("input_tokens").value(cres.prompt_tokens)
+      .key("output_tokens").value(cres.completion_tokens)
+      .key("cache_creation_input_tokens").value(0)
+      .key("cache_read_input_tokens").value(cres.reused_prefix_tokens)
+      .end_object().end_object();
   if (!send_sse_chunk(csock, format_anthropic_sse_event("message_delta", md.str()), sse_chunked)) return false;
   if (!send_sse_chunk(csock, format_anthropic_sse_event("message_stop", R"({"type":"message_stop"})"), sse_chunked)) return false;
   return finish_sse_chunked(csock, sse_chunked) && sse_chunked;
@@ -5458,19 +5558,7 @@ bool OpenAIServer::handle_anthropic_count_tokens(uintptr_t sock_handle, const st
   }
   CanonicalChatRequest creq;
   std::string err;
-  if (!parse_anthropic_messages_request(body, creq, err)) {
-    return send_http_response_impl(sock_handle, 400, "Bad Request", "application/json; charset=utf-8",
-                                   format_anthropic_error("invalid_request_error", err), false, keep_alive);
-  }
-  std::shared_lock<std::shared_mutex> rlk;
-  int load_status = 200;
-  if (!acquire_model_runtime(creq.model, rlk, err, load_status)) {
-    const char* st_txt = (load_status == 404) ? "Not Found" : (load_status == 500 ? "Internal Server Error" : "Service Unavailable");
-    const char* a_type = (load_status == 404) ? "not_found_error" : (load_status == 500 ? "api_error" : "overloaded_error");
-    return send_http_response_impl(sock_handle, load_status, st_txt, "application/json; charset=utf-8",
-                                   format_anthropic_error(a_type, err), false, keep_alive);
-  }
-  PreparedCanonicalPrompt prep;
+  if (!parse_anthropic_messages_request(body, creq, err, /*require_max_tokens=*/false)) {
   if (!prepare_canonical_prompt(*active_rt_, creq, prep, err)) {
     return send_http_response_impl(sock_handle, 400, "Bad Request", "application/json; charset=utf-8",
                                    format_anthropic_error("invalid_request_error", err), false, keep_alive);
@@ -5520,10 +5608,19 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
     response_store_->put(std::move(rec));
   };
 
+  auto send_canonical_err = [&](int st_code, const std::string& msg) {
+    const char* st_txt = (st_code == 400) ? "Bad Request"
+                       : (st_code == 503) ? "Service Unavailable"
+                                          : "Internal Server Error";
+    const char* e_type = (st_code == 400) ? "invalid_request_error" : "server_error";
+    return send_json_error_impl(sock_handle, st_code, st_txt, msg, keep_alive, e_type);
+  };
+
   if (!creq.stream) {
     CanonicalChatResult cres;
-    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err)) {
-      return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
+    int chat_status = 500;
+    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err, {}, &chat_status)) {
+      return send_canonical_err(chat_status, err);
     }
     const std::string resp_json = format_openai_responses_object(resp_id, model_id, created_at, cres);
     save_response(cres, resp_json);
@@ -5551,6 +5648,7 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
   };
 
   CanonicalChatResult cres;
+  int chat_status = 500;
   const bool ok = run_canonical_chat(
       *active_rt_, sock_handle, creq,
       [&](std::string_view c_d, std::string_view r_d) -> bool {
@@ -5570,10 +5668,11 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
         if (!ensure_hdr()) return false;
         const std::string ev = fmt.emit_tool_call(tc);
         return ev.empty() || send_sse_chunk(csock, ev, sse_chunked);
-      });
+      },
+      &chat_status);
 
   if (!ok) {
-    if (!headers_sent) return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
+    if (!headers_sent) return send_canonical_err(chat_status, err);
     return false;
   }
   if (!ensure_hdr()) return false;
@@ -5670,10 +5769,19 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
   }
   const std::string model_id = active_rt_->model_id();
 
+  auto send_oll_err = [&](int st_code, const std::string& msg) {
+    const char* st_txt = (st_code == 400) ? "Bad Request"
+                       : (st_code == 503) ? "Service Unavailable"
+                                          : "Internal Server Error";
+    const char* e_type = (st_code == 400) ? "invalid_request_error" : "server_error";
+    return send_json_error_impl(sock_handle, st_code, st_txt, msg, keep_alive, e_type);
+  };
+
   if (!creq.stream) {
     CanonicalChatResult cres;
-    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err)) {
-      return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
+    int chat_status = 500;
+    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err, {}, &chat_status)) {
+      return send_oll_err(chat_status, err);
     }
     return send_http_response_impl(sock_handle, 200, "OK", "application/json; charset=utf-8",
                                    format_ollama_chat_response(model_id, cres), false, keep_alive);
@@ -5693,6 +5801,7 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
     return send_all(csock, hdr);
   };
   CanonicalChatResult cres;
+  int chat_status = 500;
   const bool ok = run_canonical_chat(
       *active_rt_, sock_handle, creq,
       [&](std::string_view c_d, std::string_view r_d) -> bool {
@@ -5700,9 +5809,9 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
         const std::string line = format_ollama_chat_stream_chunk(model_id, c_d, r_d, false) + "\n";
         return send_sse_chunk(csock, line, chunked);
       },
-      cres, err);
+      cres, err, {}, &chat_status);
   if (!ok) {
-    if (!hdr_sent) return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
+    if (!hdr_sent) return send_oll_err(chat_status, err);
     return false;
   }
   if (!ensure_hdr()) return false;
@@ -5732,10 +5841,19 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
   }
   const std::string model_id = active_rt_->model_id();
 
+  auto send_gen_err = [&](int st_code, const std::string& msg) {
+    const char* st_txt = (st_code == 400) ? "Bad Request"
+                       : (st_code == 503) ? "Service Unavailable"
+                                          : "Internal Server Error";
+    const char* e_type = (st_code == 400) ? "invalid_request_error" : "server_error";
+    return send_json_error_impl(sock_handle, st_code, st_txt, msg, keep_alive, e_type);
+  };
+
   if (!creq.stream) {
     CanonicalChatResult cres;
-    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err)) {
-      return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
+    int chat_status = 500;
+    if (!run_canonical_chat(*active_rt_, sock_handle, creq, {}, cres, err, {}, &chat_status)) {
+      return send_gen_err(chat_status, err);
     }
     return send_http_response_impl(sock_handle, 200, "OK", "application/json; charset=utf-8",
                                    format_ollama_generate_response(model_id, cres), false, keep_alive);
@@ -5755,6 +5873,7 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
     return send_all(csock, hdr);
   };
   CanonicalChatResult cres;
+  int chat_status = 500;
   const bool ok = run_canonical_chat(
       *active_rt_, sock_handle, creq,
       [&](std::string_view c_d, std::string_view r_d) -> bool {
@@ -5762,9 +5881,9 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
         const std::string line = format_ollama_generate_stream_chunk(model_id, c_d, r_d, false) + "\n";
         return send_sse_chunk(csock, line, chunked);
       },
-      cres, err);
+      cres, err, {}, &chat_status);
   if (!ok) {
-    if (!hdr_sent) return send_json_error_impl(sock_handle, 500, "Internal Server Error", err, keep_alive);
+    if (!hdr_sent) return send_gen_err(chat_status, err);
     return false;
   }
   if (!ensure_hdr()) return false;
@@ -6388,6 +6507,31 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   fmt_opts.reasoning_effort = reasoning_effort;
   fmt_opts.template_hint = target.spec().chat_template_hint;
 
+  if (cfg_.reasoning_replay == "none") {
+    for (auto& m : messages) m.reasoning_content.clear();
+  } else if (cfg_.reasoning_replay == "last-turn") {
+    int last_user = -1;
+    int last_asst = -1;
+    for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
+      if (messages[static_cast<size_t>(i)].role == "user") last_user = i;
+      if (messages[static_cast<size_t>(i)].role == "assistant") last_asst = i;
+    }
+    bool active_tool_loop = false;
+    for (int i = last_user + 1; i < static_cast<int>(messages.size()); ++i) {
+      const auto& rm = messages[static_cast<size_t>(i)];
+      if (rm.role == "tool" || (rm.role == "assistant" && !rm.tool_calls.empty())) {
+        active_tool_loop = true;
+        break;
+      }
+    }
+    if (!active_tool_loop) {
+      for (int i = 0; i < static_cast<int>(messages.size()); ++i) {
+        if (messages[static_cast<size_t>(i)].role == "assistant" && i < last_asst) {
+          messages[static_cast<size_t>(i)].reasoning_content.clear();
+        }
+      }
+    }
+  }
   MuseInitialChannel muse_init_chan = MuseInitialChannel::User;
   const std::string formatted_prompt =
       format_chat_messages(target.spec().family, messages, fmt_opts, &muse_init_chan);

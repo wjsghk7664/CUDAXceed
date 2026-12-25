@@ -268,9 +268,10 @@ struct HttpServer::Impl {
     auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
     res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
     res.set_header("X-VX-Request", std::to_string(r.request));
     res.set_chunked_content_provider(
-        "text/event-stream",
+        "text/event-stream; charset=utf-8",
         [q, idle_ticks, is_closed](size_t, httplib::DataSink& sink) {
           std::string ev;
           bool timed_out = false;
@@ -375,9 +376,10 @@ struct HttpServer::Impl {
     auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
     res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
     res.set_header("X-VX-Request", std::to_string(ar.request));
     res.set_chunked_content_provider(
-        "text/event-stream",
+        "text/event-stream; charset=utf-8",
         [q, conv, idle_ticks, is_closed](size_t, httplib::DataSink& sink) {
           std::string ev;
           bool timed_out = false;
@@ -394,7 +396,10 @@ struct HttpServer::Impl {
               if (batch.size() >= 65536u) break;
               bool nb_to = false;
               if (!q->pop(ev, 0, nb_to)) {
-                if (!nb_to) done = true;
+                if (!nb_to) {
+                  batch.append(conv("[STREAM_ABORTED]"));
+                  done = true;
+                }
                 break;
               }
             }
@@ -406,6 +411,11 @@ struct HttpServer::Impl {
             return true;
           }
           if (!timed_out) {
+            const std::string tail = conv("[STREAM_ABORTED]");
+            if (!tail.empty() && !sink.write(tail.data(), tail.size())) {
+              q->client_gone();
+              return false;
+            }
             sink.done();
             return true;
           }
@@ -437,9 +447,10 @@ struct HttpServer::Impl {
     auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
     res.set_header("Cache-Control", "no-cache");
+    res.set_header("X-Accel-Buffering", "no");
     res.set_header("X-VX-Request", std::to_string(rr.request));
     res.set_chunked_content_provider(
-        "text/event-stream",
+        "text/event-stream; charset=utf-8",
         [q, conv, idle_ticks, is_closed](size_t, httplib::DataSink& sink) {
           std::string ev;
           bool timed_out = false;
@@ -623,45 +634,6 @@ struct HttpServer::Impl {
       }
       return httplib::Server::HandlerResponse::Unhandled;
     });
-    auto post_gen = [this](bool chat) {
-      return [this, chat](const httplib::Request& req, httplib::Response& res) {
-        auto is_closed = req.is_connection_closed;
-        Api::Result r;
-        std::shared_ptr<StreamLeaseGuard> sg;
-        {
-          bool busy = false;
-          auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
-          if (!lease) {
-            if (busy) res.set_header("Retry-After", "1");
-            reply(res, unavailable_reply(busy));
-            return;
-          }
-          r = chat ? lease.api->chat(req.body, is_closed) : lease.api->completions(req.body, is_closed);
-          if (r.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
-        }
-        if (r.stream) stream(res, r, is_closed, std::move(sg));
-        else reply(res, r.reply);
-      };
-    };
-    svr.Get("/", [](const httplib::Request& req, httplib::Response& res) {
-      if (accepts_html(req)) {
-        res.status = 200;
-        res.set_content(webui_playground_html(), "text/html; charset=utf-8");
-      } else {
-        res.status = 200;
-        res.set_content("Ollama is running", "text/plain");
-      }
-    });
-    svr.Get("/ui", [](const httplib::Request&, httplib::Response& res) {
-      res.status = 200;
-      res.set_content(webui_playground_html(), "text/html; charset=utf-8");
-    });
-    svr.Get("/index.html", [](const httplib::Request&, httplib::Response& res) {
-      res.status = 200;
-      res.set_content(webui_playground_html(), "text/html; charset=utf-8");
-    });
-    svr.Post("/v1/chat/completions", post_gen(true));
-    svr.Post("/v1/completions", post_gen(false));
     auto wait_for_initial_load_and_lock_swap = [this]() -> std::unique_lock<std::mutex> {
       while (true) {
         {
@@ -704,10 +676,11 @@ struct HttpServer::Impl {
         return HttpReply{500, "application/json", json_error(e.what(), "server_error")};
       }
     };
-    svr.Post("/v1/responses", [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
-                                  const httplib::Request& req, httplib::Response& res) {
-      auto is_closed = req.is_connection_closed;
-      // Optional Router Mode on-demand load/swap when requested model is in catalog (NEVER swaps on unknown models!).
+    // P0-2: Single-source-of-truth Router Mode auto-swap helper applied uniformly across all 7+ inference endpoints.
+    // Unknown model IDs in Router Mode return HTTP 404 WITHOUT unloading or disturbing the currently loaded model.
+    auto ensure_router_model = [this, wait_for_initial_load_and_lock_swap, execute_swap_locked](
+                                   const httplib::Request& req, httplib::Response& res,
+                                   bool is_anthropic = false) -> bool {
       std::string want_model;
       try {
         const auto j = nlohmann::json::parse(req.body);
@@ -716,50 +689,119 @@ struct HttpServer::Impl {
         }
       } catch (...) {
       }
-      if (!want_model.empty()) {
-        bool need_router_swap = false;
-        {
-          std::lock_guard lk(state_mu);
-          const bool active_matches = (active_api != nullptr && active_api->model_id() == want_model);
-          if (!active_matches && swap_fn) {
-            for (const auto& entry : catalog) {
-              if (entry.id == want_model) {
-                need_router_swap = true;
-                break;
-              }
-            }
+      if (want_model.empty()) return true;
+      bool need_router_swap = false;
+      bool unknown_in_router = false;
+      {
+        std::lock_guard lk(state_mu);
+        if (catalog.empty()) return true;  // Single-model mode: any client model alias is allowed
+        const bool active_matches = (active_api != nullptr && active_api->model_id() == want_model);
+        if (active_matches) return true;
+        bool in_catalog = false;
+        for (const auto& entry : catalog) {
+          if (entry.id == want_model) {
+            in_catalog = true;
+            break;
           }
         }
-        if (need_router_swap) {
-          std::unique_lock slk = wait_for_initial_load_and_lock_swap();
-          if (!slk.owns_lock()) {
-            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
-            return;
-          }
-          HttpServer::SwapFn fn_copy;
-          bool already_loaded = false;
-          {
-            std::lock_guard lk(state_mu);
-            if (shutting_down) {
-              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
-              return;
-            }
-            if (active_api && active_api->model_id() == want_model) {
-              already_loaded = true;
-            } else {
-              fn_copy = swap_fn;
-              if (fn_copy) swapping = true;
-            }
-          }
-          if (!already_loaded && fn_copy) {
-            const HttpReply sr = execute_swap_locked(nlohmann::json{{"model", want_model}}.dump(), fn_copy);
-            if (sr.status != 200) {
-              reply(res, sr);
-              return;
-            }
-          }
+        if (!in_catalog) {
+          unknown_in_router = true;
+        } else if (swap_fn) {
+          need_router_swap = true;
         }
       }
+      if (unknown_in_router) {
+        const std::string msg = "model '" + sanitize_log_field(want_model) + "' not found";
+        if (is_anthropic) {
+          nlohmann::ordered_json err = {
+              {"type", "error"},
+              {"error", {{"type", "not_found_error"}, {"message", msg}}},
+          };
+          reply(res, HttpReply{404, "application/json", err.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
+        } else {
+          nlohmann::ordered_json err = {
+              {"error",
+               {{"message", msg}, {"type", "invalid_request_error"}, {"param", "model"}, {"code", "model_not_found"}}},
+          };
+          reply(res, HttpReply{404, "application/json", err.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)});
+        }
+        return false;
+      }
+      if (!need_router_swap) return true;
+      std::unique_lock slk = wait_for_initial_load_and_lock_swap();
+      if (!slk.owns_lock()) {
+        reply(res, HttpReply{503, "application/json",
+                             R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+        return false;
+      }
+      HttpServer::SwapFn fn_copy;
+      bool already_loaded = false;
+      {
+        std::lock_guard lk(state_mu);
+        if (shutting_down) {
+          reply(res, HttpReply{503, "application/json",
+                               R"({"error":{"message":"server is shutting down","type":"server_error"}})"});
+          return false;
+        }
+        if (active_api && active_api->model_id() == want_model) {
+          already_loaded = true;
+        } else {
+          fn_copy = swap_fn;
+          if (fn_copy) swapping = true;
+        }
+      }
+      if (!already_loaded && fn_copy) {
+        const HttpReply sr = execute_swap_locked(nlohmann::json{{"model", want_model}}.dump(), fn_copy);
+        if (sr.status != 200) {
+          reply(res, sr);
+          return false;
+        }
+      }
+      return true;
+    };
+    auto post_gen = [this, ensure_router_model](bool chat) {
+      return [this, ensure_router_model, chat](const httplib::Request& req, httplib::Response& res) {
+        if (!ensure_router_model(req, res, /*is_anthropic=*/false)) return;
+        auto is_closed = req.is_connection_closed;
+        Api::Result r;
+        std::shared_ptr<StreamLeaseGuard> sg;
+        {
+          bool busy = false;
+          auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+          if (!lease) {
+            if (busy) res.set_header("Retry-After", "1");
+            reply(res, unavailable_reply(busy));
+            return;
+          }
+          r = chat ? lease.api->chat(req.body, is_closed) : lease.api->completions(req.body, is_closed);
+          if (r.stream) sg = std::make_shared<StreamLeaseGuard>(std::move(lease));
+        }
+        if (r.stream) stream(res, r, is_closed, std::move(sg));
+        else reply(res, r.reply);
+      };
+    };
+    svr.Get("/", [](const httplib::Request& req, httplib::Response& res) {
+      if (accepts_html(req)) {
+        res.status = 200;
+        res.set_content(webui_playground_html(), "text/html; charset=utf-8");
+      } else {
+        res.status = 200;
+        res.set_content("Ollama is running", "text/plain");
+      }
+    });
+    svr.Get("/ui", [](const httplib::Request&, httplib::Response& res) {
+      res.status = 200;
+      res.set_content(webui_playground_html(), "text/html; charset=utf-8");
+    });
+    svr.Get("/index.html", [](const httplib::Request&, httplib::Response& res) {
+      res.status = 200;
+      res.set_content(webui_playground_html(), "text/html; charset=utf-8");
+    });
+    svr.Post("/v1/chat/completions", post_gen(true));
+    svr.Post("/v1/completions", post_gen(false));
+    svr.Post("/v1/responses", [this, ensure_router_model](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model(req, res, /*is_anthropic=*/false)) return;
+      auto is_closed = req.is_connection_closed;
       Api::ResponsesResult rr;
       std::shared_ptr<StreamLeaseGuard> sg;
       {
@@ -782,7 +824,8 @@ struct HttpServer::Impl {
     svr.Delete(R"(/v1/responses/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
       reply(res, response_delete_from_store(*resp_store, req.matches[1]));
     });
-    auto post_embed = [this](const httplib::Request& req, httplib::Response& res) {
+    auto post_embed = [this, ensure_router_model](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model(req, res, /*is_anthropic=*/false)) return;
       auto is_closed = req.is_connection_closed;
       bool busy = false;
       auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -795,7 +838,8 @@ struct HttpServer::Impl {
     };
     svr.Post("/v1/embeddings", post_embed);
     svr.Post("/embeddings", post_embed);
-    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/messages", [this, ensure_router_model](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model(req, res, /*is_anthropic=*/true)) return;
       auto is_closed = req.is_connection_closed;
       AnthropicResult ar;
       std::shared_ptr<StreamLeaseGuard> sg;
@@ -813,7 +857,8 @@ struct HttpServer::Impl {
       if (ar.stream) stream_anthropic(res, ar, is_closed, std::move(sg));
       else reply(res, ar.reply);
     });
-    svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/v1/messages/count_tokens", [this, ensure_router_model](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model(req, res, /*is_anthropic=*/true)) return;
       auto lease = acquire_api();
       if (!lease) { reply(res, unavailable_reply(false)); return; }
       reply(res, anthropic_count_tokens(*lease.api, req.body, lease.api->model_id()));
@@ -1021,8 +1066,9 @@ struct HttpServer::Impl {
       auto lease = acquire_api();
       reply(res, lease ? lease.api->sleep_wake(false) : unavailable_reply(false));
     });
-    auto ollama = [this](bool chat) {
-      return [this, chat](const httplib::Request& req, httplib::Response& res) {
+    auto ollama = [this, ensure_router_model](bool chat) {
+      return [this, ensure_router_model, chat](const httplib::Request& req, httplib::Response& res) {
+        if (!ensure_router_model(req, res, /*is_anthropic=*/false)) return;
         auto is_closed = req.is_connection_closed;
         OllamaResult o;
         std::shared_ptr<StreamLeaseGuard> sg;
@@ -1044,7 +1090,8 @@ struct HttpServer::Impl {
     };
     svr.Post("/api/chat", ollama(true));
     svr.Post("/api/generate", ollama(false));
-    svr.Post("/api/embed", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/embed", [this, ensure_router_model](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model(req, res, /*is_anthropic=*/false)) return;
       auto is_closed = req.is_connection_closed;
       bool busy = false;
       auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -1055,7 +1102,8 @@ struct HttpServer::Impl {
       }
       reply(res, ollama_embed(*lease.api, req.body, lease.api->model_id(), is_closed));
     });
-    svr.Post("/api/embeddings", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Post("/api/embeddings", [this, ensure_router_model](const httplib::Request& req, httplib::Response& res) {
+      if (!ensure_router_model(req, res, /*is_anthropic=*/false)) return;
       auto is_closed = req.is_connection_closed;
       bool busy = false;
       auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
@@ -1128,6 +1176,14 @@ struct HttpServer::Impl {
         if (ms < 0.0) ms = 0.0;
       }
       access(req, res.status, ms);
+    });
+    svr.set_error_handler([](const httplib::Request&, httplib::Response& res) {
+      if (!res.body.empty() || res.status < 400) return;
+      const char* msg = (res.status == 413)   ? "request payload exceeds maximum allowed size"
+                        : (res.status == 404) ? "not found"
+                                              : "request failed";
+      const char* etype = (res.status >= 500) ? "server_error" : "invalid_request_error";
+      res.set_content(json_error(msg, etype), "application/json");
     });
     svr.set_exception_handler([](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
       try {

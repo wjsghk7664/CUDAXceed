@@ -330,10 +330,16 @@ class GpuBackend final : public Backend {
     c.vram_margin_gb = parse_strict_double(get(eff_opts, "vram-margin-gb", "0.5"), "--vram-margin-gb");
     if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
       fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
-    c.ple_cache_gb = parse_strict_double(get(eff_opts, "ple-cache-gb", "0.5"), "--ple-cache-gb");
-    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
-      fail("--ple-cache-gb {}: expected in [0, 1000000]", c.ple_cache_gb);
-    c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
+    const std::string ple_cache_raw = get(eff_opts, "ple-cache-gb", "auto");
+    if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
+      c.ple_cache_gb = 0.5;
+      c.ple_cache_explicit = false;
+    } else {
+      c.ple_cache_gb = parse_strict_double(ple_cache_raw, "--ple-cache-gb");
+      if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+        fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
+      c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
+    }
     if (eff_opts.count("ple-map") && get(eff_opts, "ple-map", "0") != "0") {
       c.ple_direct = false;
       c.ple_direct_mode = 0;
@@ -905,6 +911,10 @@ class GpuBackend final : public Backend {
           std::fprintf(stderr,
                        "[vx serve] note: auto-sized TP+EP KV budget %dx%d -> %dx%d to keep 100%% VRAM expert residency (0 misses); pass --kv i8 --opt-in kv_int8 or explicit --ctx to override\n",
                        prev_slots, prev_ctx, c.max_requests, c.max_context);
+        } else if (pin_slots && tp_ep_cliff && kv_bgt.scaled_back) {
+          std::fprintf(stderr,
+                       "[vx serve] note: pinned --slots %d on TP+EP tightens per-card KV headroom (est. fv=%.2f, kv=%.2f GB); pass --kv i8 --opt-in kv_int8, --kv q4 --opt-in kv_q4, or lower --ctx if VRAM is constrained\n",
+                       c.max_requests, kv_bgt.fv_with_budget, static_cast<double>(kv_bgt.kv_total_bytes) / 1e9);
         }
       }
     };

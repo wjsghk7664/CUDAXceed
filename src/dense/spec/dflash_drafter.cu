@@ -4057,6 +4057,9 @@ void DFlashDrafter::propose_block(int32_t root_token,
   }
   const int start = impl_->committed_len;
   int swa_ring = -1;
+  const int mvp0 = impl_->slot_min_valid_pos[0];
+  const int valid_span0 = (mvp0 > 0) ? std::max(1, start - mvp0 + 1) : 0;
+  bool mvp_clamped = false;
   for (int l = 0; l < s.n_layer; ++l) {
     const auto& lg = impl_->layers[static_cast<size_t>(l)];
     if (lg.is_sliding) {
@@ -4067,6 +4070,11 @@ void DFlashDrafter::propose_block(int32_t root_token,
       if (lg.swa_ring_cap < q_len) {
         vx::fail("DFlashDrafter: sliding ring cap {} < q_len {} at layer {}",
                  lg.swa_ring_cap, q_len, l);
+      }
+      if (mvp0 > 0) {
+        const int full_swa = dflash2::kv_effective_sliding_window(
+            s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow, spec_margin);
+        if (valid_span0 < full_swa) mvp_clamped = true;
       }
     } else if (start < 0 || start + q_len > lg.kv_cap_tokens) {
       vx::fail("DFlashDrafter: propose_block context overflow at layer {} (start={} + q_len={} > kv_cap={})",
@@ -4186,11 +4194,13 @@ void DFlashDrafter::propose_block(int32_t root_token,
           /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
           impl_->d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
-      const int eff_swa_win = lg.is_sliding
-                                  ? dflash2::kv_effective_sliding_window(
-                                        s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
-                                        spec_margin)
-                                  : 0;
+      const int full_eff_swa_win = lg.is_sliding
+                                       ? dflash2::kv_effective_sliding_window(
+                                             s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
+                                             spec_margin)
+                                       : 0;
+      const int eff_swa_win =
+          (lg.is_sliding && mvp0 > 0) ? std::min(full_eff_swa_win, valid_span0) : full_eff_swa_win;
       kern::gpu::launch_flash_attention<false>(
           impl_->stream,
           impl_->d_q, lg.d_k_cache, lg.d_v_cache,
@@ -4487,7 +4497,7 @@ void DFlashDrafter::propose_block(int32_t root_token,
   };
 
   bool launched_graph = false;
-  if (!impl_->cuda_graph_disabled && !do_prof) {
+  if (!impl_->cuda_graph_disabled && !do_prof && !mvp_clamped) {
     const bool want_sparse_key = (sparse_cand_ids_out != nullptr) || (sparse_cand_probs_out != nullptr && stochastic);
     DFlashGraphKey key{q_len, 1, n_draft, static_cast<uint8_t>(stochastic ? 1 : 0),
                        static_cast<uint8_t>(want_prop ? 1 : 0),
@@ -4770,12 +4780,17 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
           /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
           impl_->d_positions, d_slots, lg.d_k_cache, lg.d_v_cache);
 
+      const int mvp_chain = impl_->slot_min_valid_pos[0];
+      const int chain_swa_win =
+          lg.is_sliding ? ((mvp_chain > 0) ? std::min(s.sliding_window, std::max(1, start - mvp_chain + 1))
+                                           : s.sliding_window)
+                        : 0;
       kern::gpu::launch_flash_attention<false>(
           impl_->stream,
           impl_->d_q, lg.d_k_cache, lg.d_v_cache,
           q_len, /*prefix_len=*/0, s.n_head, s.n_head_kv, s.head_dim,
           attn_scale, /*softcap=*/0.0f,
-          lg.is_sliding, lg.is_sliding ? s.sliding_window : 0, ring_or_cap,
+          lg.is_sliding, chain_swa_win, ring_or_cap,
           impl_->d_positions, d_slots,
           lg.is_causal ? nullptr : impl_->d_bidir_mask,
           impl_->d_attn_out,
@@ -5172,6 +5187,8 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
   const int swa_stride = impl_->uniform_swa_slot_stride;
   const int glob_stride = impl_->uniform_glob_slot_stride;
 
+  bool batch_any_mvp = false;
+  int batch_valid_span = (1 << 30);
   for (int i = 0; i < C; ++i) {
     const auto& r = reqs[static_cast<size_t>(i)];
     if (r.slot_id < 0 || r.slot_id >= impl_->max_slots) {
@@ -5185,6 +5202,11 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
     }
     const int nd = (r.max_draft_out > 0 && r.max_draft_out < (ql - 1)) ? r.max_draft_out : (ql - 1);
     const int start = impl_->slot_committed[static_cast<size_t>(r.slot_id)];
+    const int mvp_i = impl_->slot_min_valid_pos[static_cast<size_t>(r.slot_id)];
+    if (mvp_i > 0) {
+      batch_any_mvp = true;
+      batch_valid_span = std::min(batch_valid_span, std::max(1, start - mvp_i + 1));
+    }
     for (int l = 0; l < s.n_layer; ++l) {
       const auto& lg = impl_->layers[static_cast<size_t>(l)];
       if (lg.is_sliding) {
@@ -5342,11 +5364,13 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
           /*k_eq_v=*/false, /*has_v_norm=*/false, lg.is_sliding, ring_or_cap,
           impl_->d_batch_pos, d_slots, lg.d_k_cache, lg.d_v_cache);
 
-      const int eff_swa_win = lg.is_sliding
-                                  ? dflash2::kv_effective_sliding_window(
-                                        s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
-                                        dflash2::kv_max_proposal_margin(s.block_size, false, engine::kMaxSpecWindow))
-                                  : 0;
+      const int full_eff_swa_win = lg.is_sliding
+                                       ? dflash2::kv_effective_sliding_window(
+                                             s.sliding_window, lg.swa_ring_cap, impl_->max_context + engine::kMaxSpecWindow,
+                                             dflash2::kv_max_proposal_margin(s.block_size, false, engine::kMaxSpecWindow))
+                                       : 0;
+      const int eff_swa_win =
+          (lg.is_sliding && batch_any_mvp) ? std::min(full_eff_swa_win, batch_valid_span) : full_eff_swa_win;
       kern::gpu::launch_flash_attention_batch<false>(
           impl_->stream,
           impl_->d_q, lg.d_k_cache, lg.d_v_cache,
@@ -5576,7 +5600,15 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
   };
 
   bool launched_batch_graph = false;
-  if (!impl_->cuda_graph_disabled && !do_prof) {
+  const int eff_swa_graph_chk =
+      (impl_->uniform_swa_ring_cap > 0)
+          ? dflash2::kv_effective_sliding_window(
+                s.sliding_window, impl_->uniform_swa_ring_cap,
+                impl_->max_context + engine::kMaxSpecWindow,
+                dflash2::kv_max_proposal_margin(s.block_size, false, engine::kMaxSpecWindow))
+          : s.sliding_window;
+  const bool batch_mvp_clamped = batch_any_mvp && (batch_valid_span < eff_swa_graph_chk);
+  if (!impl_->cuda_graph_disabled && !do_prof && !batch_mvp_clamped) {
     const int eff_swa_graph = (impl_->uniform_swa_ring_cap > 0)
                                   ? dflash2::kv_effective_sliding_window(
                                         s.sliding_window, impl_->uniform_swa_ring_cap,

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -2258,18 +2259,80 @@ int cmd_run(int argc, char** argv) {
 }
 
 std::atomic<axd::server::OpenAIServer*> g_active_server{nullptr};
+std::atomic<bool> g_chat_generating{false};
+std::atomic<bool> g_chat_cancel{false};
+std::atomic<bool> g_chat_exit{false};
 void handle_shutdown_signal(int) {
   if (auto* s = g_active_server.load(std::memory_order_acquire)) s->request_stop();
 }
+void handle_chat_signal(int) {
+  if (g_chat_generating.load(std::memory_order_acquire)) {
+    g_chat_cancel.store(true, std::memory_order_release);
+  } else {
+    g_chat_exit.store(true, std::memory_order_release);
+  }
+}
 #if defined(_WIN32)
 BOOL WINAPI handle_win_ctrl(DWORD ctrl_type) {
-  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
+      ctrl_type == CTRL_SHUTDOWN_EVENT) {
     if (auto* s = g_active_server.load(std::memory_order_acquire)) s->request_stop();
     return TRUE;
   }
   return FALSE;
 }
+BOOL WINAPI handle_chat_win_ctrl(DWORD ctrl_type) {
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+    if (g_chat_generating.load(std::memory_order_acquire)) {
+      g_chat_cancel.store(true, std::memory_order_release);
+    } else {
+      g_chat_exit.store(true, std::memory_order_release);
+    }
+    return TRUE;
+  }
+  if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    g_chat_cancel.store(true, std::memory_order_release);
+    g_chat_exit.store(true, std::memory_order_release);
+    return TRUE;
+  }
+  return FALSE;
+}
 #endif
+
+bool read_chat_line_utf8(std::string& out) {
+  out.clear();
+#if defined(_WIN32)
+  HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD cmode = 0;
+  if (h_in != nullptr && h_in != INVALID_HANDLE_VALUE && GetConsoleMode(h_in, &cmode)) {
+    std::wstring wbuf;
+    wchar_t chunk[512];
+    while (true) {
+      DWORD nread = 0;
+      if (!ReadConsoleW(h_in, chunk, static_cast<DWORD>(std::size(chunk)), &nread, nullptr) || nread == 0) {
+        if (wbuf.empty()) return false;
+        break;
+      }
+      wbuf.append(chunk, nread);
+      if (wbuf.back() == L'\n') break;
+    }
+    while (!wbuf.empty() && (wbuf.back() == L'\r' || wbuf.back() == L'\n')) wbuf.pop_back();
+    if (!wbuf.empty()) {
+      const int need = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(wbuf.size()),
+                                           nullptr, 0, nullptr, nullptr);
+      if (need > 0) {
+        out.resize(static_cast<size_t>(need));
+        WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(wbuf.size()),
+                            out.data(), need, nullptr, nullptr);
+      }
+    }
+    return true;
+  }
+#endif
+  if (!std::getline(std::cin, out)) return false;
+  while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+  return true;
+}
 
 struct DenseServeLoadParams {
   int device = 0;
@@ -2558,7 +2621,8 @@ int cmd_serve(int argc, char** argv) {
           "    --host <addr>                Listen address (default: 127.0.0.1)\n"
           "    --port <port>                Listen port (default: 8080)\n"
           "    --api-key <key>              Require Bearer or x-api-key auth\n"
-          "    --cors-origin <origin>       Access-Control-Allow-Origin header (default: *, 'none' disables)\n"
+          "    --cors-origin <origin>       Access-Control-Allow-Origin header (default: *, 'none' disables; alias: --cors-allow-origin)\n"
+          "    --reasoning-replay <mode>    Historical thinking replay policy: auto | all | last-turn | none (default: auto)\n"
           "    --allow-local-images         Permit local filesystem image URLs\n"
           "    --allow-remote-images        Permit remote HTTP(S) image fetches\n"
           "  Engine & Multi-GPU:\n"
@@ -2624,6 +2688,8 @@ int cmd_serve(int argc, char** argv) {
     if (auto v = get_k("model-id"); !v.empty()) { srv_cfg.model_id = v; explicit_alias = true; }
     if (auto v = get_k("api-key"); !v.empty()) srv_cfg.api_key = v;
     if (auto v = get_k("cors-origin"); !v.empty()) srv_cfg.cors_origin = v;
+    if (auto v = get_k("cors-allow-origin"); !v.empty()) srv_cfg.cors_origin = v;
+    if (auto v = get_k("reasoning-replay"); !v.empty()) srv_cfg.reasoning_replay = v;
     if (auto v = get_k("ctx"); !v.empty()) {
       std::string err;
       if (!axd::cli::parse_ctx_flag(v, lp.max_ctx, lp.auto_ctx, err)) vx::fail("config:ctx: {}", err);
@@ -2685,7 +2751,8 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--port") port_int = axd::cli::parse_strict_int_flag(next(), "--port");
     else if (a == "--model-id" || a == "--alias") { srv_cfg.model_id = std::string(next()); explicit_alias = true; }
     else if (a == "--api-key") srv_cfg.api_key = std::string(next());
-    else if (a == "--cors-origin") srv_cfg.cors_origin = std::string(next());
+    else if (a == "--cors-origin" || a == "--cors-allow-origin") srv_cfg.cors_origin = std::string(next());
+    else if (a == "--reasoning-replay") srv_cfg.reasoning_replay = std::string(next());
     else if (a == "--ctx") {
       std::string err;
       if (!axd::cli::parse_ctx_flag(next(), lp.max_ctx, lp.auto_ctx, err)) vx::fail("vx dense serve: {}", err);
@@ -2742,6 +2809,7 @@ int cmd_serve(int argc, char** argv) {
           "--models-dir", "--models-max", "--config", "--cache-dir", "--vision-mode", "--vision-vram-layers",
           "--vision-tokens", "--max-soft-tokens",
           "--allow-local-images", "--allow-remote-images", "--host", "--port", "--api-key", "--cors-origin",
+          "--cors-allow-origin", "--reasoning-replay",
           "--ctx", "--max-slots", "--unlock-concurrency", "--max-slots-unlock", "--paged-kv",
           "--paged-kv-tokens", "--kv-pool-tokens", "--prefill-chunk", "--chunked-prefill", "--dflash-slots",
           "--device", "--devices", "--parallel", "--pp", "--tp", "--tp-link",
@@ -2756,6 +2824,10 @@ int cmd_serve(int argc, char** argv) {
   if (!lp.auto_ctx && lp.max_ctx < 128) vx::fail("vx dense serve: --ctx must be >= 128");
   if (lp.spec_m < 0 || lp.spec_m > 32) vx::fail("vx dense serve: --spec-m must be 0 (auto) or in [1, 32]");
   if (lp.device < 0) vx::fail("vx dense serve: --device must be >= 0");
+  if (srv_cfg.reasoning_replay != "auto" && srv_cfg.reasoning_replay != "all" &&
+      srv_cfg.reasoning_replay != "last-turn" && srv_cfg.reasoning_replay != "none") {
+    vx::fail("vx dense serve: --reasoning-replay '{}' must be auto, all, last-turn, or none", srv_cfg.reasoning_replay);
+  }
   srv_cfg.port = static_cast<uint16_t>(port_int);
   srv_cfg.max_context = lp.max_ctx;
   srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
@@ -3298,12 +3370,36 @@ int cmd_chat(int argc, char** argv) {
               model_spec.name.c_str(), max_ctx, kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16"), temperature);
   std::printf("================================================================================\n");
 
+  g_chat_generating.store(false, std::memory_order_release);
+  g_chat_cancel.store(false, std::memory_order_release);
+  g_chat_exit.store(false, std::memory_order_release);
+  struct ScopedChatSignalGuard {
+    ScopedChatSignalGuard() {
+      std::signal(SIGINT, handle_chat_signal);
+#if defined(SIGTERM)
+      std::signal(SIGTERM, handle_chat_signal);
+#endif
+#if defined(_WIN32)
+      SetConsoleCtrlHandler(handle_chat_win_ctrl, TRUE);
+#endif
+    }
+    ~ScopedChatSignalGuard() {
+#if defined(_WIN32)
+      SetConsoleCtrlHandler(handle_chat_win_ctrl, FALSE);
+#endif
+      std::signal(SIGINT, SIG_DFL);
+#if defined(SIGTERM)
+      std::signal(SIGTERM, SIG_DFL);
+#endif
+    }
+  } chat_sig_guard;
+
   std::string line;
-  while (true) {
+  while (!g_chat_exit.load(std::memory_order_acquire)) {
     std::printf("\nYou> ");
     std::fflush(stdout);
-    if (!std::getline(std::cin, line)) break;
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (!read_chat_line_utf8(line)) break;
+    if (g_chat_exit.load(std::memory_order_acquire)) break;
     if (line.empty()) continue;
 
     if (line == "/exit" || line == "/quit") break;
@@ -3325,13 +3421,37 @@ int cmd_chat(int argc, char** argv) {
       continue;
     }
     if (line.starts_with("/temp ")) {
-      temperature = std::clamp(std::stof(line.substr(6)), 0.0f, 2.0f);
-      std::printf("[CHAT] temperature = %.2f\n", temperature);
+      try {
+        size_t idx = 0;
+        const std::string arg = line.substr(6);
+        const float parsed = std::stof(arg, &idx);
+        while (idx < arg.size() && std::isspace(static_cast<unsigned char>(arg[idx]))) ++idx;
+        if (idx != arg.size() || !std::isfinite(parsed)) {
+          std::printf("[CHAT] Invalid /temp value '%s' (expected finite number in [0, 2]).\n", arg.c_str());
+          continue;
+        }
+        temperature = std::clamp(parsed, 0.0f, 2.0f);
+        std::printf("[CHAT] temperature = %.2f\n", temperature);
+      } catch (const std::exception&) {
+        std::printf("[CHAT] Invalid /temp value '%s' (expected finite number in [0, 2]).\n", line.substr(6).c_str());
+      }
       continue;
     }
     if (line.starts_with("/max-tokens ")) {
-      max_tokens = std::max(1, std::stoi(line.substr(12)));
-      std::printf("[CHAT] max_tokens = %d\n", max_tokens);
+      try {
+        size_t idx = 0;
+        const std::string arg = line.substr(12);
+        const int parsed = std::stoi(arg, &idx);
+        while (idx < arg.size() && std::isspace(static_cast<unsigned char>(arg[idx]))) ++idx;
+        if (idx != arg.size() || parsed < 1) {
+          std::printf("[CHAT] Invalid /max-tokens value '%s' (expected integer >= 1).\n", arg.c_str());
+          continue;
+        }
+        max_tokens = parsed;
+        std::printf("[CHAT] max_tokens = %d\n", max_tokens);
+      } catch (const std::exception&) {
+        std::printf("[CHAT] Invalid /max-tokens value '%s' (expected integer >= 1).\n", line.substr(12).c_str());
+      }
       continue;
     }
     if (line.starts_with("/reasoning ")) {
@@ -3430,7 +3550,15 @@ int cmd_chat(int argc, char** argv) {
     breq.cfg.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     breq.cfg.extra_eos_ids = extra_eos;
     breq.cfg.tokenizer = &tok;
+    g_chat_cancel.store(false, std::memory_order_release);
+    g_chat_generating.store(true, std::memory_order_release);
+    breq.is_cancelled = []() -> bool {
+      return g_chat_cancel.load(std::memory_order_acquire) || g_chat_exit.load(std::memory_order_acquire);
+    };
     breq.on_token = [&](int32_t tid, const axd::spec::TokenLogprobInfo*) -> bool {
+      if (g_chat_cancel.load(std::memory_order_acquire) || g_chat_exit.load(std::memory_order_acquire)) {
+        return false;
+      }
       if (mparser) {
         axd::server::MuseParsedChunk ch;
         mparser->push_token(tid, ch);
@@ -3455,6 +3583,10 @@ int cmd_chat(int argc, char** argv) {
     };
 
     const auto job_res = sched.run(std::move(breq));
+    g_chat_generating.store(false, std::memory_order_release);
+    if (g_chat_cancel.exchange(false, std::memory_order_acq_rel)) {
+      std::printf("\n[CHAT] Generation interrupted.\n");
+    }
     if (!job_res.error.empty()) {
       std::printf("\n[ERROR] %s\n", job_res.error.c_str());
       history.pop_back();

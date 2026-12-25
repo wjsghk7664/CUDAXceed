@@ -2019,7 +2019,7 @@ std::unique_ptr<ChatTemplate> make_fallback_chat_template(
   static constexpr const char* kFallbackMistral =
       "{{- bos_token }}"
       "{% for message in messages %}"
-      "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+      "{% if message['role'] in ['system', 'developer'] %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
       "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
       "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
       "{% endif %}"

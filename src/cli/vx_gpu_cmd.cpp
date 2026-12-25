@@ -744,10 +744,16 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
       c.ple_direct = c.ple_direct_mode != 0;
     }
-    c.ple_cache_explicit = has(o, "ple-cache-gb");
-    c.ple_cache_gb = parse_strict_double(get(o, "ple-cache-gb", "0.5"), "--ple-cache-gb");
-    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
-      fail("--ple-cache-gb {}: expected in [0, 1000000]", c.ple_cache_gb);
+    const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
+    if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
+      c.ple_cache_gb = 0.5;
+      c.ple_cache_explicit = false;
+    } else {
+      c.ple_cache_explicit = has(o, "ple-cache-gb");
+      c.ple_cache_gb = parse_strict_double(ple_cache_raw, "--ple-cache-gb");
+      if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+        fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
+    }
     c.ple_io_threads = parse_strict_int(get(o, "ple-io-threads", "16"), "--ple-io-threads");
     if (c.ple_io_threads < 1) fail("--ple-io-threads {}: expected >= 1", c.ple_io_threads);
     c.drop_file_cache = has(o, "drop-file-cache");

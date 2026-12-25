@@ -595,7 +595,9 @@ const std::pair<const char*, uint32_t> kS1Exact[] = {
     {"gemv", T_Q8_0},          {"gemv", T_IQ4_NL},         {"expert_gate_up", T_IQ2_XXS},
     {"expert_gate_up", T_IQ2_XS}, {"expert_gate_up", T_IQ2_S}, {"expert_gate_up", T_IQ3_XXS},
     {"expert_gate_up", T_IQ3_S},  {"expert_gate_up", T_IQ4_XS}, {"expert_gate_up", T_Q8_0},
+    {"expert_gate_up", T_VTQ_T4}, {"expert_gate_up", T_VTQ_T5},
     {"expert_down", T_IQ4_NL}, {"expert_down", T_Q2_0},    {"expert_down", T_Q8_0},
+    {"expert_down", T_VTQ_T4}, {"expert_down", T_VTQ_T5},
     {"kv", kv_format(T_F32, T_F32)}};
 const char* const kS1ExactAny[] = {"gdn_conv",   "gdn_step",    "gdn_out_norm", "hc_norm",   "hc_mix",
                                    "qsa_prep",   "qsa_scores",  "qsa_select",   "qsa_attn",  "moe_route",

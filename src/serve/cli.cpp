@@ -201,7 +201,7 @@ const std::set<std::string> kValueOpts = {
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "gpu-mode", "gpu-share", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
-    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
+    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "reasoning-replay", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold",
@@ -1621,6 +1621,13 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
   }
   c.max_think_tokens = a.geti("max-think-tokens", 0);
   if (c.max_think_tokens < 0) fail("--max-think-tokens {}: expected >= 0", c.max_think_tokens);
+  if (a.has("reasoning-replay")) {
+    const std::string rr = to_lower_copy(a.get("reasoning-replay"));
+    if (rr != "auto" && rr != "all" && rr != "last-turn" && rr != "none") {
+      fail("--reasoning-replay '{}': expected auto, all, last-turn, or none", rr);
+    }
+    c.reasoning_replay = rr;
+  }
   // Quality-safe default sampling for `vx serve` / `vx chat` when requests omit sampling parameters:
   // unfiltered T=1.0 / top_p=1.0 / top_k=0 / min_p=0.0 samples low-probability multilingual tail tokens
   // (CJK/Cyrillic leaks & gibberish words). All 4 fields remain 100% overridable via CLI or per-request JSON.
@@ -1777,6 +1784,34 @@ extern "C" void on_signal(int sig) {
   g_stop.store(true, std::memory_order_relaxed);
 }
 
+#if defined(_WIN32)
+BOOL WINAPI on_win_console_ctrl(DWORD ctrl_type) {
+  if (ctrl_type == CTRL_C_EVENT && g_generating.load(std::memory_order_relaxed)) {
+    g_interrupt.store(true, std::memory_order_relaxed);
+    return TRUE;
+  }
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+      ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    g_stop.store(true, std::memory_order_relaxed);
+    return TRUE;
+  }
+  return FALSE;
+}
+#endif
+
+struct ScopedWinCtrlHandler {
+  ScopedWinCtrlHandler() {
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_win_console_ctrl, TRUE);
+#endif
+  }
+  ~ScopedWinCtrlHandler() {
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_win_console_ctrl, FALSE);
+#endif
+  }
+};
+
 // ---- vx serve ---------------------------------------------------------------------------------------------------------
 int cmd_serve(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
@@ -1824,6 +1859,37 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       entry.loaded = false;
       http_catalog.push_back(std::move(entry));
       catalog_map.emplace(b.model_id, std::move(b));
+    }
+    // P0-2: In `--backend mock --models-dir <dir>` mode, also discover tokenizer-only mock subdirectories.
+    if (!want_gpu) {
+      for (const auto& mdir : models_dirs) {
+        std::error_code ec;
+        if (!fs::is_directory(mdir, ec)) continue;
+        std::vector<fs::path> subdirs;
+        for (const auto& ent : fs::directory_iterator(mdir, ec)) {
+          if (ec) break;
+          if (ent.is_directory(ec)) subdirs.push_back(ent.path());
+        }
+        std::sort(subdirs.begin(), subdirs.end());
+        for (const auto& sd : subdirs) {
+          std::error_code sec;
+          if (!fs::is_regular_file(sd / "tokenizer.json", sec) || sec) continue;
+          const std::string mid = path_to_utf8(sd.filename());
+          if (mid.empty() || catalog_map.count(mid)) continue;
+          DiscoveredServeBundle b{};
+          b.model_id = mid;
+          b.display_name = mid;
+          b.model_path = sd;
+          b.source_dir = path_to_utf8(mdir);
+          b.quant_tag = "MOCK";
+          HttpModelEntry entry;
+          entry.id = b.model_id;
+          entry.meta.quantization_level = b.quant_tag;
+          entry.loaded = false;
+          http_catalog.push_back(std::move(entry));
+          catalog_map.emplace(b.model_id, std::move(b));
+        }
+      }
     }
   }
   if (!has_initial_model && catalog_map.empty()) {
@@ -2018,21 +2084,31 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
     Args next_a = cur_args;
     next_a.opt.erase("model");
     next_a.opt.erase("model-id");
+    bool swapped_to_mock_tok_dir = false;
     if (auto cat_it = catalog_map.find(new_model); cat_it != catalog_map.end()) {
       // Trusted `--models-dir` catalog lookup by model ID
       const auto& b = cat_it->second;
-      new_model = path_to_utf8(b.model_path);
-      next_a.opt["model-id"] = b.model_id;
-      if (!no_drafter_cli && !b.drafter_path.empty()) {
-        next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
-        next_a.opt.erase("no-drafter");
+      std::error_code sec;
+      if (!want_gpu && fs::is_directory(b.model_path, sec) &&
+          fs::is_regular_file(b.model_path / "tokenizer.json", sec)) {
+        next_a.opt["tok-dir"] = path_to_utf8(b.model_path);
+        next_a.opt["model-id"] = b.model_id;
+        next_a.pos.clear();
+        swapped_to_mock_tok_dir = true;
       } else {
-        next_a.opt.erase("drafter");
-      }
-      if (!no_vision_cli && !b.vision_path.empty()) {
-        next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
-      } else {
-        next_a.opt.erase("mmproj");
+        new_model = path_to_utf8(b.model_path);
+        next_a.opt["model-id"] = b.model_id;
+        if (!no_drafter_cli && !b.drafter_path.empty()) {
+          next_a.opt["drafter"] = path_to_utf8(b.drafter_path);
+          next_a.opt.erase("no-drafter");
+        } else {
+          next_a.opt.erase("drafter");
+        }
+        if (!no_vision_cli && !b.vision_path.empty()) {
+          next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
+        } else {
+          next_a.opt.erase("mmproj");
+        }
       }
     } else {
       std::string perr;
@@ -2040,8 +2116,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         return swap_err(400, perr, "invalid_request_error");
       }
     }
-    if (next_a.pos.empty()) next_a.pos.push_back(new_model);
-    else next_a.pos[0] = new_model;
+    if (!swapped_to_mock_tok_dir) {
+      if (next_a.pos.empty()) next_a.pos.push_back(new_model);
+      else next_a.pos[0] = new_model;
+    }
     if (j.contains("model_id") && !j["model_id"].is_null()) {
       if (!j["model_id"].is_string() || j["model_id"].get<std::string>().empty()) {
         return swap_err(400, "'model_id' must be a non-empty string", "invalid_request_error");
@@ -2271,6 +2349,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  ScopedWinCtrlHandler win_ctrl_guard;
 
   std::thread loader_thread;
   if (has_initial_model) {
@@ -2505,8 +2584,9 @@ std::pair<std::string, int> split_url(const std::string& url, std::string& base)
 int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
   const kern::Selection sel = parse_selection(a);
   kern::validate_lossy_env_gates(sel, cli_prefill_allowed(a));
-  const int max_tokens = a.geti("max-tokens", 512);
+  int max_tokens = a.geti("max-tokens", 512);
   if (max_tokens < 1) fail("--max-tokens {}: expected >= 1", max_tokens);
+  std::optional<double> chat_temp_override;
   const std::optional<int64_t> chat_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
   Args a_chat = a;
   apply_serve_bundle_discovery(a_chat);
@@ -2527,6 +2607,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  ScopedWinCtrlHandler win_ctrl_guard;
 
   std::string system_prompt = a_chat.get("system", "You are a helpful assistant.");
   json messages = json::array();
@@ -2566,7 +2647,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     }
     return "data:image/octet-stream;base64," + b64;
   };
-  std::printf("vx chat (%s%s): commands: /reset, /system <prompt>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
+  std::printf("vx chat (%s%s): commands: /reset, /system <prompt>, /temp <v>, /max-tokens <n>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
               backend->info().name.c_str(), backend->info().has_vision ? ", vision" : "");
   if (!pending_image_path.empty()) {
     std::printf("[attached image for next message: %s]\n", pending_image_path.c_str());
@@ -2583,6 +2664,36 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       pending_image_path.clear();
       std::printf("[conversation reset]\n");
+      continue;
+    }
+    if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
+      const std::string raw = line.size() > 6 ? line.substr(6) : std::string();
+      try {
+        const double tv = vx::cli::parse_strict_double(raw, "/temp");
+        if (!std::isfinite(tv) || tv < 0.0 || tv > 100.0) {
+          std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+        } else {
+          chat_temp_override = tv;
+          std::printf("[temperature = %.3g]\n", tv);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+      }
+      continue;
+    }
+    if (line == "/max-tokens" || line.rfind("/max-tokens ", 0) == 0) {
+      const std::string raw = line.size() > 12 ? line.substr(12) : std::string();
+      try {
+        const int mv = vx::cli::parse_strict_int(raw, "/max-tokens");
+        if (mv < 1) {
+          std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+        } else {
+          max_tokens = mv;
+          std::printf("[max_tokens = %d]\n", max_tokens);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+      }
       continue;
     }
     if (line.rfind("/image ", 0) == 0) {
@@ -2615,6 +2726,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
       messages.push_back({{"role", "user"}, {"content", line}});
     }
     json body = {{"model", ac.model_id}, {"messages", messages}, {"stream", true}, {"stream_options", {{"include_usage", true}}}, {"max_tokens", max_tokens}};
+    if (chat_temp_override.has_value()) body["temperature"] = *chat_temp_override;
     if (a_chat.has("no-think")) body["chat_template_kwargs"] = {{"enable_thinking", false}};
     if (chat_seed.has_value()) body["seed"] = *chat_seed;
 
@@ -2710,7 +2822,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     return cmd_chat_direct(a, gpu);
   }
   (void)parse_selection(a);
-  const std::optional<double> opt_temp = a.has("temperature") ? std::optional<double>(a.getd("temperature", 1.0)) : std::nullopt;
+  std::optional<double> opt_temp = a.has("temperature") ? std::optional<double>(a.getd("temperature", 1.0)) : std::nullopt;
   const std::optional<double> opt_top_p = a.has("top-p") ? std::optional<double>(a.getd("top-p", 1.0)) : std::nullopt;
   const std::optional<int> opt_top_k = a.has("top-k") ? std::optional<int>(a.geti("top-k", 0)) : std::nullopt;
   const std::optional<double> opt_min_p = a.has("min-p") ? std::optional<double>(a.getd("min-p", 0.0)) : std::nullopt;
@@ -2727,7 +2839,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   }
   const bool chat_no_reuse = a.has("no-reuse");
   const std::optional<int64_t> opt_seed = a.has("seed") ? std::optional<int64_t>(a.geti64("seed", -1)) : std::nullopt;
-  const std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
+  std::optional<int> opt_max_tokens = a.has("max-tokens") ? std::optional<int>(a.geti("max-tokens", 512)) : std::nullopt;
   const bool chat_relax_auto = a.has("relax") && a.get("relax") == "auto";
   const std::optional<double> opt_relax = (a.has("relax") && !chat_relax_auto) ? std::optional<double>(a.getd("relax", 0.0)) : std::nullopt;
   const std::optional<double> opt_relax_prose = a.has("relax-prose") ? std::optional<double>(a.getd("relax-prose", -1.0)) : std::nullopt;
@@ -2798,6 +2910,7 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
   g_stop.store(false, std::memory_order_relaxed);
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
+  ScopedWinCtrlHandler win_ctrl_guard;
   std::printf("vx chat: %s:%d%s (model %s) - /quit or /exit to leave, /reset, /system <prompt>, /image <path>, /ml (or trailing \\), Ctrl-C interrupts reply\n",
               host.c_str(), port, base.c_str(), disp_model.c_str());
   if (!pending_image_path.empty()) {
@@ -2813,6 +2926,36 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       pending_image_path.clear();
+      continue;
+    }
+    if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
+      const std::string raw = line.size() > 6 ? line.substr(6) : std::string();
+      try {
+        const double tv = vx::cli::parse_strict_double(raw, "/temp");
+        if (!std::isfinite(tv) || tv < 0.0 || tv > 100.0) {
+          std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+        } else {
+          opt_temp = tv;
+          std::printf("[temperature = %.3g]\n", tv);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /temp '%s': expected finite number in [0, 100]]\n", raw.c_str());
+      }
+      continue;
+    }
+    if (line == "/max-tokens" || line.rfind("/max-tokens ", 0) == 0) {
+      const std::string raw = line.size() > 12 ? line.substr(12) : std::string();
+      try {
+        const int mv = vx::cli::parse_strict_int(raw, "/max-tokens");
+        if (mv < 1) {
+          std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+        } else {
+          opt_max_tokens = mv;
+          std::printf("[max_tokens = %d]\n", mv);
+        }
+      } catch (const std::exception&) {
+        std::printf("[invalid /max-tokens '%s': expected integer >= 1]\n", raw.c_str());
+      }
       continue;
     }
     if (line.rfind("/image ", 0) == 0) {

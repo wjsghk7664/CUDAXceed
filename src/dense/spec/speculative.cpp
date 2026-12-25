@@ -2030,15 +2030,23 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     }
   }
   int reuse_n = 0;
-  if (cand_reuse > 0 &&
-      cand_reuse < static_cast<int>(prompt.size()) &&
-      target.can_reuse_kv_prefix(cand_reuse) &&
-      (!companion_drafter || companion_drafter->can_reuse_kv_prefix(cand_reuse)) &&
-      (!dflash_drafter || dflash_drafter->can_reuse_kv_prefix(cand_reuse, static_cast<int>(prompt.size())))) {
+  const bool ok_t = (cand_reuse > 0 &&
+                     cand_reuse < static_cast<int>(prompt.size()) &&
+                     target.can_reuse_kv_prefix(cand_reuse) &&
+                     (!companion_drafter || companion_drafter->can_reuse_kv_prefix(cand_reuse)));
+  if (ok_t) {
     reuse_n = cand_reuse;
     target.truncate_kv(reuse_n);
     if (companion_drafter) companion_drafter->truncate_kv(reuse_n);
-    if (dflash_drafter) dflash_drafter->truncate_kv(reuse_n);
+    if (dflash_drafter) {
+      if (dflash_drafter->can_reuse_kv_prefix(reuse_n, static_cast<int>(prompt.size()))) {
+        dflash_drafter->truncate_kv(reuse_n);
+      } else {
+        // VoltaXceed-Dense#10: decouple Target KV prefix reuse from DFlash SWA ring rollback.
+        // Preserve Target KV up to `reuse_n` and re-warm only DFlash on the prefilled suffix `[reuse_n..prompt.size())`.
+        dflash_drafter->reset_kv();
+      }
+    }
   } else {
     target.reset_kv();
     if (companion_drafter) companion_drafter->reset_kv();

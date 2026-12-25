@@ -2482,8 +2482,23 @@ struct Engine::Impl {
       cfg.ple_direct = false;
     }
     if (cfg.ple_direct) {
-      if (!cfg.ple_cache_explicit && !s3_tier_ssd && !s3_ram_capped && avail_gb > margin_gb + 2.0)
-        cfg.ple_cache_gb = std::clamp((avail_gb - margin_gb) * 0.5, cfg.ple_cache_gb, 16.0);
+      const double ple_table_gb = static_cast<double>(ple_tensor->nbytes) / 1e9;
+      const double headroom_gb = std::max(0.0, avail_gb - margin_gb);
+      if (!cfg.ple_cache_explicit) {
+        if (!s3_tier_ssd && !s3_ram_capped && headroom_gb > 2.0) {
+          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.5, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+        } else if (headroom_gb > 1.0) {
+          // VoltaXceed#73: even under RAM-capped/SSD-tiered expert offload, size the hot-row PLE cache
+          // from actual remaining host RAM headroom (measured after expert placement) rather than stranding at 0.5 GB.
+          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+        }
+      }
+      if (headroom_gb < 2.0 && ple_table_gb > 4.0 && cfg.ple_cache_gb < 2.0) {
+        std::fprintf(stderr,
+                     "gpu: warning: low remaining host RAM (%.1f GB free, PLE table %.1f GB); direct PLE row cache "
+                     "limited to %.2f GB — reduce --expert-ram-gb or pass --ple-cache-gb <GB|auto> to raise hot-row hit rate\n",
+                     avail_gb, ple_table_gb, cfg.ple_cache_gb);
+      }
       open_ple_reader();
       return;
     }
