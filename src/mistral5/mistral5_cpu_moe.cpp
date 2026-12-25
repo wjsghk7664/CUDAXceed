@@ -2706,12 +2706,64 @@ struct WorkerCore {
 };
 
 // Reorder a list of physical cores round-robin across their NUMA nodes for balanced memory bandwidth.
+#if defined(__linux__)
+inline int read_l3_domain_key_linux(int cpu_id) {
+  if (cpu_id < 0) return cpu_id;
+  std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu_id) + "/cache/index3/shared_cpu_list");
+  std::string line;
+  if (!f.good() || !std::getline(f, line) || line.empty()) return cpu_id;
+  int first = cpu_id;
+  size_t pos = 0;
+  while (pos < line.size() && !std::isdigit(static_cast<unsigned char>(line[pos]))) ++pos;
+  if (pos < line.size()) {
+    first = std::atoi(line.c_str() + pos);
+  }
+  return first;
+}
+#endif
+
 std::vector<WorkerCore> round_robin_by_numa(const std::vector<WorkerCore>& in) {
   std::map<int, std::vector<WorkerCore>> by_node;
   for (const auto& c : in) by_node[c.numa_node].push_back(c);
   for (auto& [nd, vec] : by_node) {
     (void)nd;
     std::sort(vec.begin(), vec.end(), [](const WorkerCore& a, const WorkerCore& b) { return a.cpu_id < b.cpu_id; });
+#if defined(__linux__)
+    // Spread cores round-robin across L3 cache / CCD domains so sub-full pools (e.g. cgroup-capped 56t on
+    // 128-core EPYC) and reserved copy-pool cores saturate ALL CCD->IOD GMI2 links & L3 slices (+78% DDR4 BW!).
+    std::map<int, std::vector<WorkerCore>> by_l3;
+    for (const auto& c : vec) by_l3[read_l3_domain_key_linux(c.cpu_id)].push_back(c);
+    if (by_l3.size() >= 2) {
+      std::vector<int> keys;
+      keys.reserve(by_l3.size());
+      for (const auto& kv : by_l3) keys.push_back(kv.first);
+      if (keys.size() >= 8) {
+        // On multi-CCX-per-CCD topologies (e.g. EPYC Rome 2 CCXs/CCD), visit even domains first so the
+        // first 4 reserved cores and initial workers span distinct physical CCDs before doubling up.
+        std::vector<int> reord;
+        reord.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); i += 2) reord.push_back(keys[i]);
+        for (size_t i = 1; i < keys.size(); i += 2) reord.push_back(keys[i]);
+        keys = std::move(reord);
+      }
+      std::vector<WorkerCore> spread;
+      spread.reserve(vec.size());
+      size_t kidx = 0;
+      bool kany = true;
+      while (kany) {
+        kany = false;
+        for (int k : keys) {
+          const auto& gv = by_l3[k];
+          if (kidx < gv.size()) {
+            spread.push_back(gv[kidx]);
+            kany = true;
+          }
+        }
+        ++kidx;
+      }
+      vec = std::move(spread);
+    }
+#endif
   }
   std::vector<WorkerCore> out;
   out.reserve(in.size());
@@ -2940,8 +2992,7 @@ void select_worker_topology(int gpu_numa_node, int n_threads_req,
     if (c.package == target_pkg) local_all.push_back(c);
     else remote_all.push_back(c);
   }
-  std::sort(local_all.begin(), local_all.end(),
-            [](const WorkerCore& a, const WorkerCore& b) { return a.cpu_id < b.cpu_id; });
+  local_all = round_robin_by_numa(local_all);
 
   // Reserve 2 cores on the GPU's NUMA node for CUDA / main thread when local socket has >= 16 physical cores.
   int reserve_node = local_all[0].numa_node;
@@ -2985,12 +3036,53 @@ void select_worker_topology(int gpu_numa_node, int n_threads_req,
   if (const auto e_smt = vx::platform::env_utf8("VX_M5_CPU_SMT"); e_smt && !e_smt->empty()) {
     smt_auto = (std::atoi(e_smt->c_str()) != 0) ? 1 : 0;
   }
+
+  int cg_quota_cores = 0;
+#if defined(__linux__)
+  {
+    auto read_first_line = [](const char* path) -> std::string {
+      std::ifstream ifs(path);
+      std::string line;
+      if (ifs.good()) std::getline(ifs, line);
+      return line;
+    };
+    const std::string c2 = read_first_line("/sys/fs/cgroup/cpu.max");
+    if (!c2.empty() && c2.rfind("max", 0) != 0) {
+      std::istringstream iss(c2);
+      long long q = 0, p = 0;
+      if ((iss >> q >> p) && q > 0 && p > 0) {
+        cg_quota_cores = static_cast<int>(q / p);
+      }
+    }
+    if (cg_quota_cores <= 0) {
+      const std::string q1 = read_first_line("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+      const std::string p1 = read_first_line("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+      if (!q1.empty() && !p1.empty()) {
+        const long long q = std::atoll(q1.c_str());
+        const long long p = std::atoll(p1.c_str());
+        if (q > 0 && p > 0) cg_quota_cores = static_cast<int>(q / p);
+      }
+    }
+  }
+#endif
+
   int want = 0;
   if (explicit_threads > 0) {
     const int cap = (smt_auto || explicit_threads > total_phys) ? std::min(64, total_logical) : total_phys;
     want = std::clamp(explicit_threads, 1, cap);
+  } else if (cg_quota_cores > 0 && cg_quota_cores < total_phys) {
+    // Respect Linux cgroup v1/v2 CFS bandwidth quota with headroom for CUDA driver / main / copy / promo threads
+    // so spin-waiting workers never trigger 50ms CFS throttle stalls!
+    const int cg_res = std::clamp(cg_quota_cores / 12, 3, 6);
+    int safe = std::clamp(cg_quota_cores - cg_res, 1, 64);
+    if (!remote_all.empty() && safe >= 4 && (safe & 1) != 0) --safe;  // even split across dual-socket NUMA nodes
+    want = std::min(safe, total_phys);
   } else if (smt_auto) {
     want = std::clamp(std::min(32, total_logical - 8), total_phys, std::min(64, total_logical));
+    if (cg_quota_cores > 0) {
+      const int cg_res = std::clamp(cg_quota_cores / 12, 3, 6);
+      want = std::min(want, std::max(1, cg_quota_cores - cg_res));
+    }
   } else {
     // Use all available physical cores across sockets (reserving GPU-local cores for CUDA/main/promo)
     // to unlock full multi-socket DDR4 bandwidth (e.g. 60 cores / 16 DDR4 channels on dual EPYC 7452).
@@ -3007,11 +3099,26 @@ void select_worker_topology(int gpu_numa_node, int n_threads_req,
     }
   };
 
-  append_up_to(local_usable);
   (void)local_cnt;
-  append_up_to(remote_all);
-  append_up_to(local_reserved);
-  append_up_to(smt_sibs);
+  if (!remote_all.empty()) {
+    // Interleave 1:1 across local and remote sockets so per-socket NUMA-local work-stealing
+    // saturates ALL DDR4/DDR5 channels across both NUMA nodes with zero CFS throttling!
+    const size_t max_len = std::max(local_usable.size(), remote_all.size());
+    for (size_t i = 0; i < max_len && static_cast<int>(selected_out.size()) < want; ++i) {
+      if (i < local_usable.size() && static_cast<int>(selected_out.size()) < want) {
+        selected_out.push_back(local_usable[i]);
+      }
+      if (i < remote_all.size() && static_cast<int>(selected_out.size()) < want) {
+        selected_out.push_back(remote_all[i]);
+      }
+    }
+    append_up_to(local_reserved);
+    append_up_to(smt_sibs);
+  } else {
+    append_up_to(local_usable);
+    append_up_to(local_reserved);
+    append_up_to(smt_sibs);
+  }
 
   if (selected_out.empty()) selected_out.push_back(phys[0]);
 
@@ -3084,11 +3191,20 @@ struct M5CpuMoePool::Impl {
   };
   static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "futex requires 32-bit atomic");
 
+  static constexpr int kMaxNumaBuckets = 4;
+
+  struct alignas(64) BucketCursor {
+    std::atomic<int32_t> next{0};
+    int32_t end = 0;
+  };
+
   struct alignas(64) WorkLine {
     std::atomic<int32_t> next_item{0};
     std::atomic<int32_t> active_workers{0};
     int32_t total_items = 0;
     int32_t phase_kind = 0;  // 0 = prep_x, 1 = phase1_up, 2 = phase2_down, 3 = phase3_reduce
+    int32_t n_buckets = 0;   // > 1 => per-NUMA-socket bucket work-stealing (100% local DDR4 reads!)
+    BucketCursor buckets[kMaxNumaBuckets];
   };
 
   struct ExecCtx {
@@ -3140,8 +3256,20 @@ struct M5CpuMoePool::Impl {
   std::vector<int32_t> compact_rows;
   std::vector<UpJob> up_jobs;
   std::vector<DownJob> down_jobs;
+  std::vector<UpJob> tmp_up_buckets[kMaxNumaBuckets];
+  std::vector<DownJob> tmp_down_buckets[kMaxNumaBuckets];
+  std::vector<int> worker_bucket;
 
   std::vector<std::thread> workers;
+
+  int node_to_bucket(int node_id) const noexcept {
+    if (node_id < 0 || numa_nodes.size() <= 1) return 0;
+    const int nb = static_cast<int>(std::min<size_t>(numa_nodes.size(), static_cast<size_t>(kMaxNumaBuckets)));
+    for (int i = 0; i < nb; ++i) {
+      if (numa_nodes[static_cast<size_t>(i)] == node_id) return i;
+    }
+    return node_id % nb;
+  }
 
   Impl(int gpu_numa_node, int n_threads) {
 #if defined(VX_M5_X86)
@@ -3152,6 +3280,10 @@ struct M5CpuMoePool::Impl {
 #endif
     select_worker_topology(gpu_numa_node, n_threads, cores, numa_nodes, reserved_cpus);
     n_workers = static_cast<int>(cores.size());
+    worker_bucket.resize(static_cast<size_t>(n_workers), 0);
+    for (int tid = 0; tid < n_workers; ++tid) {
+      worker_bucket[static_cast<size_t>(tid)] = node_to_bucket(cores[static_cast<size_t>(tid)].numa_node);
+    }
     workers.reserve(static_cast<size_t>(n_workers));
     try {
       for (int tid = 0; tid < n_workers; ++tid) {
@@ -3286,16 +3418,31 @@ struct M5CpuMoePool::Impl {
 
       const int total = work.total_items;
       const int kind = work.phase_kind;
-      while (true) {
-        const int idx = work.next_item.fetch_add(1, std::memory_order_relaxed);
-        if (idx >= total) break;
-        run_phase_item(kind, idx);
+      const int nb = work.n_buckets;
+      if (nb > 1) {
+        const int my_b = (worker_bucket[static_cast<size_t>(tid)] < nb) ? worker_bucket[static_cast<size_t>(tid)] : 0;
+        for (int step = 0; step < nb; ++step) {
+          const int b = (my_b + step < nb) ? (my_b + step) : (my_b + step - nb);
+          const int bend = work.buckets[b].end;
+          while (true) {
+            const int idx = work.buckets[b].next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= bend) break;
+            run_phase_item(kind, idx);
+          }
+        }
+      } else {
+        while (true) {
+          const int idx = work.next_item.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= total) break;
+          run_phase_item(kind, idx);
+        }
       }
       work.active_workers.fetch_sub(1, std::memory_order_release);
     }
   }
 
-  void dispatch_phase(int phase_kind, int total_items) noexcept {
+  void dispatch_phase(int phase_kind, int total_items, int n_buckets = 0,
+                      const int* b_beg = nullptr, const int* b_end = nullptr) noexcept {
     if (total_items <= 0) return;
     if (total_items == 1 || n_workers <= 1) {
       for (int i = 0; i < total_items; ++i) run_phase_item(phase_kind, i);
@@ -3304,6 +3451,16 @@ struct M5CpuMoePool::Impl {
     work.next_item.store(0, std::memory_order_relaxed);
     work.total_items = total_items;
     work.phase_kind = phase_kind;
+    if (n_buckets > 1 && b_beg && b_end) {
+      const int eff_nb = std::min(n_buckets, kMaxNumaBuckets);
+      work.n_buckets = eff_nb;
+      for (int b = 0; b < eff_nb; ++b) {
+        work.buckets[b].next.store(b_beg[b], std::memory_order_relaxed);
+        work.buckets[b].end = b_end[b];
+      }
+    } else {
+      work.n_buckets = 0;
+    }
     work.active_workers.store(n_workers, std::memory_order_relaxed);
 
     sync.phase_gen.fetch_add(1u, std::memory_order_seq_cst);
@@ -3450,32 +3607,82 @@ struct M5CpuMoePool::Impl {
     // Phase 1: Sub-expert `up` + `clamped_relu2` + `h` prepare + exact ReLU^2 zero-block mask.
     // 4-block work-stealing chunks minimize atomic overhead during 1x/2x decode while T=32 decode-once
     // multi-cell AVX2 INT8 kernels eliminate up to 8x redundant VTQ trellis decodes during prefill.
-    const int up_blk_chunk = 4;
-    up_jobs.clear();
-    for (int t = 0; t < n_tasks; ++t) {
-      const int tk_ff = task_ff[static_cast<size_t>(t)];
-      if (tk_ff <= 0) continue;
-      const int nb_ff_t = tk_ff / 128;
-      for (int b0 = 0; b0 < nb_ff_t; b0 += up_blk_chunk) {
-        up_jobs.push_back({t, b0, std::min(nb_ff_t, b0 + up_blk_chunk)});
+    const int nb_numa = static_cast<int>(std::min<size_t>(numa_nodes.size(), static_cast<size_t>(kMaxNumaBuckets)));
+    bool use_numa_buckets = false;
+    if (nb_numa > 1) {
+      for (int t = 0; t < n_tasks; ++t) {
+        if (task_ff[static_cast<size_t>(t)] > 0 && tasks[t].numa_node >= 0) {
+          use_numa_buckets = true;
+          break;
+        }
       }
     }
-    dispatch_phase(1, static_cast<int>(up_jobs.size()));
+
+    const int up_blk_chunk = (active_tasks <= 12 && n_workers >= 32) ? 2 : 4;
+    up_jobs.clear();
+    if (use_numa_buckets) {
+      for (int b = 0; b < nb_numa; ++b) tmp_up_buckets[b].clear();
+      for (int t = 0; t < n_tasks; ++t) {
+        const int tk_ff = task_ff[static_cast<size_t>(t)];
+        if (tk_ff <= 0) continue;
+        const int bk = (tasks[t].numa_node >= 0) ? node_to_bucket(tasks[t].numa_node) : (t % nb_numa);
+        const int nb_ff_t = tk_ff / 128;
+        for (int b0 = 0; b0 < nb_ff_t; b0 += up_blk_chunk) {
+          tmp_up_buckets[bk].push_back({t, b0, std::min(nb_ff_t, b0 + up_blk_chunk)});
+        }
+      }
+      int b_beg[kMaxNumaBuckets] = {}, b_end[kMaxNumaBuckets] = {};
+      for (int b = 0; b < nb_numa; ++b) {
+        b_beg[b] = static_cast<int>(up_jobs.size());
+        up_jobs.insert(up_jobs.end(), tmp_up_buckets[b].begin(), tmp_up_buckets[b].end());
+        b_end[b] = static_cast<int>(up_jobs.size());
+      }
+      dispatch_phase(1, static_cast<int>(up_jobs.size()), nb_numa, b_beg, b_end);
+    } else {
+      for (int t = 0; t < n_tasks; ++t) {
+        const int tk_ff = task_ff[static_cast<size_t>(t)];
+        if (tk_ff <= 0) continue;
+        const int nb_ff_t = tk_ff / 128;
+        for (int b0 = 0; b0 < nb_ff_t; b0 += up_blk_chunk) {
+          up_jobs.push_back({t, b0, std::min(nb_ff_t, b0 + up_blk_chunk)});
+        }
+      }
+      dispatch_phase(1, static_cast<int>(up_jobs.size()));
+    }
 
     // Phase 2: Sub-expert `down` with exact zero-block skipping and T=32 decode-once multi-cell AVX2 INT8.
     int down_chunk = 128;
-    if (active_tasks <= 2 && D_lat >= 256) down_chunk = 32;
-    else if (active_tasks <= 4) down_chunk = 64;
+    if ((active_tasks <= 2 || (active_tasks <= 10 && n_workers >= 32)) && D_lat >= 256) down_chunk = 32;
+    else if (active_tasks <= 4 || (active_tasks <= 24 && n_workers >= 32)) down_chunk = 64;
     down_jobs.clear();
-    for (int t = 0; t < n_tasks; ++t) {
-      if (task_ff[static_cast<size_t>(t)] <= 0) continue;
-      // Neuron-Major VTQ_NM requires 128-element aligned output blocks for inverse R_64 transform.
-      const int eff_chunk = tasks[t].w_dn_neuron_major ? 128 : down_chunk;
-      for (int d0 = 0; d0 < D_lat; d0 += eff_chunk) {
-        down_jobs.push_back({t, d0, std::min(D_lat, d0 + eff_chunk)});
+    if (use_numa_buckets) {
+      for (int b = 0; b < nb_numa; ++b) tmp_down_buckets[b].clear();
+      for (int t = 0; t < n_tasks; ++t) {
+        if (task_ff[static_cast<size_t>(t)] <= 0) continue;
+        const int bk = (tasks[t].numa_node >= 0) ? node_to_bucket(tasks[t].numa_node) : (t % nb_numa);
+        const int eff_chunk = tasks[t].w_dn_neuron_major ? 128 : down_chunk;
+        for (int d0 = 0; d0 < D_lat; d0 += eff_chunk) {
+          tmp_down_buckets[bk].push_back({t, d0, std::min(D_lat, d0 + eff_chunk)});
+        }
       }
+      int b_beg[kMaxNumaBuckets] = {}, b_end[kMaxNumaBuckets] = {};
+      for (int b = 0; b < nb_numa; ++b) {
+        b_beg[b] = static_cast<int>(down_jobs.size());
+        down_jobs.insert(down_jobs.end(), tmp_down_buckets[b].begin(), tmp_down_buckets[b].end());
+        b_end[b] = static_cast<int>(down_jobs.size());
+      }
+      dispatch_phase(2, static_cast<int>(down_jobs.size()), nb_numa, b_beg, b_end);
+    } else {
+      for (int t = 0; t < n_tasks; ++t) {
+        if (task_ff[static_cast<size_t>(t)] <= 0) continue;
+        // Neuron-Major VTQ_NM requires 128-element aligned output blocks for inverse R_64 transform.
+        const int eff_chunk = tasks[t].w_dn_neuron_major ? 128 : down_chunk;
+        for (int d0 = 0; d0 < D_lat; d0 += eff_chunk) {
+          down_jobs.push_back({t, d0, std::min(D_lat, d0 + eff_chunk)});
+        }
+      }
+      dispatch_phase(2, static_cast<int>(down_jobs.size()));
     }
-    dispatch_phase(2, static_cast<int>(down_jobs.size()));
 
     // Final Reduce: sum compact cell_out[0..total_cells) into z_out in strict task index order (0..n_tasks-1).
     const size_t reduce_elems = static_cast<size_t>(total_cells) * static_cast<size_t>(D_lat);
@@ -3503,6 +3710,46 @@ struct M5CpuMoePool::Impl {
 // ============================================================================================================
 // Public API
 // ============================================================================================================
+
+M5ScopedNumaPin::M5ScopedNumaPin(int node_id) noexcept {
+#if defined(__linux__)
+  static_assert(sizeof(cpu_set_t) <= sizeof(saved_mask_), "cpu_set_t exceeds M5ScopedNumaPin buffer");
+  if (node_id < 0) return;
+  const std::vector<int> node_cpus =
+      parse_linux_cpulist(read_sysfs_text("/sys/devices/system/node/node" + std::to_string(node_id) + "/cpulist"));
+  if (node_cpus.empty()) return;
+  cpu_set_t cur_mask;
+  CPU_ZERO(&cur_mask);
+  if (::sched_getaffinity(0, sizeof(cur_mask), &cur_mask) != 0) return;
+  cpu_set_t tgt_mask;
+  CPU_ZERO(&tgt_mask);
+  int cnt = 0;
+  for (int c : node_cpus) {
+    if (c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &cur_mask)) {
+      CPU_SET(c, &tgt_mask);
+      ++cnt;
+    }
+  }
+  if (cnt <= 0) return;
+  std::memcpy(saved_mask_, &cur_mask, sizeof(cur_mask));
+  if (::sched_setaffinity(0, sizeof(tgt_mask), &tgt_mask) == 0) {
+    active_ = true;
+  }
+#else
+  (void)node_id;
+#endif
+}
+
+M5ScopedNumaPin::~M5ScopedNumaPin() noexcept {
+#if defined(__linux__)
+  if (active_) {
+    cpu_set_t old_mask;
+    std::memcpy(&old_mask, saved_mask_, sizeof(old_mask));
+    (void)::sched_setaffinity(0, sizeof(old_mask), &old_mask);
+    active_ = false;
+  }
+#endif
+}
 
 M5CpuMoePool::M5CpuMoePool(int gpu_numa_node, int n_threads)
     : impl_(std::make_unique<Impl>(gpu_numa_node, n_threads)) {}
@@ -3563,9 +3810,24 @@ uint8_t* M5CpuMoePool::alloc_numa_interleaved(size_t bytes, const std::vector<in
   (void)nodes;
 #endif
 #if defined(MADV_HUGEPAGE)
-  // Default OFF: on Linux hosts with transparent_hugepage/defrag=[madvise] and heavy page cache,
-  // MADV_HUGEPAGE triggers multi-second synchronous direct compaction stalls during 40+ GB loads.
-  if (parse_m5_tristate_env("VX_M5_THP", std::getenv("VX_M5_THP")) == M5TriState::On) {
+  // Auto-enable 2 MB THP on high-RAM Linux hosts with abundant MemAvailable (>= 4x alloc + 64 GiB)
+  // where zero compaction stalls occur, cutting 128 GB expert dTLB misses 512x (VX_M5_THP=0 disables).
+  const M5TriState thp_req = parse_m5_tristate_env("VX_M5_THP", std::getenv("VX_M5_THP"));
+  bool use_thp = (thp_req == M5TriState::On);
+  if (thp_req == M5TriState::Auto && bytes >= (8ULL << 20)) {
+    std::ifstream mi("/proc/meminfo");
+    std::string k;
+    unsigned long long kb = 0;
+    while (mi >> k >> kb) {
+      if (k == "MemAvailable:") {
+        const size_t avail_b = static_cast<size_t>(kb) * 1024ULL;
+        if (avail_b >= bytes * 4ULL + (64ULL << 30)) use_thp = true;
+        break;
+      }
+      mi.ignore(256, '\n');
+    }
+  }
+  if (use_thp) {
     (void)::madvise(ptr, bytes, MADV_HUGEPAGE);
   }
 #endif

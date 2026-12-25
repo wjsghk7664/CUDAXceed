@@ -526,6 +526,7 @@ struct MoeLayerWeights {
   uint8_t* h_down_raw = nullptr;   // NUMA-interleaved canonical VTQ in host RAM (when offloaded)
   size_t h_up_raw_bytes = 0;
   size_t h_down_raw_bytes = 0;
+  int8_t host_numa_node = -1;
   std::vector<int32_t> vram_slot;     // [E_l]: -1 if RAM-only (or static in ragged mode), [0..n_slots) if in dyn cache
   std::vector<int32_t> slot_exp;      // [n_res]: local expert id in uniform VRAM slab (-1 while promotion overwrites)
   std::vector<uint32_t> exp_hits;     // [E_l]: LFU access frequency (aged periodically)
@@ -750,6 +751,7 @@ struct RankCtx {
   bool emb_inflight = false;
   cudaEvent_t warmup_h2d_done = nullptr;
   cudaEvent_t host_ar_h2d_done = nullptr;
+  cudaEvent_t host_ar_ch_d2h[8] = {};
   cudaEvent_t pp_s0_done[2] = {};
   cudaEvent_t pp_s1_recv[2] = {};
   cudaEvent_t pp_s1_read_done[2] = {};
@@ -1548,7 +1550,14 @@ struct Mistral5Engine::Impl {
   bool prefill_cpu_pct_explicit = false;
   int prefill_cpu_max_cells = 10500;  // auto cell-count budget per layer (tuned for T=32 decode-once AVX2 CPU MoE!)
   bool prefill_cpu_max_cells_explicit = false;
-  static constexpr int kS3HybridMinR = 64;  // keep decode/batch-MTP verify (R < 64) 100% CPU-MoE, hybrid PCIe+CPU for prefill (R >= 64)
+  static constexpr int kS3PromoMaxR = 64;   // keep dynamic LFU+LRU VRAM cache promotion active for decode/verify/c16 (R < 64)
+  static int s3_hybrid_min_r() noexcept {
+    static const int v = [] {
+      const char* s = std::getenv("VX_M5_HYBRID_MIN_R");
+      return (s && *s) ? std::max(1, std::atoi(s)) : 64;
+    }();
+    return v;
+  }
   // Persistent 3-worker copy pool (caller + 3 workers = 4 streams) pinned to reserved GPU-local cores so
   // mmap->pinned copies NEVER contend with the 60 spinning M5CpuMoePool workers!
   struct S3CopyPool {
@@ -2042,7 +2051,8 @@ struct Mistral5Engine::Impl {
                                      const std::vector<uint64_t>& dst_dn_offs,
                                      uint8_t* dst_up, uint8_t* dst_down);
   void copy_experts_raw_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
-                                 const MoeLayerWeights& m, uint8_t* dst_up, uint8_t* dst_down);
+                                 const MoeLayerWeights& m, uint8_t* dst_up, uint8_t* dst_down,
+                                 int target_numa_node = -1);
   void upload_full_resident_moe_layer(RankCtx& Rk, const gguf::ModelFiles& src_mf, const std::string& pfx,
                                       MoeLayerWeights& m, std::vector<uint8_t>& tmp_up,
                                       std::vector<uint8_t>& tmp_dn, uint64_t& out_res_bytes);

@@ -43,6 +43,11 @@ class ColdCopyPool {
     return pool;
   }
 
+  static ColdCopyPool& for_device(int dev_id) {
+    static ColdCopyPool pools[4];
+    return pools[(dev_id >= 0 ? dev_id : 0) & 3];
+  }
+
   void copy3(uint8_t* d0, const uint8_t* s0, size_t n0,
              uint8_t* d1, const uint8_t* s1, size_t n1,
              uint8_t* d2, const uint8_t* s2, size_t n2) {
@@ -88,6 +93,8 @@ class ColdCopyPool {
   }
 
   void worker_loop(int idx) {
+    // Pin staging helper threads to NUMA node 0 (local to PCIe GPUs and GGUF mmap page cache).
+    (void)cpu_moe_pin_current_thread_to_numa(cpu_moe_numa_node_id(0));
     uint64_t seen = 0;
     for (;;) {
       uint8_t* d = nullptr;
@@ -986,9 +993,9 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
   if ((st.vtq3_fast || st.vtq2_fast) && static_cast<size_t>(idx) < raw_cold_w1_.size() &&
       raw_cold_w1_[static_cast<size_t>(idx)] != nullptr) {
     if (use_par3) {
-      ColdCopyPool::instance().copy3(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1,
-                                     dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1,
-                                     dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
+      ColdCopyPool::for_device(dev_).copy3(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1,
+                                           dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1,
+                                           dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
     } else {
       std::memcpy(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1);
       std::memcpy(dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1);
@@ -1002,7 +1009,7 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
       const size_t c0 = slab_b / 3;
       const size_t c1 = slab_b / 3;
       const size_t c2 = slab_b - c0 - c1;
-      ColdCopyPool::instance().copy3(dst, src, c0, dst + c0, src + c0, c1, dst + c0 + c1, src + c0 + c1, c2);
+      ColdCopyPool::for_device(dev_).copy3(dst, src, c0, dst + c0, src + c0, c1, dst + c0 + c1, src + c0 + c1, c2);
     } else {
       std::memcpy(dst, src, slab_b);
     }
@@ -1015,9 +1022,9 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
   for (int s = 0; s < st.n_shards; ++s) {
     const size_t off = static_cast<size_t>(s) * slice_b;
     if (use_par3) {
-      ColdCopyPool::instance().copy3(d1 + off, st.w1[s], slice_b,
-                                     d3 + off, st.w3[s], slice_b,
-                                     d2 + off, st.w2[s], slice_b);
+      ColdCopyPool::for_device(dev_).copy3(d1 + off, st.w1[s], slice_b,
+                                           d3 + off, st.w3[s], slice_b,
+                                           d2 + off, st.w2[s], slice_b);
     } else {
       std::memcpy(d1 + off, st.w1[s], slice_b);
       std::memcpy(d3 + off, st.w3[s], slice_b);
@@ -1101,7 +1108,9 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
     return false;
   }
   cc_major_ = 0;
+  cc_minor_ = 0;
   (void)cudaDeviceGetAttribute(&cc_major_, cudaDevAttrComputeCapabilityMajor, dev_);
+  (void)cudaDeviceGetAttribute(&cc_minor_, cudaDevAttrComputeCapabilityMinor, dev_);
 
   const int n_layers = l_end_ - l_begin_;
   std::vector<uint8_t> idx_mask_kind;  // 1 = VRAM-priority owned, 2 = host-cold owned
@@ -1503,20 +1512,30 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
           : ((need_vtq_raw_stage ? (reserve_promo_stage ? 5ULL : 4ULL) : 2ULL) * static_cast<uint64_t>(max_slab_bytes_));
 
   if (!skip_cold_staging) {
-    for (int i = 0; i < 2; ++i) {
-      if (cudaMallocHost(&stage_host_[i], max_slab_bytes_) != cudaSuccess || !stage_host_[i] ||
-          cudaMalloc(&stage_dev_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_[i] ||
-          (need_vtq_raw_stage && (cudaMalloc(&stage_dev_raw_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_raw_[i]))) {
-        if (err) *err = "cudaMalloc/cudaMallocHost staging slot failed on GPU " + std::to_string(dev_);
-        shutdown();
-        return false;
-      }
-      if (cudaEventCreateWithFlags(&stage_ready_[i], cudaEventDisableTiming) != cudaSuccess ||
-          cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming) != cudaSuccess ||
-          cudaEventCreateWithFlags(&stage_h2d_done_[i], cudaEventDisableTiming) != cudaSuccess) {
-        if (err) *err = "cudaEventCreateWithFlags staging event failed on GPU " + std::to_string(dev_);
-        shutdown();
-        return false;
+    {
+      // Ensure pinned H2D staging slabs fault on NUMA node 0 (local to PCIe GPUs & GGUF mmap cache),
+      // then unconditionally restore full process-wide affinity so subsequent Dual-NUMA shard
+      // packing threads inherit all NUMA nodes!
+      struct ScopedNumaPin {
+        explicit ScopedNumaPin(int node) { (void)cpu_moe_pin_current_thread_to_numa(node); }
+        ~ScopedNumaPin() { (void)cpu_moe_pin_current_thread_to_numa(-1); }
+      } pin_stage(cpu_moe_numa_node_id(0));
+      for (int i = 0; i < 2; ++i) {
+        if (cudaMallocHost(&stage_host_[i], max_slab_bytes_) != cudaSuccess || !stage_host_[i] ||
+            cudaMalloc(&stage_dev_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_[i] ||
+            (need_vtq_raw_stage && (cudaMalloc(&stage_dev_raw_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_raw_[i]))) {
+          if (err) *err = "cudaMalloc/cudaMallocHost staging slot failed on GPU " + std::to_string(dev_);
+          shutdown();
+          return false;
+        }
+        std::memset(stage_host_[i], 0, max_slab_bytes_);
+        if (cudaEventCreateWithFlags(&stage_ready_[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&stage_h2d_done_[i], cudaEventDisableTiming) != cudaSuccess) {
+          if (err) *err = "cudaEventCreateWithFlags staging event failed on GPU " + std::to_string(dev_);
+          shutdown();
+          return false;
+        }
       }
     }
     if (cudaEventCreateWithFlags(&x_d2h_done_, cudaEventDisableTiming) != cudaSuccess ||
@@ -2224,9 +2243,12 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
           std::vector<std::thread> copy_ths;
           copy_ths.reserve(static_cast<size_t>(n_numa) * static_cast<size_t>(per_shard_th));
           for (int s = 0; s < n_numa; ++s) {
+            const int target_node = cpu_moe_numa_node_id(s);
             for (int ti = 0; ti < per_shard_th; ++ti) {
-              copy_ths.emplace_back([&, s, ti, per_shard_th, c0, c1]() {
-                cpu_moe_pin_current_thread_to_numa(cpu_moe_numa_node_id(s));
+              copy_ths.emplace_back([&, s, target_node, ti, per_shard_th, c0, c1]() {
+                // Docker-safe NUMA first-touch locality: even if seccomp blocks SYS_mbind (EPERM),
+                // pthread_setaffinity_np guarantees every page of shard `s` faults physically on `target_node`!
+                (void)cpu_moe_pin_current_thread_to_numa(target_node);
                 for (size_t ci = c0 + static_cast<size_t>(ti); ci < c1; ci += static_cast<size_t>(per_shard_th)) {
                   const int idx = cold_idxs[ci];
                   const bool exp_vtq3_fast = use_vtq3_fast && (expert_dtypes_[static_cast<size_t>(idx)] == DType::VTQ_T3);
@@ -2397,17 +2419,7 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
                                        int override_cpu_max_nt,
                                        bool skip_cpu_cold_dispatch,
                                        int force_gpu_cold_expert,
-                                       const int* extra_gpu_cold_experts,
-                                       int n_extra_gpu_cold) {
-  auto is_forced_gpu_cold = [&](int exp_id) -> bool {
-    if (force_gpu_cold_expert >= 0 && exp_id == force_gpu_cold_expert) return true;
-    if (extra_gpu_cold_experts != nullptr && n_extra_gpu_cold > 0) {
-      for (int i = 0; i < n_extra_gpu_cold; ++i) {
-        if (extra_gpu_cold_experts[i] == exp_id) return true;
-      }
-    }
-    return false;
-  };
+                                       const uint8_t* force_gpu_cold_mask) {
   deferred_gpu_cold_.clear();
   last_err_ = cudaSuccess;
   last_err_msg_.clear();
@@ -2589,13 +2601,17 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
   cpu_cold.clear();
   gpu_cold.clear();
 
+  const bool is_ada_or_newer = (cc_major_ >= 12) || (cc_major_ == 8 && cc_minor_ >= 9);
+  const double gpu_pf_ref_ms = (cc_major_ >= 12) ? bw_gpu_pf_ms : ((std::getenv("VXDS_BW_GPU_MS") != nullptr) ? bw_gpu_pf_ms : 0.55);
+  const double gpu_dec_ref_ms = (cc_major_ >= 12) ? bw_gpu_dec_ms : ((std::getenv("VXDS_BW_GPU_DEC_MS") != nullptr) ? bw_gpu_dec_ms : 0.55);
+
   const bool use_bw_pf_balance =
       (cc_major_ >= 8) && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
       (M >= 128) && !cpu_nt_explicit && (pf_cpu_nt_env < 0) && (override_cpu_max_nt < 0);
   // Decode GPU steal defaults OFF on single-GPU Blackwell (bouncing 13.8 MB through memcpy+H2D burns 3x DRAM
   // bandwidth vs CPU Vtq3Fast VNNI's 1x read); still opt-in via VXDS_DECODE_GPU_COLD=1 for high-nt sweeps.
   const bool use_bw_dec_balance =
-      (cc_major_ >= 12) && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
+      is_ada_or_newer && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
       (M <= Config::kMaxSpecWindow) && !cpu_nt_explicit && (ep_size_ == 1) &&
       (dec_gpu_cold_env > 0);
 
@@ -2626,9 +2642,9 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       auto est_gpu = [&](int idx, int nt) -> double {
         const double sc = std::max(0.4, static_cast<double>(expert_slabs_[static_cast<size_t>(idx)]) / 13824000.0);
         if (use_bw_pf_balance) {
-          return bw_gpu_pf_ms * sc + 0.0008 * static_cast<double>(nt);
+          return gpu_pf_ref_ms * sc + 0.0008 * static_cast<double>(nt);
         }
-        return bw_gpu_dec_ms * sc + 0.008 * static_cast<double>(nt);
+        return gpu_dec_ref_ms * sc + 0.008 * static_cast<double>(nt);
       };
       double cpu_tot = 0.0;
       double gpu_tot = use_bw_pf_balance ? (0.10 + 0.03 * static_cast<double>(hot_groups.size()))
@@ -2641,7 +2657,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
       for (Group* gp : active_cold) {
         const int nt = gp->size();
         const int idx = key_to_idx(layer_id, gp->expert);
-        const bool forced_gpu = is_forced_gpu_cold(gp->expert);
+        const bool forced_gpu = (force_gpu_cold_expert >= 0 && gp->expert == force_gpu_cold_expert) ||
+                                (force_gpu_cold_mask != nullptr && force_gpu_cold_mask[gp->expert] != 0);
         bool to_gpu = false;
         if (can_gpu_stage(idx)) {
           if (forced_gpu) {
@@ -2672,7 +2689,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     } else {
       for (Group* gp : active_cold) {
         const int nt = gp->size();
-        const bool forced_gpu = is_forced_gpu_cold(gp->expert);
+        const bool forced_gpu = (force_gpu_cold_expert >= 0 && gp->expert == force_gpu_cold_expert) ||
+                                (force_gpu_cold_mask != nullptr && force_gpu_cold_mask[gp->expert] != 0);
         if (!forced_gpu && nt <= max_cpu_nt) {
           stats_.ram_cpu_misses += static_cast<uint64_t>(nt);
           cpu_cold.push_back(gp);
@@ -2699,7 +2717,8 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
         continue;
       }
       const int nt = g.size();
-      const bool forced_gpu = is_forced_gpu_cold(g.expert);
+      const bool forced_gpu = (force_gpu_cold_expert >= 0 && g.expert == force_gpu_cold_expert) ||
+                              (force_gpu_cold_mask != nullptr && force_gpu_cold_mask[g.expert] != 0);
       if (!forced_gpu && eff_cpu_nt > 0 && nt <= eff_cpu_nt) {
         stats_.ram_cpu_misses += static_cast<uint64_t>(nt);
         if (!skip_cpu_cold_dispatch) {

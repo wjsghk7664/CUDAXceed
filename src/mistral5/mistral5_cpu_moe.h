@@ -23,6 +23,20 @@ struct CpuMoeTask {
   int cell_end = 0;
   int exp_ff = 0;                     // 0 = use execute()'s exp_ff; >0 = per-expert ragged ff (multiple of 128)
   bool w_dn_neuron_major = false;     // true => down_raw is Neuron-Major VTQ_NM [exp_ff, D_lat/128]
+  int8_t numa_node = -1;              // >= 0 => preferred NUMA socket owning up_raw/down_raw pages
+};
+
+// RAII thread affinity guard pinning the calling thread to a specific Linux NUMA node so first-touch
+// page faults allocate physical pages on that node even when Docker seccomp blocks SYS_mbind (EPERM).
+class M5ScopedNumaPin {
+ public:
+  explicit M5ScopedNumaPin(int node_id) noexcept;
+  ~M5ScopedNumaPin() noexcept;
+  M5ScopedNumaPin(const M5ScopedNumaPin&) = delete;
+  M5ScopedNumaPin& operator=(const M5ScopedNumaPin&) = delete;
+ private:
+  bool active_ = false;
+  alignas(8) uint8_t saved_mask_[128] = {};
 };
 
 class M5CpuMoePool {

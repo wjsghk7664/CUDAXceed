@@ -643,6 +643,24 @@ void launch_ll16_allreduce_f32_2_mhc_post_devflag(
     ExtraF32Ptrs extra_multi = {},
     const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
 
+void launch_ll128_allreduce_f32_2_mhc_post(
+    int my_rank, const float* local_src, uint4* const peer_ll128[2],
+    int slot_idx, uint32_t flag_val, bool use_bf16,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_ll128_allreduce_f32_2_mhc_post_devflag(
+    int my_rank, const float* local_src, uint4* const peer_ll128[2],
+    const uint32_t* d_flag_val, uint32_t flag_add, bool use_bf16,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
 void launch_ll8_allreduce_f16_4_mhc_post_devflag(
     int my_rank, const __half* local_src, uint2* const peer_ll8[4],
     const uint32_t* d_flag_val, uint32_t flag_add,

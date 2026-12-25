@@ -30,6 +30,9 @@
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_ds41_sm120.h"
 #endif
+#if defined(CX_ARCH_PACK_ADA)
+#include "arch/ada/ada_l2_policy.cuh"
+#endif
 
 namespace vx::ds41::kern {
 
@@ -49,8 +52,21 @@ __device__ __forceinline__ float apply_clamped_swiglu(float g, float u, float li
 }
 
 // Native Volta sm_70 FP16 Tensor Core MMA (8x8x4, row x col -> f32) matching ds41_kernels.cu lane layout
+[[maybe_unused]] __device__ __forceinline__ void hmma16816_q8p(
+    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
-__device__ __forceinline__ void hmma884_q8p(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
+[[maybe_unused]] __device__ __forceinline__ void hmma884_q8p(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   asm volatile(
       "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
@@ -155,18 +171,28 @@ __device__ __forceinline__ float dot_s8x4_f32x4(uint32_t w_s8x4, float e0, float
 // 1. Q8P_BLK32 Dense Linear GEMV / Tensor Core GEMM + Fused Shared-Expert Gate+Up+SwiGLU
 // ============================================================================================================
 
-static inline bool ds41_vtq_is_ampere_plus() {
+static int ds41_vtq_cached_cc_packed() {
+  static std::atomic<int> cc_cache[64];
   int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-  static int cache[64] = {};
-  int v = cache[dev];
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+  int v = cc_cache[dev].load(std::memory_order_relaxed);
   if (v == 0) {
-    int maj = 0;
-    (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    v = (maj >= 8) ? 2 : 1;
-    cache[dev] = v;
+    int maj = 0, min = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj > 0) {
+      (void)cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+      v = maj * 10 + min;
+      cc_cache[dev].store(v, std::memory_order_relaxed);
+    }
   }
-  return v == 2;
+  return v;
+}
+
+static inline int ds41_vtq_cached_cc_major() {
+  return ds41_vtq_cached_cc_packed() / 10;
+}
+
+static inline bool ds41_vtq_is_ampere_plus() {
+  return ds41_vtq_cached_cc_major() >= 8;
 }
 
 template <int ROWS_PER_BLK, int SK_WARPS, bool OUT_F32>
@@ -212,6 +238,52 @@ k_linear_q8p_m1_coop_sm80(const __half* __restrict__ A, const int8_t* __restrict
       reinterpret_cast<float*>(C_void)[n] = tot;
     } else {
       reinterpret_cast<__half*>(C_void)[n] = __float2half(tot);
+    }
+  }
+}
+
+// 2-row/warp M=1 Q8P_BLK32 GEMV for large-N projections (N >= 2048):
+// Shares activation loads (a0, a1) across 2 weight rows and doubles GDDR6X memory-level parallelism.
+template <int WARPS, bool OUT_F32>
+__global__ void __launch_bounds__(WARPS * 32, 6)
+k_linear_q8p_m1_2row_sm80(const __half* __restrict__ A, const int8_t* __restrict__ W,
+                          const __half* __restrict__ S, void* __restrict__ C_void,
+                          int N, int K) {
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int n0 = (static_cast<int>(blockIdx.x) * WARPS + wid) * 2;
+  if (n0 >= N) return;
+  const int n1 = (n0 + 1 < N) ? (n0 + 1) : n0;
+
+  const int k_blks = K >> 5;
+  const int k16_cnt = K >> 4;
+  const uint4* w16_0 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(n0) * K);
+  const uint4* w16_1 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(n1) * K);
+  const uint4* a8 = reinterpret_cast<const uint4*>(A);
+  const __half* srow0 = S + static_cast<size_t>(n0) * k_blks;
+  const __half* srow1 = S + static_cast<size_t>(n1) * k_blks;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (int c16 = lane; c16 < k16_cnt; c16 += 32) {
+    const uint4 wv0 = __ldg(w16_0 + c16);
+    const uint4 wv1 = __ldg(w16_1 + c16);
+    const uint4 a0 = __ldg(a8 + c16 * 2 + 0);
+    const uint4 a1 = __ldg(a8 + c16 * 2 + 1);
+    const float sc0 = __half2float(__ldg(srow0 + (c16 >> 1)));
+    const float sc1 = __half2float(__ldg(srow1 + (c16 >> 1)));
+    acc0 = fmaf(dot_s8x16_f16x16_div256_f32(wv0, a0, a1), sc0, acc0);
+    acc1 = fmaf(dot_s8x16_f16x16_div256_f32(wv1, a0, a1), sc1, acc1);
+  }
+  acc0 = warp_sum_v(acc0) * 256.0f;
+  acc1 = warp_sum_v(acc1) * 256.0f;
+  if (lane == 0) {
+    if constexpr (OUT_F32) {
+      reinterpret_cast<float*>(C_void)[n0] = acc0;
+      if (n0 + 1 < N) reinterpret_cast<float*>(C_void)[n0 + 1] = acc1;
+    } else {
+      reinterpret_cast<__half*>(C_void)[n0] = __float2half(acc0);
+      if (n0 + 1 < N) reinterpret_cast<__half*>(C_void)[n0 + 1] = __float2half(acc1);
     }
   }
 }
@@ -528,7 +600,7 @@ k_linear_q8p_tc_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
 // Wave D.1: Zero-Atomic Intra-CTA Split-K Volta HMMA.884 Q8P Linear for small-N (N <= 1536, 2 <= M <= 8)
 // Eliminates 1-warp/CTA occupancy starvation on wkv (N=512, 8x warps/SM) and wq_a/idx_wqb (N<=1280, 4x warps/SM).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
-__device__ __forceinline__ void q8p_hmma_chunk_m8(float (&cs)[8], uint32_t wa, uint32_t wb,
+[[maybe_unused]] __device__ __forceinline__ void q8p_hmma_chunk_m8(float (&cs)[8], uint32_t wa, uint32_t wb,
                                                   const uint4* a16, int kb, int c, bool valid) {
   uint32_t a0, a1, a2, a3;
   vx::kern::vtq_k::s8x4_to_half2x2(static_cast<int32_t>(wa), a0, a1);
@@ -1084,6 +1156,16 @@ static bool try_cublas_linear_q8p(const __half* A, const int8_t* W, const __half
   const int k_blks = K >> 5;
   const dim3 blk(32, 4);
   const unsigned grd_y = static_cast<unsigned>(((K >> 4) + 31) / 32);
+  const size_t tile_bytes = static_cast<size_t>(std::min(max_n_tile, N)) * static_cast<size_t>(K) * sizeof(__half);
+#if defined(CX_ARCH_PACK_ADA)
+  const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
+  const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+  vx::arch::ada::AdaL2PersistGuard l2_guard(
+      stream, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+      (ada_tel.cc() >= 89) ? static_cast<void*>(lease.slot->w_f16) : nullptr, tile_bytes);
+#else
+  (void)tile_bytes;
+#endif
   for (int n0 = 0; n0 < N; n0 += max_n_tile) {
     const int nc = std::min(max_n_tile, N - n0);
     const dim3 grd(static_cast<unsigned>((nc + 3) / 4), grd_y);
@@ -1166,12 +1248,17 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
       return;
     }
   }
+  const int cc_q8 = ds41_vtq_cached_cc_packed();
+  const int cc_maj_q8 = cc_q8 / 10;
   if (M == 1) {
-    if (ds41_vtq_is_ampere_plus() && K >= 1024 && N <= 2048) {
+    if (cc_maj_q8 >= 8 && K >= 1024 && N <= 2048) {
       k_linear_q8p_m1_coop_sm80<1, 4, OUT_F32><<<N, 128, 0, stream>>>(A, W, S, C, N, K);
-    } else if (ds41_vtq_is_ampere_plus() && K >= 1024 && N <= 20480) {
+    } else if (cc_q8 == 80 && K >= 1024 && N <= 20480) {
       const int grd = (N + 1) / 2;
       k_linear_q8p_m1_coop_sm80<2, 2, OUT_F32><<<grd, 128, 0, stream>>>(A, W, S, C, N, K);
+    } else if (cc_maj_q8 >= 8 && N >= 2048) {
+      const int grd = (N + 7) / 8;
+      k_linear_q8p_m1_2row_sm80<4, OUT_F32><<<grd, 128, 0, stream>>>(A, W, S, C, N, K);
     } else if (N <= 1024) {
       const int grd = (N + 1) / 2;
       k_linear_q8p_m1_sm70<2, OUT_F32><<<grd, 64, 0, stream>>>(A, W, S, C, N, K);
@@ -2016,7 +2103,7 @@ k_fused_gate_up_swiglu_q8p_tc_sm70(const __half* __restrict__ A,
 
 // Wave D.1: Zero-Atomic Intra-CTA Split-K Fused Gate+Up+SwiGLU Q8P HMMA.884 (sh_w1+sh_w3 N=576: 72 -> 576 warps = 8x!)
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
-__device__ __forceinline__ void q8p_hmma_pair_m8(float (&csg)[8], float (&csu)[8],
+[[maybe_unused]] __device__ __forceinline__ void q8p_hmma_pair_m8(float (&csg)[8], float (&csu)[8],
                                                  uint32_t wga, uint32_t wgb,
                                                  uint32_t wua, uint32_t wub,
                                                  const uint4* a16, int kb, int c, bool valid) {
@@ -5178,6 +5265,7 @@ k_dequant_vtq_qp_to_f16(const uint8_t* __restrict__ w_qp, __half* __restrict__ d
   using namespace vx::kern::vtq_k;
   constexpr int TB = Traits<VTYPE>::kTileBytes;
 
+  __shared__ uint2 s_tile[8][8][33];  // 16.5 KB/CTA, zero bank conflict padded stride
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int warp_global = static_cast<int>(blockIdx.x) * 8 + wid;
   const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -5186,7 +5274,7 @@ k_dequant_vtq_qp_to_f16(const uint8_t* __restrict__ w_qp, __half* __restrict__ d
 
   const int mt = warp_global / nb_128;
   const int b = warp_global - mt * nb_128;
-  const int lr = lane_row(lane);
+  const int r_in8 = lane_row(lane);
   const int q = lane_quadpair(lane);
 
   DirectRegBook<VTYPE> rbook{};
@@ -5196,49 +5284,30 @@ k_dequant_vtq_qp_to_f16(const uint8_t* __restrict__ w_qp, __half* __restrict__ d
   direct_decode_reg<VTYPE>(w_qp + static_cast<size_t>(warp_global) * TB, lane, rbook, d_cur, mw);
 
   const __half2 d_h2 = __float2half2_rn(d_cur * 8.0f);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  // Coalesced SMEM transpose (16 KiB/block, 8 warps * 8 rows * 32 uint2):
-  // Converts 8-row strided uint2 writes into 100% 128B-aligned coalesced uint4 row stores!
-  __shared__ uint2 s_tile[8][8][32];
-  uint2* sw = &s_tile[wid][lr][q * 8];
+  uint2* sm = &s_tile[wid][r_in8][q * 8];
 #pragma unroll
   for (int z = 0; z < 8; ++z) {
     uint32_t a0_u, a1_u;
     bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
     const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
     const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
-    sw[z] = make_uint2(*reinterpret_cast<const uint32_t*>(&ha0),
+    sm[z] = make_uint2(*reinterpret_cast<const uint32_t*>(&ha0),
                        *reinterpret_cast<const uint32_t*>(&ha1));
   }
   __syncwarp();
-  const int sub_row = lane >> 4;   // 0 or 1
-  const int col16 = lane & 15;     // 0..15 (16 x uint4 = 256B = 128 halfs per row!)
-  const size_t row_stride_u4 = static_cast<size_t>(nb_128) * 16ULL;
-  uint4* dst_base_u4 = reinterpret_cast<uint4*>(dst_f16) +
-                       (static_cast<size_t>(mt * 8 + sub_row) * static_cast<size_t>(nb_128) + static_cast<size_t>(b)) * 16ULL +
-                       static_cast<size_t>(col16);
+
+  // 100%-coalesced 16-lane STG.128 (256B contiguous per row -> 16x fewer L2/DRAM write transactions!)
+  uint4* dst_u4 = reinterpret_cast<uint4*>(dst_f16);
+  const int r_loc = lane >> 4;   // 0..1
+  const int c16 = lane & 15;     // 0..15 (16 uint4s = 128 halfs)
 #pragma unroll
-  for (int rp = 0; rp < 4; ++rp) {
-    const int rr = rp * 2 + sub_row;
-    const uint2 v0 = s_tile[wid][rr][col16 * 2 + 0];
-    const uint2 v1 = s_tile[wid][rr][col16 * 2 + 1];
-    dst_base_u4[static_cast<size_t>(rp * 2) * row_stride_u4] = make_uint4(v0.x, v0.y, v1.x, v1.y);
+  for (int r2 = 0; r2 < 8; r2 += 2) {
+    const int rr = r2 + r_loc;
+    const uint2 lo = s_tile[wid][rr][c16 * 2 + 0];
+    const uint2 hi = s_tile[wid][rr][c16 * 2 + 1];
+    dst_u4[(static_cast<size_t>(mt * 8 + rr) * static_cast<size_t>(nb_128) + static_cast<size_t>(b)) * 16ULL + c16] =
+        make_uint4(lo.x, lo.y, hi.x, hi.y);
   }
-#else
-  const int row = mt * 8 + lr;
-  uint2* dst_u2 = reinterpret_cast<uint2*>(dst_f16) +
-                  (static_cast<size_t>(row) * static_cast<size_t>(nb_128) + static_cast<size_t>(b)) * 32ULL +
-                  static_cast<size_t>(q) * 8ULL;
-#pragma unroll
-  for (int z = 0; z < 8; ++z) {
-    uint32_t a0_u, a1_u;
-    bytes4_to_half2x2_0x6000(mw[z], a0_u, a1_u);
-    const __half2 ha0 = __hmul2(*reinterpret_cast<const __half2*>(&a0_u), d_h2);
-    const __half2 ha1 = __hmul2(*reinterpret_cast<const __half2*>(&a1_u), d_h2);
-    dst_u2[z] = make_uint2(*reinterpret_cast<const uint32_t*>(&ha0),
-                           *reinterpret_cast<const uint32_t*>(&ha1));
-  }
-#endif
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -5323,6 +5392,15 @@ static VtqCublasStatus try_vtq_cublas_single(DevVtqScratch& scr,
   const float alpha = 0.125f;
   const float beta = 0.0f;
   const int tok_cap = scr.cublas_tok_cap;
+
+#if defined(CX_ARCH_PACK_ADA)
+  const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
+  const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+  const size_t w_f16_bytes = lease.slot->w_f16_elems * sizeof(__half);
+  vx::arch::ada::AdaL2PersistGuard l2_wf16(
+      stream, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+      (ada_tel.cc() >= 89) ? static_cast<void*>(lease.slot->w_f16) : nullptr, w_f16_bytes);
+#endif
 
   for (int c0 = 0; c0 < n_tok; c0 += tok_cap) {
     const int nc = std::min(tok_cap, n_tok - c0);
@@ -5724,9 +5802,29 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
   const size_t off_w2_0 = 2 * sz_w1_0;
   const size_t off_w2_1 = 2 * sz_w1_1;
 
+  static std::atomic<int> cached_sm_cnt[16] = {};
+  int dev_p = 0;
+  int sm_cnt = 80;
+  if (cudaGetDevice(&dev_p) == cudaSuccess && dev_p >= 0 && dev_p < 16) {
+    int v = cached_sm_cnt[dev_p].load(std::memory_order_relaxed);
+    if (v <= 0) {
+      int attr = 80;
+      if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev_p) == cudaSuccess && attr > 0) {
+        v = attr;
+      } else {
+        v = 80;
+      }
+      cached_sm_cnt[dev_p].store(v, std::memory_order_relaxed);
+    }
+    sm_cnt = v;
+  }
+  const int cap_small = std::max(480, sm_cnt * 6);
+  const int cap_large = std::max(320, sm_cnt * 4);
   const bool use_direct = (det_y_slots_dev != nullptr && tok_slots_dev != nullptr && slot_mask_dev != nullptr);
   if (B == 1 && !use_direct) {
-    const unsigned g_m1_gu = static_cast<unsigned>(ds41_vtq_is_ampere_plus() ? std::min(864, total * (inter_dim >> 3)) : std::min(648, total * tiles_gu));
+    const unsigned g_m1_gu = static_cast<unsigned>(
+        ds41_vtq_is_ampere_plus() ? std::min(std::max(864, sm_cnt * 8), total * (inter_dim >> 3))
+                                  : std::min(cap_small, total * tiles_gu));
     k_moe_vtq_persist_m1_gu<VTYPE0, VTYPE1><<<g_m1_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
         scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
@@ -5734,24 +5832,25 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
     k_quantize_rows_to_vtq_act128_dev<float><<<qm_grd_m1, 128, 0, stream>>>(
         scratch_inter, moe_counts_dev + 2, nb_dn, scr.mid_vtq);
     if (nb_dn >= 4) {
-      const dim3 g_m1_dn(static_cast<unsigned>(std::min(324, total * tiles_dn)), 1u, 4u);
+      const dim3 g_m1_dn(static_cast<unsigned>(std::min(std::max(324, sm_cnt * 3), total * tiles_dn)), 1u, 4u);
       k_moe_vtq_persist_m1_down_sk4<VTYPE0, VTYPE1><<<g_m1_dn, 128, 0, stream>>>(
           scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
           y_accum, dim, inter_dim, off_w2_0, off_w2_1);
     } else {
-      const unsigned g_s_dn_m1 = static_cast<unsigned>(std::min(648, total * tiles_dn));
+      const unsigned g_s_dn_m1 = static_cast<unsigned>(std::min(cap_small, total * tiles_dn));
       k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, false><<<g_s_dn_m1, 128, 0, stream>>>(
           scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
           y_accum, dim, inter_dim, off_w2_0, off_w2_1);
     }
     return;
   }
-  const unsigned g_s_gu = static_cast<unsigned>(std::min(648, total * tiles_gu));
+
+  const unsigned g_s_gu = static_cast<unsigned>(std::min(cap_small, total * tiles_gu));
   k_moe_vtq_persist_small_gu<VTYPE0, VTYPE1><<<g_s_gu, 128, 0, stream>>>(
       scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
       scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
   if (B >= 3) {
-    const unsigned g_l_gu = static_cast<unsigned>(std::min(432, std::max(1, total / 3) * tiles_gu));
+    const unsigned g_l_gu = static_cast<unsigned>(std::min(cap_large, std::max(1, total / 3) * tiles_gu));
     k_moe_vtq_persist_large_gu<VTYPE0, VTYPE1><<<g_l_gu, 128, 0, stream>>>(
         scr.x_vtq, tok_ids, tok_weights, tasks_dev, task_tiers_dev, moe_counts_dev,
         scratch_inter, dim, inter_dim, swiglu_limit, sz_w1_0, sz_w1_1);
@@ -5761,13 +5860,13 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
   k_quantize_rows_to_vtq_act128_dev<float><<<qm_grd, 128, 0, stream>>>(
       scratch_inter, moe_counts_dev + 2, nb_dn, scr.mid_vtq);
 
-  const unsigned g_s_dn = static_cast<unsigned>(std::min(648, total * tiles_dn));
+  const unsigned g_s_dn = static_cast<unsigned>(std::min(cap_small, total * tiles_dn));
   if (use_direct) {
     k_moe_vtq_persist_small_down<VTYPE0, VTYPE1, true><<<g_s_dn, 128, 0, stream>>>(
         scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
         det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
     if (B >= 3) {
-      const unsigned g_l_dn = static_cast<unsigned>(std::min(432, std::max(1, total / 3) * tiles_dn));
+      const unsigned g_l_dn = static_cast<unsigned>(std::min(cap_large, std::max(1, total / 3) * tiles_dn));
       k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, true><<<g_l_dn, 128, 0, stream>>>(
           scr.mid_vtq, tok_slots_dev, tasks_dev, task_tiers_dev, moe_counts_dev,
           det_y_slots_dev, dim, inter_dim, off_w2_0, off_w2_1);
@@ -5778,7 +5877,7 @@ void dispatch_vtq_unified_pair(const DevVtqScratch& scr,
         scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
         y_accum, dim, inter_dim, off_w2_0, off_w2_1);
     if (B >= 3) {
-      const unsigned g_l_dn = static_cast<unsigned>(std::min(432, std::max(1, total / 3) * tiles_dn));
+      const unsigned g_l_dn = static_cast<unsigned>(std::min(cap_large, std::max(1, total / 3) * tiles_dn));
       k_moe_vtq_persist_large_down<VTYPE0, VTYPE1, false><<<g_l_dn, 128, 0, stream>>>(
           scr.mid_vtq, tok_ids, tasks_dev, task_tiers_dev, moe_counts_dev,
           y_accum, dim, inter_dim, off_w2_0, off_w2_1);
@@ -6064,8 +6163,15 @@ int vtq_cublas_min_nt() {
       const int x = std::atoi(e);
       return (x <= 0) ? 0 : x;
     }
-    // Extreme Squeeze Wave 1: Raised 24 -> 64 (paired with MAX_NTILES=8 / kMaxCells=64 fused batched HMMA)
-    // so M=2048 super-chunk prefill experts (avg nt=32, 95% in 10..63) stay fused with zero 103 MB HBM2 dequant!
+    // On Ada sm_89 (72 MiB L2 + 12 us SMEM-coalesced dequant -> cublasGemmEx), lowering the
+    // crossover to 16 routes medium prefill experts off scalar vtq_mma_m8n8k4 onto native Tensor Cores
+    // while keeping DSpark (seqlen <= 8) strictly on the batched decode path.
+    int dev = 0, cc_maj = 0, cc_min = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+      if (cc_maj == 8 && cc_min >= 9) return 16;
+    }
     return kDs41DefaultVtqCublasMinNt;
   }();
   return v;

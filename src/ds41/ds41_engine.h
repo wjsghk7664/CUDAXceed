@@ -1195,11 +1195,13 @@ class Ds41StagePipeline {
     __half* d_sub_local[2] = {nullptr, nullptr};
     float* d_y_accum_buf[2] = {nullptr, nullptr};
     uint2* d_ll8_buf = nullptr;  // Track 8 LL8 NVLink Direct-PUSH ring [kLl8Slots, 4, kMaxSpecWindow, kDim]
+    bool d_ll8_is_host = false;
     cudaEvent_t attn_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t attn_ar_done_ev[2] = {nullptr, nullptr};
     cudaEvent_t ffn_ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t ffn_ar_done_ev[2] = {nullptr, nullptr};
     float* y_cold_pin_tp = nullptr;
+    float* d_y_cold_mapped_tp = nullptr;
     float* y_cold_dev_tp[2] = {nullptr, nullptr};
     cudaEvent_t y_cold_h2d_ev = nullptr;
     bool y_cold_h2d_pending = false;
@@ -1668,6 +1670,7 @@ class Ds41StagePipeline {
   std::vector<uint8_t> layer_has_local_aux_;   // [n_layers]
   std::vector<uint8_t> layer_has_remote_aux_;  // [n_layers]
   bool pre_tpep_enabled_ = false;
+  bool pre_p2p_direct_ = false;
   bool tpep_enabled_ = false;
   bool term_is_tpep4_ = false;
   static constexpr int kLl8Slots = 4;
@@ -1688,6 +1691,15 @@ class Ds41StagePipeline {
   Ds41CollLaunchGate* h_pre_coll_gate_ = nullptr;
   uint64_t* d_pre_coll_gate_[2] = {nullptr, nullptr};
   uint32_t pre_coll_gate_gen_ = 0u;
+  void* h_pre_ll8_host_[2] = {nullptr, nullptr};
+  __half* h_pre_ar_f16_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  __half* d_pre_ar_f16_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  float* h_pre_ar_f32_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  float* d_pre_ar_f32_[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+  float* h_pre_ar_f32_sup_[2] = {nullptr, nullptr};
+  float* d_pre_ar_f32_sup_[2] = {nullptr, nullptr};
+  int pre_ar_f32_sup_cap_ = 0;
+  bool ensure_pre_ar_f32_sup(int need_rows, std::string* err);
   bool coll_launch_aborted_ = false;
   bool pipeline_poisoned_ = false;
   uint32_t ll8_flag_ = 0;

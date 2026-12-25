@@ -466,6 +466,9 @@ struct Vtq3FastPolicy {
         _mm_prefetch(reinterpret_cast<const char*>(nib_base + static_cast<size_t>(b + kPrefetchDist) * 64ULL),
                      _MM_HINT_T0);
       }
+      if (((b & 3) == 0) && (b + 4 < n_vtq)) {
+        _mm_prefetch(reinterpret_cast<const char*>(meta + b + 4), _MM_HINT_T0);
+      }
     }
   };
 
@@ -1310,6 +1313,7 @@ static inline void dot_vtq3_w2_q14_2rows_nt1(const uint8_t* row0, const uint8_t*
   const __m256i t01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s01));
   const __m256i t23 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s23));
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
 
   for (int b = 0; b < n_vtq; ++b) {
@@ -1330,15 +1334,15 @@ static inline void dot_vtq3_w2_q14_2rows_nt1(const uint8_t* row0, const uint8_t*
       const float sx = sx_arr[sb];
 
       const __m256i ws0 = _mm256_sign_epi8(qs0, qsgn);
-      const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), ones16);
+      const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), c128_16);
       const __m256i pl0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws0), ones16);
-      const __m256i p0 = _mm256_add_epi32(_mm256_slli_epi32(ph0, 7), pl0);
+      const __m256i p0 = _mm256_add_epi32(ph0, pl0);
       acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d0 * sx), acc0);
 
       const __m256i ws1 = _mm256_sign_epi8(qs1, qsgn);
-      const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), ones16);
+      const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), c128_16);
       const __m256i pl1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws1), ones16);
-      const __m256i p1 = _mm256_add_epi32(_mm256_slli_epi32(ph1, 7), pl1);
+      const __m256i p1 = _mm256_add_epi32(ph1, pl1);
       acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(d1 * sx), acc1);
     };
     do_st(std::integral_constant<int, 0>{});
@@ -1361,6 +1365,7 @@ static inline void dot_vtq3_w2_q14_2rows_nt(const uint8_t* row0, const uint8_t* 
   const __m256i t01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s01));
   const __m256i t23 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s23));
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 acc0[NT], acc1[NT];
   for (int t = 0; t < NT; ++t) {
     acc0[t] = _mm256_setzero_ps();
@@ -1386,15 +1391,15 @@ static inline void dot_vtq3_w2_q14_2rows_nt(const uint8_t* row0, const uint8_t* 
         const float sx = s_ptrs[t][sb];
 
         const __m256i ws0 = _mm256_sign_epi8(qs0, qsgn);
-        const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), ones16);
+        const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), c128_16);
         const __m256i pl0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws0), ones16);
-        const __m256i p0 = _mm256_add_epi32(_mm256_slli_epi32(ph0, 7), pl0);
+        const __m256i p0 = _mm256_add_epi32(ph0, pl0);
         acc0[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d0 * sx), acc0[t]);
 
         const __m256i ws1 = _mm256_sign_epi8(qs1, qsgn);
-        const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), ones16);
+        const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), c128_16);
         const __m256i pl1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws1), ones16);
-        const __m256i p1 = _mm256_add_epi32(_mm256_slli_epi32(ph1, 7), pl1);
+        const __m256i p1 = _mm256_add_epi32(ph1, pl1);
         acc1[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(d1 * sx), acc1[t]);
       }
     };
@@ -2221,6 +2226,9 @@ struct Vtq3FastPolicyVnni {
       if (b + kPrefetchDist < n_vtq) {
         _mm_prefetch(reinterpret_cast<const char*>(nib_base + static_cast<size_t>(b + kPrefetchDist) * 64ULL),
                      _MM_HINT_T0);
+      }
+      if (((b & 3) == 0) && (b + 4 < n_vtq)) {
+        _mm_prefetch(reinterpret_cast<const char*>(meta + b + 4), _MM_HINT_T0);
       }
     }
   };
@@ -4463,8 +4471,12 @@ class CpuMoePool {
     // NEVER oversubscribe the container quota and CFS-freeze during DeepSeek-V4.1 CPU cold MoE!
     const int cg_cores = linux_cgroup_cpu_quota_cores_ds41();
     if (cg_cores > 0 && cg_cores < def_t) {
-      const int slack = (cg_cores >= 8) ? 2 : ((cg_cores >= 4) ? 1 : 0);
+      const int slack = (cg_cores >= 32) ? std::max(10, cg_cores / 6)
+                                         : ((cg_cores >= 8) ? 2 : ((cg_cores >= 4) ? 1 : 0));
       def_t = std::max(1, cg_cores - slack);
+      if (nodes.size() > 1 && def_t > 2) {
+        def_t -= (def_t % static_cast<int>(nodes.size()));
+      }
     }
 #endif
     if (const char* env = std::getenv("VXDS_CPU_THREADS")) {
@@ -5552,6 +5564,11 @@ class CpuMoePool {
         int ms = std::atoi(env);
         return (ms > 0) ? static_cast<int64_t>(ms) * 1000000LL : 0LL;
       }
+#ifdef __linux__
+      if (linux_cgroup_cpu_quota_cores_ds41() > 0) {
+        return 2LL * 1000000LL;
+      }
+#endif
       return 25LL * 1000000LL;
     }();
     uint64_t my_gen = 0;
@@ -5668,57 +5685,79 @@ int cpu_moe_numa_node_id(int shard_idx) {
   return CpuMoePool::instance().numa_node_id(shard_idx);
 }
 
-void cpu_moe_pin_current_thread_to_numa(int numa_node_id) {
+bool cpu_moe_pin_current_thread_to_numa(int numa_node_id) {
 #ifdef __linux__
-  if (numa_node_id < 0) return;
-  auto nodes = detect_numa_nodes();
-  for (const auto& nd : nodes) {
-    if (nd.os_node_id == numa_node_id && !nd.phys_cpus.empty()) {
-      cpu_set_t cs;
-      CPU_ZERO(&cs);
-      for (int c : nd.phys_cpus) {
-        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &cs);
-      }
-      (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
-      return;
-    }
+  // Capture the process-wide container cpuset ONCE before any thread narrows its affinity!
+  static const std::pair<bool, cpu_set_t> kProcAllowed = []() {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    const bool ok = (sched_getaffinity(0, sizeof(cs), &cs) == 0);
+    return std::make_pair(ok, cs);
+  }();
+  if (numa_node_id < 0) {
+    // Negative node_id restores the initial process-wide affinity mask.
+    if (!kProcAllowed.first) return false;
+    cpu_set_t cs = kProcAllowed.second;
+    return pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) == 0;
   }
+  if (numa_node_id >= 64) return false;
+  const auto cpus = parse_cpu_list_file(
+      "/sys/devices/system/node/node" + std::to_string(numa_node_id) + "/cpulist");
+  if (cpus.empty()) return false;
+  cpu_set_t target;
+  CPU_ZERO(&target);
+  int count = 0;
+  for (int c : cpus) {
+    if (c < 0 || c >= CPU_SETSIZE) continue;
+    if (kProcAllowed.first && !CPU_ISSET(c, &kProcAllowed.second)) continue;
+    CPU_SET(c, &target);
+    ++count;
+  }
+  if (count <= 0) return false;
+  return pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0;
 #else
   (void)numa_node_id;
+  return false;
 #endif
 }
 
-void cpu_moe_memcpy_nt(void* dst, const void* src, size_t n) {
-  if (n == 0 || !dst || !src) return;
+void cpu_moe_memcpy_nt(void* dst_v, const void* src_v, size_t n) {
+  if (n == 0 || !dst_v || !src_v) return;
 #if VXDS_HAVE_AVX2
-  if (n >= 65536ULL) {
-    uint8_t* d = static_cast<uint8_t*>(dst);
-    const uint8_t* s = static_cast<const uint8_t*>(src);
-    const uintptr_t mis = reinterpret_cast<uintptr_t>(d) & 31ULL;
+  // Non-temporal AVX2 streaming copy for large (>= 256 KiB) pinned staging slabs:
+  // eliminates cache-line RFO reads on stage_host_ (~2x write BW) and prevents L2/L3 cache
+  // eviction of active CpuMoePool workers running concurrently during prefill!
+  if (n >= (256ULL << 10)) {
+    uint8_t* dst = static_cast<uint8_t*>(dst_v);
+    const uint8_t* src = static_cast<const uint8_t*>(src_v);
+    size_t i = 0;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+    const size_t mis = addr & 31ULL;
     if (mis != 0) {
       const size_t head = 32ULL - mis;
-      std::memcpy(d, s, head);
-      d += head;
-      s += head;
-      n -= head;
+      std::memcpy(dst, src, head);
+      i = head;
     }
-    const size_t vec_bytes = n & ~127ULL;
-    for (size_t i = 0; i < vec_bytes; i += 128ULL) {
-      __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 0));
-      __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 32));
-      __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 64));
-      __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i + 96));
-      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 0), v0);
-      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 32), v1);
-      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 64), v2);
-      _mm256_stream_si256(reinterpret_cast<__m256i*>(d + i + 96), v3);
+    for (; i + 128ULL <= n; i += 128ULL) {
+      const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 0));
+      const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+      const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
+      const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 0), v0);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
+    }
+    for (; i + 32ULL <= n; i += 32ULL) {
+      const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
     }
     _mm_sfence();
-    if (n > vec_bytes) std::memcpy(d + vec_bytes, s + vec_bytes, n - vec_bytes);
+    if (i < n) std::memcpy(dst + i, src + i, n - i);
     return;
   }
 #endif
-  std::memcpy(dst, src, n);
+  std::memcpy(dst_v, src_v, n);
 }
 
 #ifdef __linux__

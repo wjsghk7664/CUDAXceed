@@ -149,6 +149,10 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Blackwell sm_120a/121a 5th-gen MXFP4/NVFP4 & Full-Rate MXFP8 CED MoE specialized"};
       }
+      if (has_ada_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ada sm_89 native HMMA.16816 + 72 MiB L2 Persistence + Host-Mapped TP+EP-2 LL128 specialized"};
+      }
       if (has_volta) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Volta sm_70 native HMMA.884 Register-FP8/MXFP4 & Zero-Serial specialized"};
@@ -158,7 +162,7 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
                 "Ampere sm_80/86 native mma.m16n8k16/k32 IMMA + cp.async CSA2 + TP2 Graphs + 40MB L2 Persistence specialized"};
       }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Ampere sm_80/86 & Blackwell sm_120a/121a)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Ampere sm_80/86, Ada sm_89 & Blackwell sm_120a/121a)"};
 #endif
 
     case ModelFamily::HyV4Flash:

@@ -700,8 +700,9 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
                           RL.d_remote_z_out != nullptr && RL.h_cpu_z_in != nullptr;
   const bool has_cpu_pool =
       (cpu_moe_enabled && cpu_moe != nullptr && RL.d_cpu_z_out != nullptr && RL.h_cpu_z_in != nullptr);
-  const bool cpu_all_misses = has_cpu_pool && (R < kS3HybridMinR);
-  const bool cpu_hybrid_prefill = has_cpu_pool && (R >= kS3HybridMinR) && (prefill_cpu_pct > 0);
+  const int hyb_min_r = s3_hybrid_min_r();
+  const bool cpu_all_misses = has_cpu_pool && (R < hyb_min_r);
+  const bool cpu_hybrid_prefill = has_cpu_pool && (R >= hyb_min_r) && (prefill_cpu_pct > 0);
   if (!(has_remote || cpu_all_misses || cpu_hybrid_prefill)) return;
   if (!RL.route_stream || !RL.sc_ready || !RL.d_q8_x_route) return;
 
@@ -795,7 +796,7 @@ void Mistral5Engine::Impl::begin_sc_lookahead(int R, int layer_idx, int r_beg, i
   sc_la.all_ranks_routed = tp_route;
   sc_la.remote_2slice = false;
   sc_la.remote_z_f16_ok = false;
-  sc_la.allow_promo = dynamic_cache_enabled && (R < kS3HybridMinR);
+  sc_la.allow_promo = dynamic_cache_enabled && (R < kS3PromoMaxR);
   sc_la.layer_idx = layer_idx;
   sc_la.r_beg = r_beg;
   sc_la.r_end = r_end;
@@ -1096,7 +1097,7 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
     for (int r = r_beg; r < all_r_end; ++r) {
       sc_la.gpu_off_les[r] = std::move(rank_off_les[r]);
     }
-  } else if (R < kS3HybridMinR) {
+  } else if (R < s3_hybrid_min_r()) {
     for (int r = r_beg; r < all_r_end; ++r) {
       const MoeLayerWeights& m = ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(layer_idx)].moe;
       for (int le : rank_off_les[r]) {
@@ -1104,7 +1105,7 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
         const int b = s3_e_off[static_cast<size_t>(ge)];
         const int cnt = s3_e_cnt[static_cast<size_t>(ge)];
         const int ffe = m.exp_ff_loc(le);
-        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe, m.w_dn_neuron_major});
+        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe, m.w_dn_neuron_major, m.host_numa_node});
         st.expert_misses += 1;
         st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
       }
@@ -1136,14 +1137,16 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
     const int sw = r_end - r_beg;
     const double cpu_scale =
         std::clamp(static_cast<double>(cpu_moe ? cpu_moe->num_threads() : 0) / 60.0, 0.25, 1.0);
-    const int auto_base_pct = (sw <= 1) ? 74 : 60;
+    const bool dual_numa = (cpu_moe && cpu_moe->numa_nodes().size() >= 2);
+    const int auto_base_pct = (sw <= 1) ? 74 : (dual_numa ? 78 : ((R < 64) ? 72 : 60));
     const int eff_cpu_pct = prefill_cpu_pct_explicit
                                 ? prefill_cpu_pct
                                 : std::clamp(static_cast<int>(std::lround(auto_base_pct * cpu_scale)), 0, 100);
+    const double base_cells = std::max((sw <= 1) ? 10500.0 : 7500.0, static_cast<double>(R) * (dual_numa ? 32.0 : 12.0));
     const int eff_max_cells =
         prefill_cpu_max_cells_explicit
             ? prefill_cpu_max_cells
-            : std::max(1, static_cast<int>(std::lround(((sw <= 1) ? 10500.0 : 7500.0) * cpu_scale)));
+            : std::max(1, static_cast<int>(std::lround(base_cells * cpu_scale)));
     const int64_t target_cpu_blks = (tot_blks * eff_cpu_pct + 50) / 100;
     const int64_t max_blk_cells = static_cast<int64_t>(eff_max_cells) * 32LL;
     int n_cpu = 0;
@@ -1164,7 +1167,7 @@ void Mistral5Engine::Impl::kick_sc_lookahead_cpu_moe() {
       const auto& it = all_miss[static_cast<size_t>(i)];
       const MoeLayerWeights& m = ranks[static_cast<size_t>(it.r)].layers[static_cast<size_t>(layer_idx)].moe;
       const int b = s3_e_off[static_cast<size_t>(it.ge)];
-      s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff, m.w_dn_neuron_major});
+      s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff, m.w_dn_neuron_major, m.host_numa_node});
       st.expert_misses += 1;
       st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(it.le));
     }
@@ -2132,10 +2135,11 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
   }
   const bool has_cpu_pool =
       (cpu_moe_enabled && cpu_moe != nullptr && RL.d_cpu_z_out != nullptr && RL.h_cpu_z_in != nullptr);
-  const bool cpu_all_misses = has_cpu_pool && (det_reduce || R < kS3HybridMinR);
-  const bool cpu_hybrid_prefill = has_cpu_pool && !det_reduce && (R >= kS3HybridMinR) && (prefill_cpu_pct > 0);
+  const int hyb_min_r = s3_hybrid_min_r();
+  const bool cpu_all_misses = has_cpu_pool && (det_reduce || R < hyb_min_r);
+  const bool cpu_hybrid_prefill = has_cpu_pool && !det_reduce && (R >= hyb_min_r) && (prefill_cpu_pct > 0);
   const bool need_cpu_z_in = cpu_all_misses || cpu_hybrid_prefill || layer_has_remote;
-  const bool allow_promo = dynamic_cache_enabled && !det_reduce && (R < kS3HybridMinR);
+  const bool allow_promo = dynamic_cache_enabled && !det_reduce && (R < kS3PromoMaxR);
   const bool use_la = (!is_mtp && sc_la.active && sc_la.layer_idx == layer_idx);
   if (use_la && !sc_la.cpu_kicked) {
     kick_sc_lookahead_cpu_moe();
@@ -3687,7 +3691,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         const int b = s3_e_off[static_cast<size_t>(ge)];
         const int cnt = s3_e_cnt[static_cast<size_t>(ge)];
         const int ffe = m.exp_ff_loc(le);
-        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe, m.w_dn_neuron_major});
+        s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down, b, b + cnt, ffe, m.w_dn_neuron_major, m.host_numa_node});
         st.expert_misses += 1;
         st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
       }
@@ -3751,14 +3755,16 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
         const int sw = r_end - r_beg;
         const double cpu_scale =
             std::clamp(static_cast<double>(cpu_moe ? cpu_moe->num_threads() : 0) / 60.0, 0.25, 1.0);
-        const int auto_base_pct = (sw <= 1) ? 74 : 60;
+        const bool dual_numa = (cpu_moe && cpu_moe->numa_nodes().size() >= 2);
+        const int auto_base_pct = (sw <= 1) ? 74 : (dual_numa ? 78 : ((R < 64) ? 72 : 60));
         const int eff_cpu_pct = prefill_cpu_pct_explicit
                                     ? prefill_cpu_pct
                                     : std::clamp(static_cast<int>(std::lround(auto_base_pct * cpu_scale)), 0, 100);
+        const double base_cells = std::max((sw <= 1) ? 10500.0 : 7500.0, static_cast<double>(R) * (dual_numa ? 32.0 : 12.0));
         const int eff_max_cells =
             prefill_cpu_max_cells_explicit
                 ? prefill_cpu_max_cells
-                : std::max(1, static_cast<int>(std::lround(((sw <= 1) ? 10500.0 : 7500.0) * cpu_scale)));
+                : std::max(1, static_cast<int>(std::lround(base_cells * cpu_scale)));
         const int64_t target_cpu_blks = (tot_blks * eff_cpu_pct + 50) / 100;
         const int64_t max_blk_cells = static_cast<int64_t>(eff_max_cells) * 32LL;
         int n_cpu = 0;
@@ -3780,7 +3786,7 @@ void Mistral5Engine::Impl::run_latent_moe(int R, int layer_idx, bool is_mtp, int
           const RankCtx& Rk = ranks[static_cast<size_t>(it.r)];
           const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
           const int b = s3_e_off[static_cast<size_t>(it.ge)];
-          s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff, m.w_dn_neuron_major});
+          s3_cpu_tasks.push_back({m.host_up_raw(it.le), m.host_down_raw(it.le), m.vtype_up, m.vtype_down, b, b + it.cnt, it.ff, m.w_dn_neuron_major, m.host_numa_node});
           st.expert_misses += 1;
           st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(it.le));
         }

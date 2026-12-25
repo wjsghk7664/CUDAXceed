@@ -598,7 +598,8 @@ struct Ds41SuperBalExpertCost {
 //   With dual-socket PCIe concurrency weight (`0.60 * sum_r gpu_cold[r]` for TP4), the efficiency crossover lands
 //   squarely at `nt* ~ 20..28` (~24 for mixed VTQ_T2/T3 Opt265) while scaling cleanly across slabs & topologies.
 inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, int nt, bool has_vtq_fast,
-                                                         int cc_major = 7, int cpu_threads = 64) {
+                                                         int cc_major = 7, int cpu_threads = 64,
+                                                         int cc_minor = 0) {
   const double slab_scale = std::max(0.40, static_cast<double>(exp_slab_bytes) / 13824000.0);
   const double ntd = static_cast<double>(std::max(0, nt));
   double cpu_base = (has_vtq_fast ? 0.055 : 0.160) * slab_scale;
@@ -606,14 +607,15 @@ inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, 
   double gpu_h2d = 1.10 * slab_scale;
   double gpu_slope = 0.0020;
   if (cc_major >= 8) {
-    // Ampere/Ada PCIe Gen4 (~26 GB/s H2D + 312 TFLOPS TC) or Blackwell Gen5 (~56 GB/s H2D):
-    // Live-calibrated on 2x A100 SXM4 80GB (28-thread cgroup Vtq3Fast vs coalesced H2D+cuBLAS):
+    // Ampere/Ada PCIe Gen4 (~26 GB/s H2D + 312+ TFLOPS TC) or Blackwell Gen5 (~56 GB/s H2D):
+    // Live-calibrated on 2x A100 SXM4 80GB (28-thread cgroup Vtq3Fast) and 2x RTX 4090 (Ada 3T-NT):
     // scale CPU cost inversely when running under reduced cgroup/core quotas (<64 threads).
+    const bool is_ada = (cc_major == 8 && cc_minor >= 9);
     const double cpu_scale =
         (cpu_threads > 0 && cpu_threads < 64) ? std::min(3.2, 64.0 / static_cast<double>(cpu_threads)) : 1.0;
     cpu_base = (has_vtq_fast ? 0.080 : 0.190) * slab_scale * cpu_scale;
     cpu_slope = (has_vtq_fast ? 0.020 : 0.028) * cpu_scale;
-    gpu_h2d = ((cc_major >= 12) ? 0.30 : 0.46) * slab_scale;
+    gpu_h2d = ((cc_major >= 12) ? 0.30 : (is_ada ? 0.24 : 0.46)) * slab_scale;
     gpu_slope = (cc_major >= 12) ? 0.0008 : 0.0010;
   }
   return {cpu_base + cpu_slope * ntd, gpu_h2d + gpu_slope * ntd};

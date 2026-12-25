@@ -3234,12 +3234,60 @@ __device__ __forceinline__ void m5_vtq_nm_hmma_tile_pass(
     }
     __syncthreads();
 
-    // Phase 2: Native Turing HMMA.1688 (sm_75+) or Volta HMMA.884.col.col (sm_70)
+    // Phase 2: Tensor Core outer product over 32 K-neurons x 32 output cols x 8*NTILES tokens
+    //   sm_80+ (Ampere/Ada/Blackwell): mma.m16n8k16 (4 MMAs/tile)
+    //   sm_75  (Turing):               mma.m16n8k8  (8 MMAs/tile)
+    //   sm_70  (Volta):                HMMA.884.col.col
     {
       const int b_loc = warp >> 2;
       if (b_loc < nb_cta) {
         const int s_step = warp & 3;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        // Native sm_80+ mma.sync.aligned.m16n8k16: 2 halves of 16 output cols (qp_pair=0..1) x 2 K-steps (0,16) = 4 MMAs/tile!
+        const int g8 = lane >> 2;  // 0..7
+        const int tk = lane & 3;   // 0..3
+        const int col_step_base = b_loc * 128 + ((s_step >> 1) * 64) + ((s_step & 1) * 8);
+        const int c_qp0 = col_step_base + 0  + g8;  // qp=0 col
+        const int c_qp1 = col_step_base + 16 + g8;  // qp=1 col
+        const int c_qp2 = col_step_base + 32 + g8;  // qp=2 col
+        const int c_qp3 = col_step_base + 48 + g8;  // qp=3 col
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+          const int k0 = kh * 16 + tk * 2;
+          const __half2 a0_0 = __halves2half2(s_w[k0 + 0][c_qp0], s_w[k0 + 1][c_qp0]);
+          const __half2 a1_0 = __halves2half2(s_w[k0 + 0][c_qp1], s_w[k0 + 1][c_qp1]);
+          const __half2 a2_0 = __halves2half2(s_w[k0 + 8][c_qp0], s_w[k0 + 9][c_qp0]);
+          const __half2 a3_0 = __halves2half2(s_w[k0 + 8][c_qp1], s_w[k0 + 9][c_qp1]);
+          const __half2 a0_1 = __halves2half2(s_w[k0 + 0][c_qp2], s_w[k0 + 1][c_qp2]);
+          const __half2 a1_1 = __halves2half2(s_w[k0 + 0][c_qp3], s_w[k0 + 1][c_qp3]);
+          const __half2 a2_1 = __halves2half2(s_w[k0 + 8][c_qp2], s_w[k0 + 9][c_qp2]);
+          const __half2 a3_1 = __halves2half2(s_w[k0 + 8][c_qp3], s_w[k0 + 9][c_qp3]);
+#pragma unroll
+          for (int t = 0; t < NTILES; ++t) {
+            const int c_idx = min(t * 8 + g8, nc_blk - 1);
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_act[c_idx][k0]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_act[c_idx][k0 + 8]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[t][0]), "+f"(acc[t][1]), "+f"(acc[t][2]), "+f"(acc[t][3])
+                : "r"(*reinterpret_cast<const uint32_t*>(&a0_0)),
+                  "r"(*reinterpret_cast<const uint32_t*>(&a1_0)),
+                  "r"(*reinterpret_cast<const uint32_t*>(&a2_0)),
+                  "r"(*reinterpret_cast<const uint32_t*>(&a3_0)),
+                  "r"(b0), "r"(b1));
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[t][4]), "+f"(acc[t][5]), "+f"(acc[t][6]), "+f"(acc[t][7])
+                : "r"(*reinterpret_cast<const uint32_t*>(&a0_1)),
+                  "r"(*reinterpret_cast<const uint32_t*>(&a1_1)),
+                  "r"(*reinterpret_cast<const uint32_t*>(&a2_1)),
+                  "r"(*reinterpret_cast<const uint32_t*>(&a3_1)),
+                  "r"(b0), "r"(b1));
+          }
+        }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
         const int gid = lane >> 2;
         const int t4 = lane & 3;
         const int m_base = b_loc * 128 + ((s_step >> 1) * 64) + ((s_step & 1) * 8) + gid;

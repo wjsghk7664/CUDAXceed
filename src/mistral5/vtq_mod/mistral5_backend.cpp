@@ -1389,8 +1389,9 @@ class Mistral5GpuBackend final : public serve::Backend {
             } else if (cur_wb == 1 && !mtp_adapt_on && adaptive_mtp_active) {
               const auto it_ast = slot_adapt_mtp_.find(wave_slots[k]);
               const M5AdaptiveMtpState cur_ast = (it_ast != slot_adapt_mtp_.end()) ? it_ast->second : M5AdaptiveMtpState{};
+              const bool offload_heavy = (eng_->info().expert_residency < 0.50);
               d = m5_adaptive_mtp_choose_depth(cur_ast, item_d[k], eng_->info().mtp_max_adaptive_depth,
-                                               true, static_cast<int>(cur_wb), eng_->info().mtp_depth);
+                                               true, static_cast<int>(cur_wb), eng_->info().mtp_depth, offload_heavy);
             } else {
               const int multi_cap = (cur_wb > 1 || !mtp_adapt_on)
                                         ? std::min(3, eng_->info().mtp_depth)
@@ -2328,15 +2329,17 @@ class Mistral5GpuBackend final : public serve::Backend {
               M5AdaptiveMtpState& ast = slot_adapt_mtp_[wave_slots[k]];
               if (used_suffix_jump[k]) {
                 ast.suffix_cooldown = (pc.n_acc_total <= 2) ? 2 : 0;
+                const bool offload_heavy = (eng_->info().expert_residency < 0.50);
                 if (adaptive_mtp_active && pc.n_acc_total > 2) {
                   m5_adaptive_mtp_update(ast, pc.d_used, pc.n_acc_total,
-                                         eng_->info().mtp_depth, eng_->info().mtp_max_adaptive_depth);
+                                         eng_->info().mtp_depth, eng_->info().mtp_max_adaptive_depth, offload_heavy);
                 }
               } else {
+                const bool offload_heavy = (eng_->info().expert_residency < 0.50);
                 if (ast.suffix_cooldown > 0) --ast.suffix_cooldown;
                 if (adaptive_mtp_active && forced_jumps[k].empty() && !d2_done[k]) {
                   m5_adaptive_mtp_update(ast, pc.d_used, pc.n_acc_total,
-                                         eng_->info().mtp_depth, eng_->info().mtp_max_adaptive_depth);
+                                         eng_->info().mtp_depth, eng_->info().mtp_max_adaptive_depth, offload_heavy);
                 }
               }
             }
@@ -2929,7 +2932,8 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
                                 ? std::min(max_tot, run_mtp_max_d)
                                 : (run_adaptive_mtp_on
                                        ? m5_adaptive_mtp_choose_depth(run_adapt_st, max_tot, eng_max_d, true, 1,
-                                                                      eng.info().mtp_depth)
+                                                                      eng.info().mtp_depth,
+                                                                      eng.info().expert_residency < 0.50)
                                        : std::min(max_tot, std::min(3, eng.info().mtp_depth)));
         const int32_t eos_tok = (stop_ids && !stop_ids->empty()) ? (*stop_ids)[0] : -1;
         chain.reserve(static_cast<size_t>(max_tot + 1));
@@ -3044,15 +3048,17 @@ DecodeSeqResult run_decode_sequence(Mistral5Engine& eng,
         const int n_acc_t = 1 + n_acc_drafts;
         if (run_adapt_st.suffix_cooldown < 0) {
           run_adapt_st.suffix_cooldown = (n_acc_t <= 2) ? 2 : 0;
+          const bool offload_heavy = (eng.info().expert_residency < 0.50);
           if (run_adaptive_mtp_on && n_acc_t > 2) {
             m5_adaptive_mtp_update(run_adapt_st, d, n_acc_t,
-                                   eng.info().mtp_depth, eng.info().mtp_max_adaptive_depth);
+                                   eng.info().mtp_depth, eng.info().mtp_max_adaptive_depth, offload_heavy);
           }
         } else {
+          const bool offload_heavy = (eng.info().expert_residency < 0.50);
           if (run_adapt_st.suffix_cooldown > 0) --run_adapt_st.suffix_cooldown;
           if (run_adaptive_mtp_on) {
             m5_adaptive_mtp_update(run_adapt_st, d, n_acc_t,
-                                   eng.info().mtp_depth, eng.info().mtp_max_adaptive_depth);
+                                   eng.info().mtp_depth, eng.info().mtp_max_adaptive_depth, offload_heavy);
           }
         }
       }

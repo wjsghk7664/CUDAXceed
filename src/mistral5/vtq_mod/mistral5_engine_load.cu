@@ -867,9 +867,8 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         cfg.prefill_chunk, pc_env, cfg.exact_mode, pp_hybrid, has_remote_aux_cfg,
         n_nv_probe, n_aux_probe, min_nv_free, min_aux_free, est_nv_slack);
     cfg.prefill_chunk = pc_dec.chunk;
-    // Cycle 3 Offload Prefill Chunk Upgrade: when offloading large MoEs (est_nv_slack == 0) onto
-    // >= 20 GiB GPUs (e.g., 2x RTX 6000 24GB running 422B), chunk=2048 cuts PCIe expert streaming
-    // passes 4x (512 -> 2048) with < 350 MiB extra activation workspace!
+    // Offloading >= 20 GiB GPUs (e.g., 2x RTX 6000 / 4090 / 3090 / 5090 / A100 running 422B VTQ) stream ~100 GB
+    // of cold experts per prefill chunk; upgrading 512 -> 2048 cuts cold-expert PCIe+CPU sweeps 4.0x for ~2% VRAM cost!
     if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
         cfg.prefill_chunk == 512 && est_nv_slack == 0ULL && min_nv_free >= (20ULL << 30)) {
       cfg.prefill_chunk = 2048;
@@ -1040,6 +1039,9 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     Rk.emb_inflight = false;
     VX_CK(cudaEventCreateWithFlags(&Rk.warmup_h2d_done, cudaEventDisableTiming));
     VX_CK(cudaEventCreateWithFlags(&Rk.host_ar_h2d_done, cudaEventDisableTiming));
+    for (int ci = 0; ci < 8; ++ci) {
+      VX_CK(cudaEventCreateWithFlags(&Rk.host_ar_ch_d2h[ci], cudaEventDisableTiming));
+    }
     VX_CK(cudaEventCreateWithFlags(&Rk.pp_s1_mtp_done, cudaEventDisableTiming));
     VX_CK(cudaEventCreateWithFlags(&Rk.ep_in_done, cudaEventDisableTiming));
     VX_CK(cudaEventCreateWithFlags(&Rk.ep_out_done, cudaEventDisableTiming));
@@ -2707,6 +2709,9 @@ void Mistral5Engine::Impl::destroy_rank(RankCtx& Rk) {
   if (Rk.emb_done) { cudaEventDestroy(Rk.emb_done); Rk.emb_done = nullptr; }
   if (Rk.warmup_h2d_done) { cudaEventDestroy(Rk.warmup_h2d_done); Rk.warmup_h2d_done = nullptr; }
   if (Rk.host_ar_h2d_done) { cudaEventDestroy(Rk.host_ar_h2d_done); Rk.host_ar_h2d_done = nullptr; }
+  for (int ci = 0; ci < 8; ++ci) {
+    if (Rk.host_ar_ch_d2h[ci]) { cudaEventDestroy(Rk.host_ar_ch_d2h[ci]); Rk.host_ar_ch_d2h[ci] = nullptr; }
+  }
   if (Rk.shared_start) { cudaEventDestroy(Rk.shared_start); Rk.shared_start = nullptr; }
   if (Rk.shared_done) { cudaEventDestroy(Rk.shared_done); Rk.shared_done = nullptr; }
   if (Rk.stream) { cudaStreamDestroy(Rk.stream); Rk.stream = nullptr; }
@@ -3858,7 +3863,8 @@ void Mistral5Engine::Impl::swizzle_experts_list_parallel(const gguf::ModelFiles&
 
 
 void Mistral5Engine::Impl::copy_experts_raw_parallel(const gguf::ModelFiles& src_mf, const std::string& pfx,
-                               const MoeLayerWeights& m, uint8_t* dst_up, uint8_t* dst_down) {
+                               const MoeLayerWeights& m, uint8_t* dst_up, uint8_t* dst_down,
+                               int target_numa_node) {
   if (m.E_l <= 0) return;
   const auto* tu = find_role(src_mf, pfx, "ffn_up_exps");
   const auto* td = find_role(src_mf, pfx, "ffn_down_exps");
@@ -3868,6 +3874,7 @@ void Mistral5Engine::Impl::copy_experts_raw_parallel(const gguf::ModelFiles& src
   const uint8_t* src_dn = src_mf.tensor_data(*td) + d_base;
   const int nt = std::min(load_threads, m.E_l);
   auto worker = [&](int tid, int n) {
+    M5ScopedNumaPin numa_pin(target_numa_node);
     const int e_beg = (tid * m.E_l) / n;
     const int e_end = ((tid + 1) * m.E_l) / n;
     if (e_beg >= e_end) return;
@@ -4136,10 +4143,15 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
         }
         m.h_up_raw_bytes = static_cast<size_t>(m.E_l) * m.up_exp_bytes;
         m.h_down_raw_bytes = static_cast<size_t>(m.E_l) * m.down_exp_bytes;
-        m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, numa_nodes);
-        m.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_down_raw_bytes, numa_nodes);
+        const int tgt_nd = numa_nodes.empty()
+                               ? -1
+                               : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
+        m.host_numa_node = static_cast<int8_t>(tgt_nd);
+        const std::vector<int> bind_nds = (tgt_nd >= 0) ? std::vector<int>{tgt_nd} : numa_nodes;
+        m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, bind_nds);
+        m.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_down_raw_bytes, bind_nds);
         copy_experts_raw_parallel(*refs[static_cast<size_t>(i)].src_mf, refs[static_cast<size_t>(i)].pfx,
-                                  m, m.h_up_raw, m.h_down_raw);
+                                  m, m.h_up_raw, m.h_down_raw, tgt_nd);
       }
     }
     return;
@@ -4417,9 +4429,14 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
     m.h_up_raw_bytes = static_cast<size_t>(m.h_up_off[static_cast<size_t>(m.E_l)]);
     m.h_down_raw_bytes = static_cast<size_t>(m.h_dn_off[static_cast<size_t>(m.E_l)]);
     if (m.h_up_raw_bytes > 0 && m.h_down_raw_bytes > 0) {
-      m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, numa_nodes);
-      m.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_down_raw_bytes, numa_nodes);
-      copy_experts_raw_parallel(*rf.src_mf, rf.pfx, m, m.h_up_raw, m.h_down_raw);
+      const int tgt_nd = numa_nodes.empty()
+                             ? -1
+                             : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
+      m.host_numa_node = static_cast<int8_t>(tgt_nd);
+      const std::vector<int> bind_nds = (tgt_nd >= 0) ? std::vector<int>{tgt_nd} : numa_nodes;
+      m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, bind_nds);
+      m.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_down_raw_bytes, bind_nds);
+      copy_experts_raw_parallel(*rf.src_mf, rf.pfx, m, m.h_up_raw, m.h_down_raw, tgt_nd);
     }
   }
 }
@@ -5155,9 +5172,14 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
         m.h_up_raw_bytes = static_cast<size_t>(m.h_up_off[static_cast<size_t>(m.E_l)]);
         m.h_down_raw_bytes = static_cast<size_t>(m.h_dn_off[static_cast<size_t>(m.E_l)]);
         if (m.h_up_raw_bytes > 0 && m.h_down_raw_bytes > 0) {
-          m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, numa_nodes);
-          m.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_down_raw_bytes, numa_nodes);
-          copy_experts_raw_parallel(*mf, pfx, m, m.h_up_raw, m.h_down_raw);
+          const int tgt_nd = numa_nodes.empty()
+                                 ? -1
+                                 : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
+          m.host_numa_node = static_cast<int8_t>(tgt_nd);
+          const std::vector<int> bind_nds = (tgt_nd >= 0) ? std::vector<int>{tgt_nd} : numa_nodes;
+          m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, bind_nds);
+          m.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_down_raw_bytes, bind_nds);
+          copy_experts_raw_parallel(*mf, pfx, m, m.h_up_raw, m.h_down_raw, tgt_nd);
         }
       }
       m.n_res = static_cast<int>(st_les.size()) + dyn_slots_tot;
@@ -5188,9 +5210,14 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
       mm.h_up_raw_bytes = static_cast<size_t>(mm.h_up_off[static_cast<size_t>(mm.E_l)]);
       mm.h_down_raw_bytes = static_cast<size_t>(mm.h_dn_off[static_cast<size_t>(mm.E_l)]);
       if (mm.h_up_raw_bytes > 0 && mm.h_down_raw_bytes > 0) {
-        mm.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(mm.h_up_raw_bytes, numa_nodes);
-        mm.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(mm.h_down_raw_bytes, numa_nodes);
-        copy_experts_raw_parallel(*mtp_mf, "mtp.blk.0.", mm, mm.h_up_raw, mm.h_down_raw);
+        const int tgt_nd = numa_nodes.empty()
+                               ? -1
+                               : numa_nodes[static_cast<size_t>((mm.E_l > 0) ? (mm.e0 / mm.E_l) : 0) % numa_nodes.size()];
+        mm.host_numa_node = static_cast<int8_t>(tgt_nd);
+        const std::vector<int> bind_nds = (tgt_nd >= 0) ? std::vector<int>{tgt_nd} : numa_nodes;
+        mm.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(mm.h_up_raw_bytes, bind_nds);
+        mm.h_down_raw = M5CpuMoePool::alloc_numa_interleaved(mm.h_down_raw_bytes, bind_nds);
+        copy_experts_raw_parallel(*mtp_mf, "mtp.blk.0.", mm, mm.h_up_raw, mm.h_down_raw, tgt_nd);
       }
     }
   }

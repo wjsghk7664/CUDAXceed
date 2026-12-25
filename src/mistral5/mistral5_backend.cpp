@@ -2447,10 +2447,10 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
     probe::probe_gpus(pr, po);
     for (const auto& g : pr.gpus) {
       if (g.index == devs[0] && g.error.empty()) {
-        // Route Volta sm_70, Turing sm_75, Ampere sm_80/86, and Ada sm_89 VTQ GGUFs (without Pixtral vision)
-        // to the dedicated vtq_mod engine (HMMA.884 / m16n8k8 / m16n8k16).
+        // Route all non-Blackwell (Volta sm_70 / Turing sm_75 / Ampere sm_80/86 / Ada sm_89, cc_major < 12) VTQ GGUFs
+        // (without Pixtral vision) to vtq_mod, which natively supports ragged & uniform VTQ 1.0 + sm_70/75/80+ MMA kernels.
         // Keep Blackwell sm_12x VTQ models on primary vx::mistral5 so bw_mistral5_sm120 executes.
-        if (((g.cc_major == 7 && (g.cc_minor == 0 || g.cc_minor == 5)) || g.cc_major == 8) && !vision::has_vision_tensors(mf)) return true;
+        if (g.cc_major < 12 && !vision::has_vision_tensors(mf)) return true;
         break;
       }
     }

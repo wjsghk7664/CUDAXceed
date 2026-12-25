@@ -911,6 +911,74 @@ void Mistral5Engine::Impl::allreduce_ar_buf(int64_t n_elems, bool force_f32, int
   }
 
   if (!use_f32) {
+    bool can_pipe = (n_elems >= 262144);
+    for (int r = r_beg; can_pipe && r < r_end; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      if (!Rk.d_ar_f16[1] || !Rk.copy_stream || !Rk.host_ar_ch_d2h[0]) can_pipe = false;
+    }
+    if (can_pipe) {
+      // 8-Chunk Full-Duplex Pipelined DMA Prefill AllReduce:
+      // D2H chunk c+1 on copy_stream overlaps with L3-hot CPU AVX2+F16C reduction of chunk c & H2D chunk c on stream!
+      constexpr int kChunks = 8;
+      uint16_t* bufs16[kMaxWorld] = {};
+      const int64_t ch_step = ((n_elems + kChunks - 1) / kChunks + 255) & ~255LL;
+      int n_ch = 0;
+      for (int c = 0; c < kChunks; ++c) {
+        if (static_cast<int64_t>(c) * ch_step < n_elems) ++n_ch;
+      }
+      for (int r = r_beg; r < r_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        kern::launch_m5_f32_to_f16(Rk.d_ar_buf, Rk.d_ar_f16[0], n_elems, Rk.stream);
+        VX_CK(cudaEventRecord(Rk.ar_ready[0], Rk.stream));
+        VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.ar_ready[0], 0));
+        bufs16[Rk.s_rank] = reinterpret_cast<uint16_t*>(Rk.h_ar_buf);
+        for (int c = 0; c < n_ch; ++c) {
+          const int64_t off = static_cast<int64_t>(c) * ch_step;
+          const int64_t cnt = std::min(ch_step, n_elems - off);
+          VX_CK(cudaMemcpyAsync(bufs16[Rk.s_rank] + off, Rk.d_ar_f16[0] + off,
+                                static_cast<size_t>(cnt) * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, Rk.copy_stream));
+          VX_CK(cudaEventRecord(Rk.host_ar_ch_d2h[c], Rk.copy_stream));
+        }
+      }
+      const auto hs_t0 = (!pp_multi && vx_profile_on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      for (int c = 0; c < n_ch; ++c) {
+        const int64_t off = static_cast<int64_t>(c) * ch_step;
+        const int64_t cnt = std::min(ch_step, n_elems - off);
+        for (int r = r_beg; r < r_end; ++r) {
+          VX_CK(cudaSetDevice(ranks[static_cast<size_t>(r)].dev));
+          VX_CK(cudaEventSynchronize(ranks[static_cast<size_t>(r)].host_ar_ch_d2h[c]));
+        }
+        uint16_t* c_ptrs[kMaxWorld] = {};
+        for (int sr = 0; sr < sw; ++sr) c_ptrs[sr] = bufs16[sr] + off;
+        m5_host_allreduce_f16(c_ptrs, sw, cnt, load_threads);
+        for (int r = r_beg; r < r_end; ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          VX_CK(cudaSetDevice(Rk.dev));
+          VX_CK(cudaMemcpyAsync(Rk.d_ar_f16[1] + off, c_ptrs[0],
+                                static_cast<size_t>(cnt) * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, Rk.stream));
+        }
+      }
+      if (!pp_multi && vx_profile_on && vxp.in_step) {
+        vxp.cur_host_sync_us +=
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - hs_t0).count();
+      }
+      st_host_inflight = true;
+      for (int r = r_beg; r < r_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaEventRecord(Rk.host_ar_h2d_done, Rk.stream));
+        kern::PeerPtrs8 bp{};
+        bp.ptr[0] = Rk.d_ar_f16[1];
+        kern::launch_m5_p2p_allreduce_f16(bp, 0, 1, Rk.d_ar_buf, n_elems, Rk.stream);
+      }
+      if (!pp_multi) prof_end(prof.allreduce);
+      vxp_ar_guard.finish();
+      return;
+    }
+
     const size_t bytes16 = static_cast<size_t>(n_elems) * sizeof(uint16_t);
     uint16_t* bufs16[kMaxWorld] = {};
     for (int r = r_beg; r < r_end; ++r) {

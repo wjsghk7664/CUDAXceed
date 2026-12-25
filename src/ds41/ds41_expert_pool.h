@@ -143,8 +143,7 @@ class GpuExpertPool {
                           int override_cpu_max_nt = -1,
                           bool skip_cpu_cold_dispatch = false,
                           int force_gpu_cold_expert = -1,
-                          const int* extra_gpu_cold_experts = nullptr,
-                          int n_extra_gpu_cold = 0);
+                          const uint8_t* force_gpu_cold_mask = nullptr);
 
   // Non-blocking poll of any completed background S3-FIFO promotion (freezes `vram_ptrs_` before early cold scan).
   void poll_s3_promo();
@@ -382,6 +381,7 @@ class GpuExpertPool {
 
   int dev_ = 0;
   int cc_major_ = 0;
+  int cc_minor_ = 0;
   int l_begin_ = 0;
   int l_end_ = 0;
   int ep_rank_ = 0;
