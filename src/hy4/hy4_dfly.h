@@ -72,6 +72,7 @@ struct DflyConfig {
 struct DflyTargetHandles {
   const uint16_t* target_output_bf16 = nullptr;   // [V, 3072] BF16 on GPU 0
   const __half* target_tok_emb_f16 = nullptr;     // optional GPU-resident [V, 3072] FP16 token embeddings on GPU 0
+  const __half* target_output_f16 = nullptr;      // [V, 3072] FP16 on GPU 0 (sm_70 TC fast path)
   int vocab_size = 120832;
   // Function callback to fetch 1 token embedding row [3072] FP16 into dst_host_f16
   void (*fetch_token_emb_f16)(void* ctx, int32_t tok_id, __half* dst_host_f16) = nullptr;
@@ -183,8 +184,10 @@ class Hy4DflyDrafter {
   int32_t* sc_pos_dev_ = nullptr;       // [8]
   int32_t* sc_ids_dev_ = nullptr;       // [8]
   int32_t* sc_argmax_dev_ = nullptr;    // [8] (all K slots for zero-sync greedy & GPU-temp loops!)
-  int32_t* sc_dfly_meta_ = nullptr;     // [6]: [target_prev_pos, target_n_sel[0..4]] for CUDA-Graph capture!
+  int32_t* sc_dfly_meta_ = nullptr;     // [8]: [target_prev_pos, target_n_sel[0..4]] for CUDA-Graph capture!
   void* sc_samp_params_ = nullptr;      // GpuSampleParams for CUDA-Graph T>0 sampling!
+  float* sc_argmax_blk_v_ = nullptr;
+  int32_t* sc_argmax_blk_i_ = nullptr;
   std::vector<__half> h_emb_stage_;
   std::vector<float> h_logits_stage_;
   struct DflyGraphKey {
@@ -203,6 +206,20 @@ class Hy4DflyDrafter {
   };
   std::map<DflyGraphKey, cudaGraphExec_t> dfly_graph_cache_;
   bool dfly_graphs_enabled_ = true;
+  __half* h_emb_pin_ = nullptr;
+  int32_t* h_pos_pin_ = nullptr;
+  int32_t* h_meta_pin_ = nullptr;
+  int32_t* h_next_tok_pin_ = nullptr;
+  float* h_conf_pin_ = nullptr;
+  std::vector<void*> pinned_allocs_;
+  cudaGraphExec_t backbone_graph_exec_ = nullptr;
+  const __half* graph_ht_key_ = nullptr;
+  const __half* graph_kv0_key_ = nullptr;
+  const int32_t* graph_sel0_key_ = nullptr;
+  int graph_w_key_ = 0;
+  int graph_soff_key_ = -1;
+  int graph_v_key_ = 0;
+  int graph_state_ = 0;
 
   void* gpu_alloc(size_t bytes);
 };

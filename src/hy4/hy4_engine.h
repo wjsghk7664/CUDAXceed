@@ -9,10 +9,16 @@
 //     Multi-GPU Asymmetric TP+EP + 2-Tier GpuExpertPool RAM-Offload, and DFly2.1 (v1+v2) speculative decoding.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "gguf/gguf.h"
@@ -20,6 +26,7 @@
 #include "hy4/hy4_cpu_moe.h"
 #include "hy4/hy4_dfly.h"
 #include "hy4/hy4_engram.h"
+#include "hy4/hy4_kernels.cuh"
 #include "model/qwen4exp.h"
 
 namespace vx::hy4 {
@@ -147,6 +154,7 @@ struct RankCtx {
   uint16_t* output_bf16 = nullptr; // [V, D] BF16 (rank 0 full) or [V-V/2, D] (rank 1 TP-sharded greedy!)
   int output_v_offset = 0;         // 0 on rank 0, V/2 on rank 1
   int output_v_rows = 0;           // V on rank 0, V-V/2 on rank 1
+  __half* output_f16 = nullptr;    // [V, D] FP16 (rank 0 only, sm_70 TC fast path)
 
   // Per-slot KV caches: kv[slot][layer]
   std::vector<std::vector<LayerSlotKv>> slot_kv;
@@ -217,6 +225,35 @@ struct RankCtx {
   __half* sc_final_h = nullptr;      // [Mmax, D] (rank 0 keeps last h_t for DFly2.1!)
   float* sc_logits = nullptr;        // [max_verify_rows, V] (rank 0 only!)
   int32_t* sc_pos = nullptr;         // [Mmax]
+  float* sc_ihc_part = nullptr;      // [Mmax, 9, 8] multi-CTA split-K iHC partials
+  float* sc_eng_raw_4_flat = nullptr; // [4, Mmax, 1536] contiguous pre-gathered Engram rows (sm_70 6-GPU path)
+  float* sc_moe_inter_f32 = nullptr; // [sc_moe_inter_cap, 1536] batched VTQ prefill scratch
+  int sc_moe_inter_cap = 0;
+  kern::Hy4BatchedExpertTask* sc_moe_tasks = nullptr;  // [512] batched VTQ prefill task table
+  kern::Hy4GpuMoeScratch moe_gpu_scr{};                // Zero-sync on-GPU grouped VTQ MoE (M <= 16)
+  uint4* lamport_f16 = nullptr;                        // 128-bit P2P Lamport F16 staging
+  uint4* lamport_f32 = nullptr;                        // 128-bit P2P Lamport F32 staging
+  uint8_t* p2p_dma_buf[2] = {nullptr, nullptr};        // Double-buffered Hierarchical DMA AR staging
+  uint8_t* p2p_pcie_buf = nullptr;                     // Dedicated Stage-1 PCIe fold buffer (ranks 0,1)
+  size_t p2p_dma_bytes = 0;
+  cudaEvent_t ev_ar_in = nullptr;
+  cudaEvent_t ev_ar_rs = nullptr;
+  cudaEvent_t ev_ar_ag = nullptr;
+  cudaEvent_t ev_ar_bc = nullptr;
+  int exp_begin = 0;
+  int exp_end = 0;
+  std::vector<uint8_t*> layer_exp_pool;                // [n_layers] contiguous slab base on this rank
+  int32_t* sc_idx_meta = nullptr;                      // [2] device [g_begin, g_end] for graph-safe DSA indexer
+  int32_t* sc_prefill_cnt = nullptr;                   // [512] on-GPU prefill MoE bucket counts
+  int32_t* sc_prefill_cur = nullptr;                   // [512] on-GPU prefill MoE bucket write cursors
+  __half* output_shard_f16 = nullptr;                  // [v_local, D] FP16 sharded lm_head (rank 0 aliases output_f16)
+  float* sc_logits_shard = nullptr;                    // [max_ver, v_local] FP32 sharded logits (rank 0 aliases sc_logits)
+  int v_begin = 0;
+  int v_local = 0;
+  float* sc_argmax_val = nullptr;                      // [16] device per-row max logit on this rank
+  int32_t* sc_argmax_idx = nullptr;                    // [16] device per-row global argmax id on this rank
+  float* h_argmax_val = nullptr;                       // [16] pinned host max logit
+  int32_t* h_argmax_idx = nullptr;                     // [16] pinned host global argmax id
 
   void* gpu_alloc(size_t bytes);
 };
@@ -294,6 +331,7 @@ class Hy4Engine {
                            int& out_n_acc, int32_t& out_bonus, bool& out_need_host_fallback,
                            std::string* err_out = nullptr);
 
+  bool supports_gpu_temp_verify() const { return !sharded_lm_head_ok_ && !ranks_.empty() && ranks_[0]->sc_verify_pair != nullptr; }
   // After a speculative verify forward (all_row_logits=true) where row `row_idx` (in 0..M-1)
   // at position `row_pos` is the last accepted token, promote its h_t & DSA selections for the next DFly propose!
   void select_verify_row(int slot, int row_idx, int row_pos);
@@ -386,6 +424,53 @@ class Hy4Engine {
   __half* last_h_t_dev_ = nullptr;          // [D] on rank 0
   int32_t* verify_sel_groups_[5] = {};      // [max_verify_rows, 511] on rank 0 for DFly target layers
 
+  // P2P Lamport AllReduce + Zero-Sync MoE + Pinned Host Staging state
+  bool p2p_all_ok_ = false;
+  kern::Hy4PeerBufs peer_lamport_f16_{};
+  kern::Hy4PeerBufs peer_lamport_f32_{};
+  uint64_t lamport_seq_f16_ = 0;
+  uint64_t lamport_seq_f32_ = 0;
+  size_t exp_slab_bytes_ = 0;
+  uint32_t exp_ggml_type_ = 0;
+  bool exp_is_vtq_ = false;
+  bool all_ranks_have_router_ = false;
+  std::vector<void*> pinned_host_allocs_;
+  __half* h_emb_pin_ = nullptr;
+  int32_t* h_pos_pin_ = nullptr;
+  float* h_eng_valid_pin_ = nullptr;
+  float* h_eng_raw_4_pin_ = nullptr;
+  int32_t* h_flat_exp_toks_pin_ = nullptr;
+  float* h_flat_exp_wts_pin_ = nullptr;
+  kern::Hy4BatchedExpertTask* h_moe_tasks_pin_ = nullptr;
+  int32_t* h_idx_meta_pin_ = nullptr;
+  int max_idx_groups_ = 0;
+  int first_dsa_layer_ = -1;
+  bool sharded_lm_head_ok_ = false;
+
+  // Persistent W-1 rank worker pool (main thread runs rank 0; <1 us wakeup!)
+  std::vector<std::thread> rank_workers_;
+  const std::function<void(int)>* rank_fn_ = nullptr;
+  std::atomic<uint64_t> rank_gen_{0};
+  std::atomic<int> rank_done_{0};
+  std::atomic<bool> rank_stop_{false};
+  std::atomic<int> rank_sleeping_{0};
+  std::mutex rank_mu_;
+  std::condition_variable rank_cv_;
+  void start_rank_workers();
+  void stop_rank_workers();
+  void run_parallel_ranks(const std::function<void(int)>& fn);
+
+  // Per-rank CUDA Graph cache for small-M (M<=16: RAW M=1 & DFly2.1 M=8!)
+  struct GraphCacheEntry {
+    int state = 0;  // 0=unseen(warmup), 1=warmed(capture), 2=ready(replay), -1=disabled
+    std::vector<cudaGraphExec_t> execs;
+  };
+  std::unordered_map<uint64_t, GraphCacheEntry> v100_graph_cache_;
+  void destroy_graph_cache();
+  void enqueue_rank_forward_small_m(int r, int slot, int M, bool compute_logits, bool all_row_logits);
+
+  void* alloc_pinned(size_t bytes);
+
   bool load_dense_weight(RankCtx& rk, const gguf::ModelFiles& mf, const std::string& name,
                          int row_start, int row_count, int col_start, int col_count,
                          DenseWeight& dst, bool required, std::string* err_out, bool force_q8p = false);
@@ -394,8 +479,12 @@ class Hy4Engine {
   bool forward_chunk(int slot, const int32_t* toks, int M, int start_pos,
                      bool compute_logits, bool all_row_logits, std::vector<float>* out_logits_host,
                      std::vector<int32_t>* out_argmax_host = nullptr);
+  uint64_t dma_ar_slot_ = 0;
   void allreduce_f16_inplace(std::vector<__half*>& rank_bufs, int elems);
   void allreduce_f32_inplace(std::vector<float*>& rank_bufs, int elems);
+  void allreduce_dual_f32_f16_inplace(std::vector<float*>& bufs_f32, int elems_f32,
+                                      std::vector<__half*>& bufs_f16, int elems_f16);
+  void allreduce_hier_dma(std::vector<void*>& bufs, int elems, bool is_f32);
 };
 
 }  // namespace vx::hy4

@@ -3542,6 +3542,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
   const int default_ctx = static_cast<int>(longest) + 64;
   Mistral5Config c = config_from_opts(opt, 2, default_ctx, 0);
+  c.prefill_only = true;
   for (const auto& p : prompts) {
     validate_mistral5_run_context(p.size(), c.max_context, 0, false, false);
   }

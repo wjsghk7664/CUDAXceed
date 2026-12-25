@@ -1462,6 +1462,9 @@ class Ds41StagePipeline {
     bool p2p_from_sup_rank = false;
     cudaEvent_t p2p_sup_read_ev = nullptr;
     bool p2p_sup_read_pending = false;
+    float* d_aux_sup_recv = nullptr;
+    int aux_sup_recv_elems = 0;
+    int aux_sup_recv_dev = -1;
     cudaEvent_t preload_done_ev = nullptr;  // P1-2: Tracks Phase-1 P2P X-slice DMA independently of active_this_layer
     bool preload_dma_pending = false;
     bool preload_ev_recorded = false;
@@ -1678,6 +1681,7 @@ class Ds41StagePipeline {
   bool ll8_enabled_ = false;
   bool ll16_enabled_ = true;
   bool ll128_enabled_ = false;
+  bool lamport_enabled_ = false;
   bool pre_ll16_enabled_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;

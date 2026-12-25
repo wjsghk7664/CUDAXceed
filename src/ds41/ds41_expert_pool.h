@@ -382,6 +382,8 @@ class GpuExpertPool {
   int dev_ = 0;
   int cc_major_ = 0;
   int cc_minor_ = 0;
+  int gpu_numa_node_ = -1;
+  int stage_numa_node_ = -1;
   int l_begin_ = 0;
   int l_end_ = 0;
   int ep_rank_ = 0;

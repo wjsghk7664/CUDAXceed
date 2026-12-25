@@ -27,7 +27,8 @@ void launch_ihc_pre_rmsnorm(const float* h4_f32,
                             __half* out_x_f16,
                             float* out_post_Mx4,
                             float* scratch_pre_Mx4,
-                            int M, int D, float eps, cudaStream_t stream);
+                            int M, int D, float eps, cudaStream_t stream,
+                            float* scratch_part_f32 = nullptr);
 // Fused iHC pre + RMSNorm + Q8P activation quantization (eliminates 84 quant launches/tok on M==1!).
 void launch_ihc_pre_rmsnorm_q8p(const float* h4_f32,
                                 const float* hc_fn_8x4D,
@@ -42,11 +43,14 @@ void launch_ihc_pre_rmsnorm_q8p(const float* h4_f32,
 // Redistribute sublayer output into 4 streams: h4[m, c, d] += post[m, c] * sub[m, d].
 void launch_ihc_post_add_f16(float* h4_f32, const __half* sub_f16, const float* post_Mx4,
                              int M, int D, cudaStream_t stream);
+
+// Fused post-norm RMSNorm + iHC 4-stream post-add (eliminates 84 kernel launches & HBM round-trips/step!)
+void launch_rmsnorm_ihc_post_add_f16(float* h4_Mx4xD, const __half* sub_MxD,
+                                     const float* norm_w_D, const float* post_Mx4,
+                                     int M, int D, float eps, cudaStream_t stream);
 void launch_ihc_post_add_f32(float* h4_f32, const float* sub_f32, const float* post_Mx4,
                              int M, int D, cudaStream_t stream);
 // Fused post-sublayer RMSNorm + 4-stream iHC post add (eliminates intermediate write/read & 84 launches/tok!).
-void launch_rmsnorm_ihc_post_add_f16(float* h4_f32, const __half* sub_f16, const float* norm_w_D,
-                                     const float* post_Mx4, int M, int D, float eps, cudaStream_t stream);
 
 // Final collapse + output_norm: h4 [M, 4, D] -> output_hc_{fn[4,4D],base[4],scale[1]} -> output_norm -> out_h_f16 [M, D].
 void launch_ihc_final_head(const float* h4_f32,
@@ -56,7 +60,8 @@ void launch_ihc_final_head(const float* h4_f32,
                            const float* output_norm_D,
                            __half* out_h_f16,
                            float* scratch_pre_Mx4,
-                           int M, int D, float eps, cudaStream_t stream);
+                           int M, int D, float eps, cudaStream_t stream,
+                           float* scratch_part_f32 = nullptr);
 
 // ---- 2. 0-VRAM Engram GPU Post-Gather Kernels (ENGRAM_EPS = 1.1920929e-7f) ----
 // Per-head RMSNorm(ENGRAM_EPS) * lookup_norm[16, 96], zeroed if valid[m] == 0 -> out_r_f16 [M, 1536].
@@ -143,7 +148,22 @@ void launch_batched_head_q8p(const __half* A, const int8_t* W_i8, const __half* 
 void launch_linear_bf16_to_f32(const __half* A, const uint16_t* W_bf16, float* C_f32,
                                int M, int N, int K, cudaStream_t stream);
 
+// FP16 weights [N, K] -> FP32 output [M, N] (Volta sm_70 HMMA.884 TC / uint4 GEMV for lm_head).
+void launch_linear_f16_to_f32(const __half* A, const __half* W_f16, float* C_f32,
+                              int M, int N, int K, int cc, cudaStream_t stream);
+
+// Fused Q8P Gate + Up + SwiGLU (sm_70 fused kernel / TC fallback).
+void launch_fused_gate_up_swiglu_q8p(const __half* A,
+                                     const int8_t* W_gate, const __half* S_gate,
+                                     const int8_t* W_up, const __half* S_up,
+                                     __half* out, __half* tmp_g, __half* tmp_u,
+                                     int M, int N, int K, float limit, int cc, cudaStream_t stream);
+
 // F32 weights [N, K] -> FP32 or FP16 output [M, N] (for router, indexer.proj, indexer_compressor_{v,g}).
+// Exact bit-for-bit sharded row-wise argmax over [M, v_local] (global id = v_begin + local_i, smallest id wins ties).
+void launch_sharded_argmax_rows_f32(const float* logits_MxVloc, int M, int v_local, int v_begin,
+                                    float* out_val_M, int32_t* out_idx_M, cudaStream_t stream);
+
 void launch_linear_f32(const __half* A, const float* W_f32, float* C_f32,
                        int M, int N, int K, cudaStream_t stream);
 
@@ -260,6 +280,130 @@ void launch_verify_spec_temp_gpu(const float* target_logits_Kp1xV,
                                  uint64_t seed, int32_t start_pos,
                                  int32_t* out_pair_dev, cudaStream_t stream);
 
+
+// ---- 5B. Zero-Sync On-GPU Grouped VTQ MoE (M <= 16) + Volta TC Batched Prefill VTQ MoE ----
+struct Hy4GpuMoeScratch {
+  void* d_x_vtq = nullptr;          // VtqAct128[16 * 12]
+  __half* d_mid_f16 = nullptr;      // [256 * 1536]
+  void* d_mid_vtq = nullptr;        // VtqAct128[256 * 12]
+  int32_t* d_n_active_e = nullptr;  // [1]
+  int32_t* d_total_pairs = nullptr; // [1]
+  int32_t* d_active_local_e = nullptr; // [256]
+  int32_t* d_e_tok_off = nullptr;   // [256]
+  int32_t* d_e_tok_cnt = nullptr;   // [256]
+  int32_t* d_pair_tok = nullptr;    // [256]
+  float* d_pair_wt = nullptr;       // [256]
+};
+
+size_t hy4_vtq_act128_bytes();
+
+void launch_hy4_vtq_moe_gpu_grouped(
+    const __half* x_lat_in,
+    const int32_t* topk_idx,
+    const float* topk_w,
+    int M, int topk,
+    int e_begin, int e_end,
+    const uint8_t* pool_base,
+    size_t exp_slab_bytes,
+    uint32_t vtq_ggml_type,
+    float* y_accum,
+    const Hy4GpuMoeScratch& scr,
+    int dim, int inter_dim, float swiglu_limit,
+    cudaStream_t stream);
+
+
+struct Hy4BatchedExpertTask {
+  const uint8_t* slab;
+  int32_t tok_off;
+  int32_t n_tok;
+  int32_t inter_off;
+};
+
+// Volta sm_70 Batched/Tensor-Core VTQ MoE for Prefill (delegates to ds41_kernels_vtq).
+// Returns false if unavailable (caller falls back to per-expert path).
+bool launch_hy4_vtq_moe_batched_sm70(
+    const __half* x_all,
+    const int32_t* tok_ids,
+    const float* tok_wts,
+    const Hy4BatchedExpertTask* tasks_dev,
+    int n_tasks, int max_n_tok, int total_inter_rows, int M,
+    uint32_t vtq_ggml_type,
+    float* y_accum,
+    float* scratch_inter_f32,
+    int dim, int inter_dim, float swiglu_limit,
+    cudaStream_t stream);
+
+// Zero-Sync On-GPU MoE Token Bucketing for Prefill (eliminates 164 host syncs/4K!)
+void launch_hy4_prefill_moe_bucket_gpu(
+    const int32_t* topk_idx_MxK,
+    const float* topk_w_MxK,
+    int M,
+    int K,
+    int exp_begin,
+    int exp_end,
+    const uint8_t* layer_exp_pool,
+    size_t exp_slab_bytes,
+    int32_t* d_counts_512,
+    int32_t* d_cur_512,
+    int32_t* d_tok_ids,
+    float* d_tok_wts,
+    Hy4BatchedExpertTask* d_tasks,
+    cudaStream_t stream);
+
+// ---- 5C. 128-bit Deadlock-Free Multi-GPU P2P Lamport AllReduce (W = 2..8, F16 & F32) ----
+inline constexpr int kHy4LamportSlots = 4;
+inline constexpr int kHy4LamportMaxRanks = 8;
+inline constexpr int kHy4LamportChunkCtas = 64;
+inline constexpr int kHy4LamportChunkPkts = kHy4LamportChunkCtas * 256;  // 16384 uint4 = 256 KiB/plane
+
+struct Hy4PeerBufs {
+  uint4* ptr[kHy4LamportMaxRanks] = {};
+};
+
+inline size_t hy4_lamport_plane_buf_bytes(int world_size) {
+  return static_cast<size_t>(kHy4LamportSlots) * static_cast<size_t>(world_size) *
+         static_cast<size_t>(kHy4LamportChunkPkts) * sizeof(uint4);
+}
+
+inline uint64_t hy4_lamport_chunks_f16(int elems) {
+  const uint64_t pkts = (static_cast<uint64_t>(elems) + 7ULL) >> 3;
+  return (pkts + static_cast<uint64_t>(kHy4LamportChunkPkts) - 1ULL) /
+         static_cast<uint64_t>(kHy4LamportChunkPkts);
+}
+
+inline uint64_t hy4_lamport_chunks_f32(int elems) {
+  const uint64_t pkts = (static_cast<uint64_t>(elems) + 3ULL) >> 2;
+  return (pkts + static_cast<uint64_t>(kHy4LamportChunkPkts) - 1ULL) /
+         static_cast<uint64_t>(kHy4LamportChunkPkts);
+}
+
+void launch_hy4_lamport_init(uint4* f16_buf, uint4* f32_buf, int world_size, cudaStream_t stream);
+
+void launch_hy4_lamport_allreduce_f16(int my_rank, int world_size,
+                                      const __half* src, __half* dst,
+                                      const Hy4PeerBufs& peers,
+                                      int elems, uint64_t seq_base,
+                                      cudaStream_t stream);
+
+void launch_hy4_lamport_allreduce_f32(int my_rank, int world_size,
+                                      const float* src, float* dst,
+                                      const Hy4PeerBufs& peers,
+                                      int elems, uint64_t seq_base,
+                                      cudaStream_t stream);
+
+// Packed Dual-Buffer Lamport AllReduce (F32 lat_out + F16 shexp_out in ONE 6-GPU barrier!)
+void launch_hy4_lamport_allreduce_dual_f32_f16(
+    int my_rank, int world_size,
+    const float* src_f32, float* dst_f32, const Hy4PeerBufs& peers_f32, int elems_f32, uint64_t seq_f32,
+    const __half* src_f16, __half* dst_f16, const Hy4PeerBufs& peers_f16, int elems_f16, uint64_t seq_f16,
+    cudaStream_t stream);
+
+// Fast elementwise reduce helpers for 3-Stage Hierarchical DMA AllReduce (M >= 32 Prefill)
+void launch_reduce4_f16(const __half* a0, const __half* a1, const __half* a2, const __half* a3,
+                        __half* dst, int elems, cudaStream_t stream);
+void launch_reduce4_f32(const float* a0, const float* a1, const float* a2, const float* a3,
+                        float* dst, int elems, cudaStream_t stream);
+
 // ---- 6. Hybrid Gated-MLA + Compressed DSA Indexer + SWA-512 (implemented in hy4_mla.cu) ----
 void launch_split_q_nope_pe(const __half* q_all, __half* q_nope, __half* q_pe,
                             int M, int H, int nope, int rope, cudaStream_t stream);
@@ -299,6 +443,19 @@ void launch_indexer_score_topk(const __half* iq_Mx16x128, const float* w_Mx16,
                                int32_t* sel_groups_Mx511, int32_t* n_sel_M,
                                int M, cudaStream_t stream);
 
+// CUDA-Graph-capturable device-driven DSA Indexer launchers (reads g_begin/g_end/max_groups from device memory!)
+void launch_indexer_pool_groups_dev(const float* iv_ring, const float* ig_ring,
+                                    const float* comp_ape_4x128, const float* comp_norm_128,
+                                    __half* pooled_k_cache,
+                                    const int32_t* g_range_dev, int max_new_groups, int ring_mod,
+                                    float eps, float theta, cudaStream_t stream);
+
+void launch_indexer_score_topk_dev(const __half* iq_Mx16x128, const float* w_Mx16,
+                                   const __half* pooled_k_cache, const int32_t* positions_dev,
+                                   float* score_scratch, const int32_t* max_groups_dev, int score_stride,
+                                   int32_t* sel_groups_Mx511, int32_t* n_sel_M,
+                                   int M, cudaStream_t stream);
+
 // Hybrid Gated-MLA Absorbed Split-K FlashMLA (works for BOTH 30 SWA-512 layers AND 12 DSA layers!):
 //   q_abs: [M, H, 512], q_pe: [M, H, 64], kv_cache: [cap, 576], attn_sinks: [H] (RAW logit space, denom only!).
 //   - If `is_swa`: attends to causal window [max(0, pos - win + 1) .. pos] indexed via `t % ring_mod`.
@@ -316,7 +473,8 @@ void launch_absorbed_mla_attn(const __half* q_abs_MxHx512,
                               float* split_scratch,
                               int M, int H, int kv_lora, int rope_dim,
                               float attn_scale, bool is_swa, int swa_window, int ring_mod,
-                              int dev, int cc, cudaStream_t stream);
+                              int dev, int cc, cudaStream_t stream,
+                              int start_pos_host = -1);
 
 // ---- 7. DFly2.1 Schema v1 + v2 Fusion & Logit Correction Kernels (implemented in hy4_dfly.cu) ----
 // Schema v2 fuse012 + Schema v1 slot0 fusion into DFly hidden input [B, D]:

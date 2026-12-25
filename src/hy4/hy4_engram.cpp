@@ -341,6 +341,11 @@ bool Hy4EngramHostRuntime::init_from_gguf(const gguf::ModelFiles& core_mf,
   namespace fs = std::filesystem;
 
   fs::path ep = engram_gguf_path;
+  if (ep.empty()) {
+    if (const char* env_p = std::getenv("VX_HY4_ENGRAM_PATH"); env_p && *env_p) {
+      ep = env_p;
+    }
+  }
   std::error_code ec;
   if (ep.empty()) {
     std::string fname = "Hy4.1-flash-Engram-Q8_0.gguf";
@@ -479,6 +484,9 @@ bool Hy4EngramHostRuntime::init_from_gguf(const gguf::ModelFiles& core_mf,
       close_fds();
       return false;
     }
+#if defined(__linux__)
+    (void)::madvise(const_cast<uint8_t*>(mapped_file->data()), mapped_file->size(), MADV_RANDOM);
+#endif
     table_q8_base = mapped_file->data() + table_file_off;
 #if defined(__linux__)
     // Pre-fault the mmap'd Engram table into page cache on high-RAM hosts (>=128 GiB) so decode/prefill
@@ -811,6 +819,25 @@ void Hy4EngramHostRuntime::gather_dequant_f32(int engram_layer_idx, const int64_
     for (auto& th : workers) th.join();
   } else {
     run_range(0, n_lookups);
+  }
+}
+
+void Hy4EngramHostRuntime::gather_dequant_f32_range(int engram_layer_idx, const int64_t* ids_4xMx16,
+                                                    int M, int m_begin, int m_end, float* out_f32) const {
+  if (!initialized || engram_layer_idx < 0 || engram_layer_idx >= kNumLayers || m_begin >= m_end || M <= 0) return;
+  if (use_pread_mode) {
+    if (m_begin == 0 && m_end == M) gather_dequant_f32(engram_layer_idx, ids_4xMx16, M, out_f32);
+    return;
+  }
+  const int64_t* ids = ids_4xMx16 + static_cast<size_t>(engram_layer_idx) * static_cast<size_t>(M) * kHashCols;
+  const int i0 = m_begin * kHashCols;
+  const int i1 = m_end * kHashCols;
+  for (int i = i0; i < i1; ++i) {
+    const uint64_t rid = (ids[i] >= 0 && static_cast<uint64_t>(ids[i]) < total_rows)
+                             ? static_cast<uint64_t>(ids[i])
+                             : 0ULL;
+    dequant_q8_0_row_96(table_q8_base + rid * kQ8RowBytes,
+                        out_f32 + static_cast<size_t>(i) * kHeadDim);
   }
 }
 

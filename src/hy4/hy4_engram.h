@@ -123,6 +123,8 @@ struct Hy4EngramHostRuntime {
   // Gather & dequantize Q8_0 rows for `engram_layer_idx` in [0..3] into FP32 [M, 16, 96] (= [M, 1536]).
   void gather_dequant_f32(int engram_layer_idx, const int64_t* ids_4xMx16,
                           int M, float* out_f32) const;
+  void gather_dequant_f32_range(int engram_layer_idx, const int64_t* ids_4xMx16,
+                                int M, int m_begin, int m_end, float* out_f32) const;
 
   // Dequantize one Q8_0 row (96 floats = 3 blocks x 34 B = 102 bytes) with AVX2+F16C fast path.
   static void dequant_q8_0_row_96(const uint8_t* src_102b, float* dst_96f);

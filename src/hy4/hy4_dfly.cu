@@ -259,6 +259,123 @@ k_dfly_mla_attn(const __half* __restrict__ q_abs,        // [W, H, 512]
   reinterpret_cast<uint4*>(dst)[tid] = out8;
 }
 
+__global__ void __launch_bounds__(256, 4)
+k_dfly_argmax_p1(const float* __restrict__ a, const float* __restrict__ b,
+                 int V, float* __restrict__ blk_v, int32_t* __restrict__ blk_i) {
+  __shared__ float sm_v[8];
+  __shared__ int32_t sm_i[8];
+  float bv = -FLT_MAX;
+  int32_t bi = 0;
+  const int stride = gridDim.x * 256;
+  const int tid0 = blockIdx.x * 256 + threadIdx.x;
+  const int v4 = V >> 2;
+  if (b != nullptr) {
+    for (int q = tid0; q < v4; q += stride) {
+      const float4 fa = __ldg(reinterpret_cast<const float4*>(a) + q);
+      const float4 fb = __ldg(reinterpret_cast<const float4*>(b) + q);
+      const int i0 = q << 2;
+      const float x0 = fa.x + fb.x, x1 = fa.y + fb.y, x2 = fa.z + fb.z, x3 = fa.w + fb.w;
+      if (x0 > bv || (x0 == bv && i0 + 0 < bi)) { bv = x0; bi = i0 + 0; }
+      if (x1 > bv || (x1 == bv && i0 + 1 < bi)) { bv = x1; bi = i0 + 1; }
+      if (x2 > bv || (x2 == bv && i0 + 2 < bi)) { bv = x2; bi = i0 + 2; }
+      if (x3 > bv || (x3 == bv && i0 + 3 < bi)) { bv = x3; bi = i0 + 3; }
+    }
+    for (int i = (v4 << 2) + tid0; i < V; i += stride) {
+      const float x = a[i] + b[i];
+      if (x > bv || (x == bv && i < bi)) { bv = x; bi = i; }
+    }
+  } else {
+    for (int q = tid0; q < v4; q += stride) {
+      const float4 fa = __ldg(reinterpret_cast<const float4*>(a) + q);
+      const int i0 = q << 2;
+      if (fa.x > bv || (fa.x == bv && i0 + 0 < bi)) { bv = fa.x; bi = i0 + 0; }
+      if (fa.y > bv || (fa.y == bv && i0 + 1 < bi)) { bv = fa.y; bi = i0 + 1; }
+      if (fa.z > bv || (fa.z == bv && i0 + 2 < bi)) { bv = fa.z; bi = i0 + 2; }
+      if (fa.w > bv || (fa.w == bv && i0 + 3 < bi)) { bv = fa.w; bi = i0 + 3; }
+    }
+    for (int i = (v4 << 2) + tid0; i < V; i += stride) {
+      const float x = a[i];
+      if (x > bv || (x == bv && i < bi)) { bv = x; bi = i; }
+    }
+  }
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0) { sm_v[wid] = bv; sm_i[wid] = bi; }
+  __syncthreads();
+  if (wid == 0) {
+    float gv = (lane < 8) ? sm_v[lane] : -FLT_MAX;
+    int32_t gi = (lane < 8) ? sm_i[lane] : 0x7fffffff;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, gv, off);
+      const int32_t oi = __shfl_xor_sync(0xffffffffu, gi, off);
+      if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+    }
+    if (lane == 0) { blk_v[blockIdx.x] = gv; blk_i[blockIdx.x] = gi; }
+  }
+}
+
+__global__ void __launch_bounds__(64)
+k_dfly_argmax_p2(const float* __restrict__ blk_v, const int32_t* __restrict__ blk_i,
+                 int n_blk, int32_t* __restrict__ out_id) {
+  const int tid = threadIdx.x;
+  float bv = (tid < n_blk) ? blk_v[tid] : -FLT_MAX;
+  int32_t bi = (tid < n_blk) ? blk_i[tid] : 0x7fffffff;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  __shared__ float sv[2];
+  __shared__ int32_t si[2];
+  if (lane == 0) { sv[wid] = bv; si[wid] = bi; }
+  __syncthreads();
+  if (tid == 0) {
+    const bool take1 = (sv[1] > sv[0]) || (sv[1] == sv[0] && si[1] < si[0]);
+    out_id[0] = take1 ? si[1] : si[0];
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_argmax_f32(const float* __restrict__ logits, int V, int32_t* __restrict__ out_id) {
+  __shared__ float sm_v[8];
+  __shared__ int32_t sm_i[8];
+  float bv = -FLT_MAX;
+  int32_t bi = 0;
+  for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    const float v = logits[i];
+    if (v > bv) { bv = v; bi = i; }
+  }
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if (lane == 0) { sm_v[wid] = bv; sm_i[wid] = bi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float gv = sm_v[0];
+    int32_t gi = sm_i[0];
+    for (int w = 1; w < 8; ++w) {
+      if (sm_v[w] > gv || (sm_v[w] == gv && sm_i[w] < gi)) { gv = sm_v[w]; gi = sm_i[w]; }
+    }
+    out_id[0] = gi;
+  }
+}
+
+
 // Host helper: unpack GGUF Q8_0 / F16 / BF16 / F32 matrix [rows, cols] into planar Q8P_BLK32
 float host_f16_to_f32(uint16_t h) {
   const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
@@ -443,6 +560,18 @@ void Hy4DflyDrafter::unload() {
     }
     dfly_graph_cache_.clear();
   }
+  if (backbone_graph_exec_) {
+    (void)cudaSetDevice(device_);
+    (void)cudaGraphExecDestroy(backbone_graph_exec_);
+    backbone_graph_exec_ = nullptr;
+  }
+  graph_state_ = 0;
+  graph_ht_key_ = nullptr;
+  graph_kv0_key_ = nullptr;
+  graph_sel0_key_ = nullptr;
+  graph_w_key_ = 0;
+  graph_soff_key_ = -1;
+  graph_v_key_ = 0;
   if (!owned_allocs_.empty()) {
     (void)cudaSetDevice(device_);
     for (void* p : owned_allocs_) {
@@ -450,6 +579,15 @@ void Hy4DflyDrafter::unload() {
     }
     owned_allocs_.clear();
   }
+  for (void* p : pinned_allocs_) {
+    if (p) (void)cudaFreeHost(p);
+  }
+  pinned_allocs_.clear();
+  h_emb_pin_ = nullptr;
+  h_pos_pin_ = nullptr;
+  h_meta_pin_ = nullptr;
+  h_next_tok_pin_ = nullptr;
+  h_conf_pin_ = nullptr;
   loaded_ = false;
 }
 
@@ -674,10 +812,25 @@ bool Hy4DflyDrafter::load(const std::string& gguf_path, int device, int cc, std:
   sc_pos_dev_ = static_cast<int32_t*>(gpu_alloc(Wmax * sizeof(int32_t)));
   sc_ids_dev_ = static_cast<int32_t*>(gpu_alloc(Wmax * sizeof(int32_t)));
   sc_argmax_dev_ = static_cast<int32_t*>(gpu_alloc(Wmax * sizeof(int32_t)));
-  sc_dfly_meta_ = static_cast<int32_t*>(gpu_alloc(6 * sizeof(int32_t)));
+  sc_dfly_meta_ = static_cast<int32_t*>(gpu_alloc(8 * sizeof(int32_t)));
   sc_samp_params_ = gpu_alloc(sizeof(kern::GpuSampleParams));
+  sc_argmax_blk_v_ = static_cast<float*>(gpu_alloc(64 * sizeof(float)));
+  sc_argmax_blk_i_ = static_cast<int32_t*>(gpu_alloc(64 * sizeof(int32_t)));
   h_emb_stage_.resize(Wmax * D);
   h_logits_stage_.resize(V);
+  auto pin_alloc = [&](size_t bytes) -> void* {
+    void* ptr = nullptr;
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) == cudaSuccess && ptr) {
+      pinned_allocs_.push_back(ptr);
+      return ptr;
+    }
+    return nullptr;
+  };
+  h_emb_pin_ = static_cast<__half*>(pin_alloc(static_cast<size_t>(Wmax) * D * sizeof(__half)));
+  h_pos_pin_ = static_cast<int32_t*>(pin_alloc(Wmax * sizeof(int32_t)));
+  h_meta_pin_ = static_cast<int32_t*>(pin_alloc(8 * sizeof(int32_t)));
+  h_next_tok_pin_ = static_cast<int32_t*>(pin_alloc(sizeof(int32_t)));
+  h_conf_pin_ = static_cast<float*>(pin_alloc(sizeof(float)));
   {
     const char* ng = std::getenv("VX_HY4_NO_GRAPH");
     dfly_graphs_enabled_ = !(ng && ng[0] == '1');
@@ -708,7 +861,7 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
   out.tokens.clear();
   out.confidences.clear();
   out.draft_logits_dev = nullptr;
-  if (!loaded_ || !target.target_output_bf16 || !target.fetch_token_emb_f16) return false;
+  if (!loaded_ || (!target.target_output_bf16 && !target.target_output_f16) || !target.fetch_token_emb_f16) return false;
   cudaSetDevice(device_);
 
   const int K = std::max(1, std::min(max_draft_k, cfg_.block_size - 1));
@@ -723,15 +876,18 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
   }();
   const int slot_offset = (env_slot_off >= 0) ? env_slot_off : (cfg_.sample_from_anchor ? 0 : 1);
 
-  // 1) Upload positions, metadata [prev_pos, n_sel[0..4]], and token IDs (or host embeddings)
-  int32_t h_pos[8];
-  for (int s = 0; s < W; ++s) h_pos[s] = anchor_pos + s;
-  cudaMemcpyAsync(sc_pos_dev_, h_pos, W * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+  // 1) Upload positions, metadata [prev_pos, n_sel[0..4]], and token IDs (or host embeddings via pinned RAM)
+  __half* emb_buf = h_emb_pin_ ? h_emb_pin_ : h_emb_stage_.data();
+  int32_t h_pos_fb[8];
+  int32_t h_meta_fb[8];
+  int32_t* pos_buf = h_pos_pin_ ? h_pos_pin_ : h_pos_fb;
+  int32_t* meta_buf = h_meta_pin_ ? h_meta_pin_ : h_meta_fb;
+  for (int s = 0; s < W; ++s) pos_buf[s] = anchor_pos + s;
+  cudaMemcpyAsync(sc_pos_dev_, pos_buf, W * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
-  int32_t h_meta[6];
-  h_meta[0] = target.target_prev_pos;
-  for (int i = 0; i < 5; ++i) h_meta[1 + i] = target.target_n_sel[i];
-  cudaMemcpyAsync(sc_dfly_meta_, h_meta, 6 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+  meta_buf[0] = target.target_prev_pos;
+  for (int i = 0; i < 5; ++i) meta_buf[1 + i] = target.target_n_sel[i];
+  cudaMemcpyAsync(sc_dfly_meta_, meta_buf, 6 * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
 
   const bool gpu_greedy_nosync = (temperature <= 0.0f) && (conf_threshold <= 0.0f) &&
                                  (target.target_tok_emb_f16 != nullptr);
@@ -756,14 +912,14 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
     for (int s = 1; s < W; ++s) h_ids[s] = cfg_.mask_token_id;
     cudaMemcpyAsync(sc_ids_dev_, h_ids, W * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
   } else {
-    target.fetch_token_emb_f16(target.fetch_ctx, anchor_tok, h_emb_stage_.data());
+    target.fetch_token_emb_f16(target.fetch_ctx, anchor_tok, emb_buf);
     if (W > 1) {
-      target.fetch_token_emb_f16(target.fetch_ctx, cfg_.mask_token_id, h_emb_stage_.data() + D);
+      target.fetch_token_emb_f16(target.fetch_ctx, cfg_.mask_token_id, emb_buf + D);
       for (int s = 2; s < W; ++s) {
-        std::memcpy(h_emb_stage_.data() + s * D, h_emb_stage_.data() + D, D * sizeof(__half));
+        std::memcpy(emb_buf + s * D, emb_buf + D, D * sizeof(__half));
       }
     }
-    cudaMemcpyAsync(sc_emb_, h_emb_stage_.data(), static_cast<size_t>(W) * D * sizeof(__half),
+    cudaMemcpyAsync(sc_emb_, emb_buf, static_cast<size_t>(W) * D * sizeof(__half),
                     cudaMemcpyHostToDevice, stream);
   }
 
@@ -827,22 +983,35 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
 
       // Dense SwiGLU FFN (9216, unclamped) + fused ffn_gate + ffn_up!
       kern::launch_rmsnorm_f16(sc_x_, L.ffn_norm, sc_u_, W, D, cfg_.rms_norm_eps, stream);
-      kern::launch_quant_act_q8p(sc_u_, W, D, stream);
-      kern::Q8PMultiTarget mt_ffn[2] = {
-          {L.ffn_gate.i8, L.ffn_gate.scales, sc_ffn_g_, cfg_.ffn_dim},
-          {L.ffn_up.i8, L.ffn_up.scales, sc_ffn_u_, cfg_.ffn_dim},
-      };
-      kern::launch_linear_q8p_multi(sc_u_, mt_ffn, 2, W, D, cc_, stream);
-      kern::launch_swiglu_f16(sc_ffn_g_, sc_ffn_u_, sc_ffn_g_, W * cfg_.ffn_dim, 0.0f, stream);
+      if (cc_ == 70) {
+        kern::launch_fused_gate_up_swiglu_q8p(sc_u_, L.ffn_gate.i8, L.ffn_gate.scales,
+                                              L.ffn_up.i8, L.ffn_up.scales,
+                                              sc_ffn_g_, sc_ffn_g_, sc_ffn_u_,
+                                              W, cfg_.ffn_dim, D, 0.0f, cc_, stream);
+      } else {
+        kern::launch_quant_act_q8p(sc_u_, W, D, stream);
+        kern::Q8PMultiTarget mt_ffn[2] = {
+            {L.ffn_gate.i8, L.ffn_gate.scales, sc_ffn_g_, cfg_.ffn_dim},
+            {L.ffn_up.i8, L.ffn_up.scales, sc_ffn_u_, cfg_.ffn_dim},
+        };
+        kern::launch_linear_q8p_multi(sc_u_, mt_ffn, 2, W, D, cc_, stream);
+        kern::launch_swiglu_f16(sc_ffn_g_, sc_ffn_u_, sc_ffn_g_, W * cfg_.ffn_dim, 0.0f, stream);
+      }
       kern::launch_linear_q8p(sc_ffn_g_, L.ffn_down.i8, L.ffn_down.scales, sc_attn_, W, D, cfg_.ffn_dim, cc_, stream);
       kern::launch_add_f16(sc_x_, sc_x_, sc_attn_, W * D, stream);
     }
 
     kern::launch_rmsnorm_f16(sc_x_, output_norm_, sc_hd_, W, D, cfg_.rms_norm_eps, stream);
     if (cfg_.enable_logit_correction) {
-      kern::launch_linear_bf16_to_f32(sc_hd_ + static_cast<size_t>(slot_offset) * D,
-                                      target.target_output_bf16,
-                                      sc_base_logits_, K, V, D, stream);
+      if (target.target_output_f16) {
+        kern::launch_linear_f16_to_f32(sc_hd_ + static_cast<size_t>(slot_offset) * D,
+                                       target.target_output_f16,
+                                       sc_base_logits_, K, V, D, cc_, stream);
+      } else {
+        kern::launch_linear_bf16_to_f32(sc_hd_ + static_cast<size_t>(slot_offset) * D,
+                                        target.target_output_bf16,
+                                        sc_base_logits_, K, V, D, stream);
+      }
     }
   };
 
@@ -879,8 +1048,13 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
         kern::launch_linear_q8p(sc_corr_g_, corr_down_.i8, corr_down_.scales,
                                 sc_corr_z_, 1, D, cfg_.logit_correction_length, cc_, stream);
         kern::launch_add_f16(sc_corr_z_, h_j, sc_corr_z_, D, stream);
-        kern::launch_linear_bf16_to_f32(sc_corr_z_, target.target_output_bf16,
-                                        slot_logits_dev, 1, V, D, stream);
+        if (target.target_output_f16) {
+          kern::launch_linear_f16_to_f32(sc_corr_z_, target.target_output_f16,
+                                         slot_logits_dev, 1, V, D, cc_, stream);
+        } else {
+          kern::launch_linear_bf16_to_f32(sc_corr_z_, target.target_output_bf16,
+                                          slot_logits_dev, 1, V, D, stream);
+        }
       }
       if (gpu_temp_nosync) {
         kern::launch_sample_row_f32_gpu(slot_logits_dev,
@@ -935,9 +1109,8 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
     return !out.tokens.empty();
   }
 
-  emit_dfly_5layers_and_lmhead();
-
   if (gpu_fast_nosync) {
+    emit_dfly_5layers_and_lmhead();
     emit_greedy_corr_loop();
     int32_t h_draft_ids[8] = {};
     cudaMemcpyAsync(h_draft_ids, sc_argmax_dev_, static_cast<size_t>(K) * sizeof(int32_t),
@@ -949,7 +1122,61 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
     return !out.tokens.empty();
   }
 
-  // 6) Serial autoregressive correction head for non-greedy / confidence-gated sampling
+  // Backbone CUDA Graph fast path (used on V100 / host-emb / confidence-gated paths!)
+  static const bool disable_dfly_graph = (std::getenv("VX_HY4_DISABLE_DFLY_GRAPH") != nullptr &&
+                                          std::atoi(std::getenv("VX_HY4_DISABLE_DFLY_GRAPH")) != 0);
+  const bool allow_bb_graph = !disable_dfly_graph && dfly_graphs_enabled_ && (sc_dfly_meta_ != nullptr);
+  const bool key_match = (h_t_dev == graph_ht_key_ &&
+                          target.target_kv_caches[0] == graph_kv0_key_ &&
+                          target.target_sel_groups[0] == graph_sel0_key_ &&
+                          W == graph_w_key_ && slot_offset == graph_soff_key_ && V == graph_v_key_);
+  if (allow_bb_graph && graph_state_ == 2 && key_match && backbone_graph_exec_) {
+    cudaGraphLaunch(backbone_graph_exec_, stream);
+  } else if (allow_bb_graph && graph_state_ >= 0) {
+    if (graph_state_ == 2 && !key_match) {
+      if (backbone_graph_exec_) { cudaGraphExecDestroy(backbone_graph_exec_); backbone_graph_exec_ = nullptr; }
+      graph_state_ = 1;
+    }
+    if (graph_state_ == 0) {
+      emit_dfly_5layers_and_lmhead();
+      graph_state_ = 1;
+    } else {
+      cudaStreamSynchronize(stream);
+      if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+        emit_dfly_5layers_and_lmhead();
+        cudaGraph_t gr = nullptr;
+        if (cudaStreamEndCapture(stream, &gr) == cudaSuccess && gr) {
+          cudaGraphExec_t ex = nullptr;
+          if (cudaGraphInstantiate(&ex, gr, 0) == cudaSuccess && ex) {
+            backbone_graph_exec_ = ex;
+            graph_ht_key_ = h_t_dev;
+            graph_kv0_key_ = target.target_kv_caches[0];
+            graph_sel0_key_ = target.target_sel_groups[0];
+            graph_w_key_ = W;
+            graph_soff_key_ = slot_offset;
+            graph_v_key_ = V;
+            graph_state_ = 2;
+            cudaGraphLaunch(backbone_graph_exec_, stream);
+          } else {
+            graph_state_ = -1;
+            emit_dfly_5layers_and_lmhead();
+          }
+          cudaGraphDestroy(gr);
+        } else {
+          graph_state_ = -1;
+          (void)cudaGetLastError();
+          emit_dfly_5layers_and_lmhead();
+        }
+      } else {
+        graph_state_ = -1;
+        emit_dfly_5layers_and_lmhead();
+      }
+    }
+  } else {
+    emit_dfly_5layers_and_lmhead();
+  }
+
+  // 6) Serial autoregressive correction head for host-emb (V100) / non-greedy / confidence-gated sampling
   int32_t prev_tok = anchor_tok;
   for (int j = 0; j < K; ++j) {
     const __half* h_j = sc_hd_ + static_cast<size_t>(slot_offset + j) * D;
@@ -959,20 +1186,27 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
         cudaMemcpyAsync(sc_ids_dev_, &prev_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream);
         kern::launch_gather_emb_f16(target.target_tok_emb_f16, sc_ids_dev_, sc_e_prev_, 1, D, V, stream);
       } else {
-        target.fetch_token_emb_f16(target.fetch_ctx, prev_tok, h_emb_stage_.data());
-        cudaMemcpyAsync(sc_e_prev_, h_emb_stage_.data(), D * sizeof(__half), cudaMemcpyHostToDevice, stream);
+        target.fetch_token_emb_f16(target.fetch_ctx, prev_tok, emb_buf);
+        cudaMemcpyAsync(sc_e_prev_, emb_buf, D * sizeof(__half), cudaMemcpyHostToDevice, stream);
       }
       e_prev_ptr = sc_e_prev_;
     }
 
     kern::launch_dfly_corr_concat(h_j, e_prev_ptr, corr_hnorm_, corr_enorm_,
                                   sc_corr_in_, D, cfg_.rms_norm_eps, stream);
-    kern::launch_quant_act_q8p(sc_corr_in_, 1, 2 * D, stream);
-    kern::launch_linear_q8p_prequant(sc_corr_in_, corr_gate_.i8, corr_gate_.scales,
-                                     sc_corr_g_, 1, cfg_.logit_correction_length, 2 * D, cc_, stream);
-    kern::launch_linear_q8p_prequant(sc_corr_in_, corr_up_.i8, corr_up_.scales,
-                                     sc_corr_u_, 1, cfg_.logit_correction_length, 2 * D, cc_, stream);
-    kern::launch_swiglu_f16(sc_corr_g_, sc_corr_u_, sc_corr_g_, cfg_.logit_correction_length, 0.0f, stream);
+    if (cc_ == 70) {
+      kern::launch_fused_gate_up_swiglu_q8p(sc_corr_in_, corr_gate_.i8, corr_gate_.scales,
+                                            corr_up_.i8, corr_up_.scales,
+                                            sc_corr_g_, sc_corr_g_, sc_corr_u_,
+                                            1, cfg_.logit_correction_length, 2 * D, 0.0f, cc_, stream);
+    } else {
+      kern::launch_quant_act_q8p(sc_corr_in_, 1, 2 * D, stream);
+      kern::launch_linear_q8p_prequant(sc_corr_in_, corr_gate_.i8, corr_gate_.scales,
+                                       sc_corr_g_, 1, cfg_.logit_correction_length, 2 * D, cc_, stream);
+      kern::launch_linear_q8p_prequant(sc_corr_in_, corr_up_.i8, corr_up_.scales,
+                                       sc_corr_u_, 1, cfg_.logit_correction_length, 2 * D, cc_, stream);
+      kern::launch_swiglu_f16(sc_corr_g_, sc_corr_u_, sc_corr_g_, cfg_.logit_correction_length, 0.0f, stream);
+    }
 
     float* slot_logits_dev = sc_final_logits_ + static_cast<size_t>(j) * V;
     if (cfg_.enable_logit_correction) {
@@ -983,15 +1217,30 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
       if (std::fabs(s_scale - 1.0f) > 1e-6f) {
         kern::launch_dfly_scale_f16(sc_corr_z_, s_scale, R, stream);
       }
-      kern::launch_linear_q8p_add_f32(sc_corr_z_, corr_out_.i8, corr_out_.scales,
-                                      sc_base_logits_ + static_cast<size_t>(j) * V,
-                                      slot_logits_dev, V, R, cc_, stream);
+      if (cc_ == 70) {
+        kern::launch_linear_q8p_to_f32(sc_corr_z_, corr_out_.i8, corr_out_.scales,
+                                       sc_corr_logits_, 1, V, R, cc_, stream);
+        if (temperature > 0.0f || !sc_argmax_blk_v_ || !sc_argmax_blk_i_) {
+          kern::launch_dfly_add_logits_f32(slot_logits_dev,
+                                           sc_base_logits_ + static_cast<size_t>(j) * V,
+                                           sc_corr_logits_, V, stream);
+        }
+      } else {
+        kern::launch_linear_q8p_add_f32(sc_corr_z_, corr_out_.i8, corr_out_.scales,
+                                        sc_base_logits_ + static_cast<size_t>(j) * V,
+                                        slot_logits_dev, V, R, cc_, stream);
+      }
     } else {
       kern::launch_linear_q8p(sc_corr_g_, corr_down_.i8, corr_down_.scales,
                               sc_corr_z_, 1, D, cfg_.logit_correction_length, cc_, stream);
       kern::launch_add_f16(sc_corr_z_, h_j, sc_corr_z_, D, stream);
-      kern::launch_linear_bf16_to_f32(sc_corr_z_, target.target_output_bf16,
-                                      slot_logits_dev, 1, V, D, stream);
+      if (target.target_output_f16) {
+        kern::launch_linear_f16_to_f32(sc_corr_z_, target.target_output_f16,
+                                       slot_logits_dev, 1, V, D, cc_, stream);
+      } else {
+        kern::launch_linear_bf16_to_f32(sc_corr_z_, target.target_output_bf16,
+                                        slot_logits_dev, 1, V, D, stream);
+      }
     }
 
     float conf = 1.0f;
@@ -1003,12 +1252,25 @@ bool Hy4DflyDrafter::propose(int32_t anchor_tok,
 
     int32_t next_tok = 0;
     if (temperature <= 0.0f) {
-      kern::launch_argmax_rows_f32(slot_logits_dev, sc_argmax_dev_, 1, V, stream);
-      cudaMemcpyAsync(&next_tok, sc_argmax_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+      if (cc_ == 70 && sc_argmax_blk_v_ && sc_argmax_blk_i_) {
+        const float* a_ptr = cfg_.enable_logit_correction ? (sc_base_logits_ + static_cast<size_t>(j) * V) : slot_logits_dev;
+        const float* b_ptr = cfg_.enable_logit_correction ? sc_corr_logits_ : nullptr;
+        k_dfly_argmax_p1<<<64, 256, 0, stream>>>(a_ptr, b_ptr, V, sc_argmax_blk_v_, sc_argmax_blk_i_);
+        k_dfly_argmax_p2<<<1, 64, 0, stream>>>(sc_argmax_blk_v_, sc_argmax_blk_i_, 64, sc_argmax_dev_);
+      } else if (cc_ == 70) {
+        k_argmax_f32<<<1, 256, 0, stream>>>(slot_logits_dev, V, sc_argmax_dev_);
+      } else {
+        kern::launch_argmax_rows_f32(slot_logits_dev, sc_argmax_dev_, 1, V, stream);
+      }
+      int32_t* nt_dst = h_next_tok_pin_ ? h_next_tok_pin_ : &next_tok;
+      float* cf_dst = h_conf_pin_ ? h_conf_pin_ : &conf;
+      cudaMemcpyAsync(nt_dst, sc_argmax_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
       if (conf_w_ && cfg_.has_confidence_head) {
-        cudaMemcpyAsync(&conf, sc_conf_prob_, sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(cf_dst, sc_conf_prob_, sizeof(float), cudaMemcpyDeviceToHost, stream);
       }
       cudaStreamSynchronize(stream);
+      if (h_next_tok_pin_) next_tok = *h_next_tok_pin_;
+      if (conf_w_ && cfg_.has_confidence_head && h_conf_pin_) conf = *h_conf_pin_;
     } else {
       cudaMemcpyAsync(h_logits_stage_.data(), slot_logits_dev, static_cast<size_t>(V) * sizeof(float),
                       cudaMemcpyDeviceToHost, stream);

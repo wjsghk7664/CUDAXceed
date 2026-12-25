@@ -1005,6 +1005,7 @@ static inline void dot_vtq_w2_q14_2rows_nt1(const uint8_t* row0, const uint8_t* 
   constexpr size_t BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   const int n_vtq = n_sub_blocks / 4;
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
 
   for (int b = 0; b < n_vtq; ++b) {
@@ -1030,15 +1031,15 @@ static inline void dot_vtq_w2_q14_2rows_nt1(const uint8_t* row0, const uint8_t* 
       const float sx = sx_arr[sb];
 
       const __m256i ws0 = _mm256_sign_epi8(qs0[st], qsgn);
-      const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), ones16);
+      const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), c128_16);
       const __m256i pl0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws0), ones16);
-      const __m256i p0 = _mm256_add_epi32(_mm256_slli_epi32(ph0, 7), pl0);
+      const __m256i p0 = _mm256_add_epi32(ph0, pl0);
       acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d0 * sx), acc0);
 
       const __m256i ws1 = _mm256_sign_epi8(qs1[st], qsgn);
-      const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), ones16);
+      const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), c128_16);
       const __m256i pl1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws1), ones16);
-      const __m256i p1 = _mm256_add_epi32(_mm256_slli_epi32(ph1, 7), pl1);
+      const __m256i p1 = _mm256_add_epi32(ph1, pl1);
       acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(d1 * sx), acc1);
     }
   }
@@ -1053,6 +1054,7 @@ static inline void dot_vtq_w2_q14_nt(const uint8_t* row,
   constexpr size_t BB = vx::quant::vtq::Traits<TYPE>::kBlockBytes;
   const int n_vtq = n_sub_blocks / 4;
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 acc[NT];
   for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
 
@@ -1068,9 +1070,9 @@ static inline void dot_vtq_w2_q14_nt(const uint8_t* row,
         const __m256i qlo = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_ptrs[t][sb].lo));
         const __m256i qsgn = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_ptrs[t][sb].sgn));
         const __m256i ws = _mm256_sign_epi8(qs[st], qsgn);
-        const __m256i ph = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws), ones16);
+        const __m256i ph = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws), c128_16);
         const __m256i pl = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws), ones16);
-        const __m256i p14 = _mm256_add_epi32(_mm256_slli_epi32(ph, 7), pl);
+        const __m256i p14 = _mm256_add_epi32(ph, pl);
         acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p14), _mm256_set1_ps(d * s_ptrs[t][sb]), acc[t]);
       }
     }
@@ -1423,6 +1425,7 @@ static inline void dot_vtq3_w2_q14_nt(const uint8_t* row,
   const __m256i t01 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s01));
   const __m256i t23 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b3_s23));
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 acc[NT];
   for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
 
@@ -1439,9 +1442,9 @@ static inline void dot_vtq3_w2_q14_nt(const uint8_t* row,
         const __m256i qlo = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_ptrs[t][sb].lo));
         const __m256i qsgn = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_ptrs[t][sb].sgn));
         const __m256i ws = _mm256_sign_epi8(qs, qsgn);
-        const __m256i ph = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws), ones16);
+        const __m256i ph = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws), c128_16);
         const __m256i pl = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws), ones16);
-        const __m256i p14 = _mm256_add_epi32(_mm256_slli_epi32(ph, 7), pl);
+        const __m256i p14 = _mm256_add_epi32(ph, pl);
         acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p14), _mm256_set1_ps(d * s_ptrs[t][sb]), acc[t]);
       }
     };
@@ -2930,6 +2933,7 @@ static inline void sweep_vtq_q14_2rows_panel(const int8_t (&w0_panel)[4][128], c
                                              float (*acc0_buf)[8], float (*acc1_buf)[8],
                                              float* out0, float* out1) {
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 a0[REM], a1[REM];
   if (first_k) {
     for (int k = 0; k < REM; ++k) {
@@ -2957,15 +2961,15 @@ static inline void sweep_vtq_q14_2rows_panel(const int8_t (&w0_panel)[4][128], c
         const float sx = s_ptrs[k][sb];
 
         const __m256i ws0 = _mm256_sign_epi8(w0, qsgn);
-        const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), ones16);
+        const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), c128_16);
         const __m256i pl0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws0), ones16);
-        const __m256i p0 = _mm256_add_epi32(_mm256_slli_epi32(ph0, 7), pl0);
+        const __m256i p0 = _mm256_add_epi32(ph0, pl0);
         a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d0 * sx), a0[k]);
 
         const __m256i ws1 = _mm256_sign_epi8(w1, qsgn);
-        const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), ones16);
+        const __m256i ph1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws1), c128_16);
         const __m256i pl1 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws1), ones16);
-        const __m256i p1 = _mm256_add_epi32(_mm256_slli_epi32(ph1, 7), pl1);
+        const __m256i p1 = _mm256_add_epi32(ph1, pl1);
         a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(d1 * sx), a1[k]);
       }
     }
@@ -2989,6 +2993,7 @@ static inline void sweep_vtq_q14_1row_panel(const int8_t (&w0_panel)[4][128], co
                                             int b0, int nb, bool first_k, bool last_k,
                                             float (*acc0_buf)[8], float* out0) {
   const __m256i ones16 = _mm256_set1_epi16(1);
+  const __m256i c128_16 = _mm256_set1_epi16(128);
   __m256 a0[REM];
   if (first_k) {
     for (int k = 0; k < REM; ++k) a0[k] = _mm256_setzero_ps();
@@ -3006,9 +3011,9 @@ static inline void sweep_vtq_q14_1row_panel(const int8_t (&w0_panel)[4][128], co
         const __m256i qlo = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_ptrs[k][sb].lo));
         const __m256i qsgn = _mm256_load_si256(reinterpret_cast<const __m256i*>(q_ptrs[k][sb].sgn));
         const __m256i ws0 = _mm256_sign_epi8(w0, qsgn);
-        const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), ones16);
+        const __m256i ph0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qhi, ws0), c128_16);
         const __m256i pl0 = _mm256_madd_epi16(_mm256_maddubs_epi16(qlo, ws0), ones16);
-        const __m256i p0 = _mm256_add_epi32(_mm256_slli_epi32(ph0, 7), pl0);
+        const __m256i p0 = _mm256_add_epi32(ph0, pl0);
         a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(d0 * s_ptrs[k][sb]), a0[k]);
       }
     }
@@ -4463,7 +4468,10 @@ class CpuMoePool {
     int def_t = (total_phys > 0) ? total_phys
                                  : ((hw >= 32) ? static_cast<int>(hw / 2) : static_cast<int>(std::max(1u, hw)));
     if (nodes.size() > 1 && min_phys_per_node >= 4 && min_phys_per_node < (1 << 20)) {
-      const int reserve = (min_phys_per_node >= 8) ? 2 : 1;
+      // On >=4-NUMA servers (e.g. 8-NUMA Dual EPYC 7452, 8 phys/node), reserving 1 core/node leaves
+      // cpus[0] free on EVERY node (8 reserved physical cores total -> zero helper collision with
+      // TpepLaunchPool/Engram) while unlocking 56 vs 48 balanced AVX2+FMA worker cores (+16.7%)!
+      const int reserve = (min_phys_per_node >= 8 && nodes.size() < 4) ? 2 : 1;
       def_t = static_cast<int>(nodes.size()) * (min_phys_per_node - reserve);
     }
 #ifdef __linux__
@@ -5685,19 +5693,64 @@ int cpu_moe_numa_node_id(int shard_idx) {
   return CpuMoePool::instance().numa_node_id(shard_idx);
 }
 
-bool cpu_moe_pin_current_thread_to_numa(int numa_node_id) {
+int cpu_moe_detect_pci_numa_node(const char* pci_bus_id) {
 #ifdef __linux__
-  // Capture the process-wide container cpuset ONCE before any thread narrows its affinity!
+  if (!pci_bus_id || !*pci_bus_id) return -1;
+  std::string bdf(pci_bus_id);
+  for (char& ch : bdf) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  std::ifstream f("/sys/bus/pci/devices/" + bdf + "/numa_node");
+  int nid = -1;
+  if (f && (f >> nid) && nid >= 0 && nid < 64) return nid;
+  return -1;
+#else
+  (void)pci_bus_id;
+  return -1;
+#endif
+}
+
+int cpu_moe_socket_numa_nodes(int base_numa_node, int* out_nodes, int max_nodes) {
+  if (!out_nodes || max_nodes <= 0 || base_numa_node < 0 || base_numa_node >= 64) return 0;
+#ifdef __linux__
+  std::ifstream f("/sys/devices/system/node/node" + std::to_string(base_numa_node) + "/distance");
+  int cnt = 0;
+  if (f) {
+    int dist = 0;
+    int nid = 0;
+    while (f >> dist) {
+      // On NPS4 Dual EPYC (e.g. 7452), same-socket NUMA nodes have SLIT distance 10..12
+      // while cross-socket xGMI hops have distance 32. Group all nodes with distance <= 16!
+      if (dist > 0 && dist <= 16 && cnt < max_nodes) {
+        out_nodes[cnt++] = nid;
+      }
+      ++nid;
+    }
+  }
+  if (cnt > 0) return cnt;
+#endif
+  out_nodes[0] = base_numa_node;
+  return 1;
+}
+
+#ifdef __linux__
+static const std::pair<bool, cpu_set_t>& ds41_proc_allowed_cpuset() {
   static const std::pair<bool, cpu_set_t> kProcAllowed = []() {
     cpu_set_t cs;
     CPU_ZERO(&cs);
     const bool ok = (sched_getaffinity(0, sizeof(cs), &cs) == 0);
     return std::make_pair(ok, cs);
   }();
+  return kProcAllowed;
+}
+#endif
+
+bool cpu_moe_pin_current_thread_to_numa(int numa_node_id) {
+#ifdef __linux__
+  const auto& proc_aff = ds41_proc_allowed_cpuset();
   if (numa_node_id < 0) {
-    // Negative node_id restores the initial process-wide affinity mask.
-    if (!kProcAllowed.first) return false;
-    cpu_set_t cs = kProcAllowed.second;
+    if (!proc_aff.first) return false;
+    cpu_set_t cs = proc_aff.second;
     return pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) == 0;
   }
   if (numa_node_id >= 64) return false;
@@ -5709,9 +5762,50 @@ bool cpu_moe_pin_current_thread_to_numa(int numa_node_id) {
   int count = 0;
   for (int c : cpus) {
     if (c < 0 || c >= CPU_SETSIZE) continue;
-    if (kProcAllowed.first && !CPU_ISSET(c, &kProcAllowed.second)) continue;
+    if (proc_aff.first && !CPU_ISSET(c, &proc_aff.second)) continue;
     CPU_SET(c, &target);
     ++count;
+  }
+  if (count <= 0) return false;
+  return pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0;
+#else
+  (void)numa_node_id;
+  return false;
+#endif
+}
+
+bool cpu_moe_pin_current_thread_to_numa_smt_or_any(int numa_node_id) {
+#ifdef __linux__
+  if (numa_node_id < 0 || numa_node_id >= 64) return false;
+  const auto cpus = parse_cpu_list_file(
+      "/sys/devices/system/node/node" + std::to_string(numa_node_id) + "/cpulist");
+  if (cpus.empty()) return false;
+  const auto& proc_aff = ds41_proc_allowed_cpuset();
+  // Prefer the upper half (SMT siblings) + cpus[0] (reserved free physical core) on the target NUMA node
+  // so ColdCopyPool staging threads never preempt active CpuMoePool physical workers!
+  std::vector<int> avail;
+  for (int c : cpus) {
+    if (c < 0 || c >= CPU_SETSIZE) continue;
+    if (proc_aff.first && !CPU_ISSET(c, &proc_aff.second)) continue;
+    avail.push_back(c);
+  }
+  if (avail.empty()) return false;
+  cpu_set_t target;
+  CPU_ZERO(&target);
+  int count = 0;
+  if (avail.size() >= 8) {
+    CPU_SET(avail[0], &target);
+    ++count;
+    const size_t half = avail.size() / 2;
+    for (size_t i = half; i < avail.size(); ++i) {
+      CPU_SET(avail[i], &target);
+      ++count;
+    }
+  } else {
+    for (int c : avail) {
+      CPU_SET(c, &target);
+      ++count;
+    }
   }
   if (count <= 0) return false;
   return pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0;

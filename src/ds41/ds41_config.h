@@ -599,12 +599,12 @@ struct Ds41SuperBalExpertCost {
 //   squarely at `nt* ~ 20..28` (~24 for mixed VTQ_T2/T3 Opt265) while scaling cleanly across slabs & topologies.
 inline Ds41SuperBalExpertCost ds41_super_bal_expert_cost(size_t exp_slab_bytes, int nt, bool has_vtq_fast,
                                                          int cc_major = 7, int cpu_threads = 64,
-                                                         int cc_minor = 0) {
+                                                         int cc_minor = 0, double gpu_h2d_ref = 1.10) {
   const double slab_scale = std::max(0.40, static_cast<double>(exp_slab_bytes) / 13824000.0);
   const double ntd = static_cast<double>(std::max(0, nt));
   double cpu_base = (has_vtq_fast ? 0.055 : 0.160) * slab_scale;
   double cpu_slope = has_vtq_fast ? 0.016 : 0.024;
-  double gpu_h2d = 1.10 * slab_scale;
+  double gpu_h2d = gpu_h2d_ref * slab_scale;
   double gpu_slope = 0.0020;
   if (cc_major >= 8) {
     // Ampere/Ada PCIe Gen4 (~26 GB/s H2D + 312+ TFLOPS TC) or Blackwell Gen5 (~56 GB/s H2D):

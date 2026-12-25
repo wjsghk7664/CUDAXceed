@@ -288,6 +288,61 @@ k_linear_q8p_m1_2row_sm80(const __half* __restrict__ A, const int8_t* __restrict
   }
 }
 
+// Volta sm_70+ 2-row/warp M=1 Q8P_BLK32 GEMV:
+// Shares activation loads across 2 output rows, doubles HBM2 MLP, and loads each block-32 scale
+// ONCE per 32 weights (vs twice in the 1-row kernel) with 0-ULP bit-exact FP32 accumulation!
+template <int WARPS, bool OUT_F32>
+__global__ void __launch_bounds__(WARPS * 32, 6)
+k_linear_q8p_m1_2row_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
+                          const __half* __restrict__ S, void* __restrict__ C_void,
+                          int N, int K) {
+  const int wid = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int n0 = (static_cast<int>(blockIdx.x) * WARPS + wid) * 2;
+  if (n0 >= N) return;
+  const int n1 = (n0 + 1 < N) ? (n0 + 1) : n0;
+
+  const int k_blks = K >> 5;
+  const uint4* w16_0 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(n0) * K);
+  const uint4* w16_1 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(n1) * K);
+  const uint4* a8 = reinterpret_cast<const uint4*>(A);
+  const __half* srow0 = S + static_cast<size_t>(n0) * k_blks;
+  const __half* srow1 = S + static_cast<size_t>(n1) * k_blks;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (int kb = lane; kb < k_blks; kb += 32) {
+    const float sc0 = __half2float(__ldg(srow0 + kb));
+    const float sc1 = __half2float(__ldg(srow1 + kb));
+    const int c0 = kb * 2;
+    const uint4 w0_lo = __ldg(w16_0 + c0 + 0);
+    const uint4 w1_lo = __ldg(w16_1 + c0 + 0);
+    const uint4 a0 = __ldg(a8 + c0 * 2 + 0);
+    const uint4 a1 = __ldg(a8 + c0 * 2 + 1);
+    const float p0_lo = dot_s8x16_f16x16_div256_f32(w0_lo, a0, a1);
+    const float p1_lo = dot_s8x16_f16x16_div256_f32(w1_lo, a0, a1);
+    const uint4 w0_hi = __ldg(w16_0 + c0 + 1);
+    const uint4 w1_hi = __ldg(w16_1 + c0 + 1);
+    const uint4 a2 = __ldg(a8 + c0 * 2 + 2);
+    const uint4 a3 = __ldg(a8 + c0 * 2 + 3);
+    const float p0_hi = dot_s8x16_f16x16_div256_f32(w0_hi, a2, a3);
+    const float p1_hi = dot_s8x16_f16x16_div256_f32(w1_hi, a2, a3);
+    acc0 = fmaf(p0_lo + p0_hi, sc0, acc0);
+    acc1 = fmaf(p1_lo + p1_hi, sc1, acc1);
+  }
+  acc0 = warp_sum_v(acc0) * 256.0f;
+  acc1 = warp_sum_v(acc1) * 256.0f;
+  if (lane == 0) {
+    if constexpr (OUT_F32) {
+      reinterpret_cast<float*>(C_void)[n0] = acc0;
+      if (n0 + 1 < N) reinterpret_cast<float*>(C_void)[n0 + 1] = acc1;
+    } else {
+      reinterpret_cast<__half*>(C_void)[n0] = __float2half(acc0);
+      if (n0 + 1 < N) reinterpret_cast<__half*>(C_void)[n0 + 1] = __float2half(acc1);
+    }
+  }
+}
+
 template <int WARPS, bool OUT_F32>
 __global__ void __launch_bounds__(WARPS * 32, VX_CLAMP_MIN_BLOCKS(WARPS * 32, 8))
 k_linear_q8p_m1_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
@@ -1259,6 +1314,9 @@ void dispatch_linear_q8p_sm70(const __half* A, const int8_t* W, const __half* S,
     } else if (cc_maj_q8 >= 8 && N >= 2048) {
       const int grd = (N + 7) / 8;
       k_linear_q8p_m1_2row_sm80<4, OUT_F32><<<grd, 128, 0, stream>>>(A, W, S, C, N, K);
+    } else if (N >= 1536 && (K & 31) == 0 && (K >> 5) >= 32) {
+      const int grd = (N + 7) / 8;  // 4 warps/CTA * 2 rows/warp = 8 rows/CTA -> high SM saturation!
+      k_linear_q8p_m1_2row_sm70<4, OUT_F32><<<grd, 128, 0, stream>>>(A, W, S, C, N, K);
     } else if (N <= 1024) {
       const int grd = (N + 1) / 2;
       k_linear_q8p_m1_sm70<2, OUT_F32><<<grd, 64, 0, stream>>>(A, W, S, C, N, K);

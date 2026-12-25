@@ -596,6 +596,32 @@ inline int32_t hsum8_i32_avx2(__m256i v) noexcept {
   return _mm_cvtsi128_si32(s);
 }
 
+static void nt_memcpy_avx2_impl(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+  size_t i = 0;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+  const size_t head = (32u - (addr & 31u)) & 31u;
+  if (head > 0 && head <= n) {
+    std::memcpy(dst, src, head);
+    i = head;
+  }
+  for (; i + 128u <= n; i += 128u) {
+    __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+    __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64));
+    __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32), v1);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64), v2);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96), v3);
+  }
+  for (; i + 32u <= n; i += 32u) {
+    __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+  }
+  if (i < n) std::memcpy(dst + i, src + i, n - i);
+  _mm_sfence();
+}
+
 inline void pf_bytes_avx2(const uint8_t* p, size_t n) noexcept {
   const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{63};
   const uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
@@ -2926,7 +2952,7 @@ std::vector<WorkerCore> discover_physical_cores_portable(int& current_pkg_out) {
 
 #endif
 
-void select_worker_topology(int gpu_numa_node, int n_threads_req,
+void select_worker_topology(int gpu_numa_node, int n_threads_req, bool reserve_copy_cores,
                             std::vector<WorkerCore>& selected_out,
                             std::vector<int>& numa_nodes_out,
                             std::vector<int>& reserved_cpus_out) {
@@ -3006,7 +3032,9 @@ void select_worker_topology(int gpu_numa_node, int n_threads_req,
   }
 
   const int total_phys = static_cast<int>(phys.size());
-  const int n_reserve = (total_phys >= 32) ? 4 : ((local_all.size() >= 16) ? 2 : 0);
+  const int n_reserve = reserve_copy_cores
+                            ? ((total_phys >= 32) ? 4 : ((local_all.size() >= 16) ? 2 : 0))
+                            : 0;
   std::vector<WorkerCore> local_reserved, local_usable;
   for (const auto& c : local_all) {
     if (static_cast<int>(local_reserved.size()) < n_reserve && c.numa_node == reserve_node) {
@@ -3170,7 +3198,7 @@ void pin_worker_thread(const WorkerCore& wc, int tid) noexcept {
 #endif
 
 struct M5CpuMoePool::Impl {
-  static constexpr uint64_t kSpinNs = 2'000'000ull;  // ~2 ms spin before parking in futex / condvar
+  static constexpr uint64_t kSpinNs = 10'000'000ull;  // ~10 ms spin before parking (covers MTP draft & dense layers)
 
   struct UpJob {
     int task_id = 0;
@@ -3191,10 +3219,11 @@ struct M5CpuMoePool::Impl {
   };
   static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "futex requires 32-bit atomic");
 
-  static constexpr int kMaxNumaBuckets = 4;
+  static constexpr int kMaxNumaBuckets = 16;
 
-  struct alignas(64) BucketCursor {
-    std::atomic<int32_t> next{0};
+  struct alignas(64) NumaBucketQueue {
+    std::atomic<int32_t> next_item{0};
+    int32_t beg = 0;
     int32_t end = 0;
   };
 
@@ -3203,8 +3232,7 @@ struct M5CpuMoePool::Impl {
     std::atomic<int32_t> active_workers{0};
     int32_t total_items = 0;
     int32_t phase_kind = 0;  // 0 = prep_x, 1 = phase1_up, 2 = phase2_down, 3 = phase3_reduce
-    int32_t n_buckets = 0;   // > 1 => per-NUMA-socket bucket work-stealing (100% local DDR4 reads!)
-    BucketCursor buckets[kMaxNumaBuckets];
+    bool use_numa_queues = false;
   };
 
   struct ExecCtx {
@@ -3224,13 +3252,20 @@ struct M5CpuMoePool::Impl {
   };
 
   bool has_avx2 = false;
+  bool numa_sched_enabled = true;
   std::vector<WorkerCore> cores;
   std::vector<int> numa_nodes;
+  std::vector<std::vector<int>> pkg_numa_groups;
   std::vector<int> reserved_cpus;
   int n_workers = 1;
+  int n_buckets = 1;
+  int node_to_bucket[64];
+  std::vector<std::vector<int>> worker_steal_order;
+  std::vector<int32_t> numa_order;
 
   SyncLine sync{};
   WorkLine work{};
+  NumaBucketQueue numa_q[kMaxNumaBuckets];
 #if !defined(__linux__)
   std::mutex cv_mu;
   std::condition_variable cv;
@@ -3256,33 +3291,62 @@ struct M5CpuMoePool::Impl {
   std::vector<int32_t> compact_rows;
   std::vector<UpJob> up_jobs;
   std::vector<DownJob> down_jobs;
-  std::vector<UpJob> tmp_up_buckets[kMaxNumaBuckets];
-  std::vector<DownJob> tmp_down_buckets[kMaxNumaBuckets];
-  std::vector<int> worker_bucket;
 
   std::vector<std::thread> workers;
 
-  int node_to_bucket(int node_id) const noexcept {
-    if (node_id < 0 || numa_nodes.size() <= 1) return 0;
-    const int nb = static_cast<int>(std::min<size_t>(numa_nodes.size(), static_cast<size_t>(kMaxNumaBuckets)));
-    for (int i = 0; i < nb; ++i) {
-      if (numa_nodes[static_cast<size_t>(i)] == node_id) return i;
-    }
-    return node_id % nb;
-  }
-
-  Impl(int gpu_numa_node, int n_threads) {
+  Impl(int gpu_numa_node, int n_threads, bool reserve_copy_cores) {
 #if defined(VX_M5_X86)
     const auto isa = vx::platform::isa_flags();
     has_avx2 = isa.avx2 && isa.fma && isa.f16c;
 #else
     has_avx2 = false;
 #endif
-    select_worker_topology(gpu_numa_node, n_threads, cores, numa_nodes, reserved_cpus);
+    select_worker_topology(gpu_numa_node, n_threads, reserve_copy_cores, cores, numa_nodes, reserved_cpus);
     n_workers = static_cast<int>(cores.size());
-    worker_bucket.resize(static_cast<size_t>(n_workers), 0);
+    numa_sched_enabled = (parse_m5_tristate_env("VX_M5_NUMA_SCHED", std::getenv("VX_M5_NUMA_SCHED")) != M5TriState::Off);
+    const bool no_cross_sock_steal =
+        (parse_m5_tristate_env("VX_M5_NO_CROSS_SOCKET_STEAL", std::getenv("VX_M5_NO_CROSS_SOCKET_STEAL")) == M5TriState::On);
+    for (int i = 0; i < 64; ++i) node_to_bucket[i] = -1;
+    n_buckets = 0;
+    std::vector<int> bucket_pkg;
+    std::map<int, std::vector<int>> pkg_to_nodes;
+    for (int nd : numa_nodes) {
+      if (nd >= 0 && nd < 64 && node_to_bucket[nd] < 0 && n_buckets < kMaxNumaBuckets) {
+        node_to_bucket[nd] = n_buckets++;
+        int pkg = 0;
+        for (const auto& c : cores) {
+          if (c.numa_node == nd) { pkg = c.package; break; }
+        }
+        bucket_pkg.push_back(pkg);
+        pkg_to_nodes[pkg].push_back(nd);
+      }
+    }
+    pkg_numa_groups.clear();
+    for (auto& kv : pkg_to_nodes) {
+      if (!kv.second.empty()) pkg_numa_groups.push_back(std::move(kv.second));
+    }
+    if (n_buckets <= 0) {
+      n_buckets = 1;
+      bucket_pkg.push_back(0);
+    }
+    worker_steal_order.resize(static_cast<size_t>(n_workers));
     for (int tid = 0; tid < n_workers; ++tid) {
-      worker_bucket[static_cast<size_t>(tid)] = node_to_bucket(cores[static_cast<size_t>(tid)].numa_node);
+      const int my_nd = cores[static_cast<size_t>(tid)].numa_node;
+      const int my_pkg = cores[static_cast<size_t>(tid)].package;
+      const int my_b = (my_nd >= 0 && my_nd < 64 && node_to_bucket[my_nd] >= 0) ? node_to_bucket[my_nd] : 0;
+      auto& ord = worker_steal_order[static_cast<size_t>(tid)];
+      ord.reserve(static_cast<size_t>(n_buckets));
+      ord.push_back(my_b);
+      for (int off = 1; off < n_buckets; ++off) {
+        const int b = (my_b + off) % n_buckets;
+        if (bucket_pkg[static_cast<size_t>(b)] == my_pkg) ord.push_back(b);
+      }
+      if (!no_cross_sock_steal || pkg_numa_groups.size() < 2) {
+        for (int off = 1; off < n_buckets; ++off) {
+          const int b = (my_b + off) % n_buckets;
+          if (bucket_pkg[static_cast<size_t>(b)] != my_pkg) ord.push_back(b);
+        }
+      }
     }
     workers.reserve(static_cast<size_t>(n_workers));
     try {
@@ -3418,16 +3482,14 @@ struct M5CpuMoePool::Impl {
 
       const int total = work.total_items;
       const int kind = work.phase_kind;
-      const int nb = work.n_buckets;
-      if (nb > 1) {
-        const int my_b = (worker_bucket[static_cast<size_t>(tid)] < nb) ? worker_bucket[static_cast<size_t>(tid)] : 0;
-        for (int step = 0; step < nb; ++step) {
-          const int b = (my_b + step < nb) ? (my_b + step) : (my_b + step - nb);
-          const int bend = work.buckets[b].end;
+      if (work.use_numa_queues) {
+        const auto& ord = worker_steal_order[static_cast<size_t>(tid)];
+        for (int b : ord) {
+          const int b_end = numa_q[b].end;
           while (true) {
-            const int idx = work.buckets[b].next.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= bend) break;
-            run_phase_item(kind, idx);
+            const int p = numa_q[b].next_item.fetch_add(1, std::memory_order_relaxed);
+            if (p >= b_end) break;
+            run_phase_item(kind, numa_order[static_cast<size_t>(p)]);
           }
         }
       } else {
@@ -3448,6 +3510,7 @@ struct M5CpuMoePool::Impl {
       for (int i = 0; i < total_items; ++i) run_phase_item(phase_kind, i);
       return;
     }
+    work.use_numa_queues = false;
     work.next_item.store(0, std::memory_order_relaxed);
     work.total_items = total_items;
     work.phase_kind = phase_kind;
@@ -3607,38 +3670,8 @@ struct M5CpuMoePool::Impl {
     // Phase 1: Sub-expert `up` + `clamped_relu2` + `h` prepare + exact ReLU^2 zero-block mask.
     // 4-block work-stealing chunks minimize atomic overhead during 1x/2x decode while T=32 decode-once
     // multi-cell AVX2 INT8 kernels eliminate up to 8x redundant VTQ trellis decodes during prefill.
-    const int nb_numa = static_cast<int>(std::min<size_t>(numa_nodes.size(), static_cast<size_t>(kMaxNumaBuckets)));
-    bool use_numa_buckets = false;
-    if (nb_numa > 1) {
-      for (int t = 0; t < n_tasks; ++t) {
-        if (task_ff[static_cast<size_t>(t)] > 0 && tasks[t].numa_node >= 0) {
-          use_numa_buckets = true;
-          break;
-        }
-      }
-    }
-
-    const int up_blk_chunk = (active_tasks <= 12 && n_workers >= 32) ? 2 : 4;
+    const int up_blk_chunk = (active_tasks <= 16) ? 1 : ((active_tasks <= 32) ? 2 : 4);
     up_jobs.clear();
-    if (use_numa_buckets) {
-      for (int b = 0; b < nb_numa; ++b) tmp_up_buckets[b].clear();
-      for (int t = 0; t < n_tasks; ++t) {
-        const int tk_ff = task_ff[static_cast<size_t>(t)];
-        if (tk_ff <= 0) continue;
-        const int bk = (tasks[t].numa_node >= 0) ? node_to_bucket(tasks[t].numa_node) : (t % nb_numa);
-        const int nb_ff_t = tk_ff / 128;
-        for (int b0 = 0; b0 < nb_ff_t; b0 += up_blk_chunk) {
-          tmp_up_buckets[bk].push_back({t, b0, std::min(nb_ff_t, b0 + up_blk_chunk)});
-        }
-      }
-      int b_beg[kMaxNumaBuckets] = {}, b_end[kMaxNumaBuckets] = {};
-      for (int b = 0; b < nb_numa; ++b) {
-        b_beg[b] = static_cast<int>(up_jobs.size());
-        up_jobs.insert(up_jobs.end(), tmp_up_buckets[b].begin(), tmp_up_buckets[b].end());
-        b_end[b] = static_cast<int>(up_jobs.size());
-      }
-      dispatch_phase(1, static_cast<int>(up_jobs.size()), nb_numa, b_beg, b_end);
-    } else {
       for (int t = 0; t < n_tasks; ++t) {
         const int tk_ff = task_ff[static_cast<size_t>(t)];
         if (tk_ff <= 0) continue;
@@ -3647,32 +3680,66 @@ struct M5CpuMoePool::Impl {
           up_jobs.push_back({t, b0, std::min(nb_ff_t, b0 + up_blk_chunk)});
         }
       }
-      dispatch_phase(1, static_cast<int>(up_jobs.size()));
-    }
+    auto dispatch_numa_aware = [&](int phase_kind, int total_items, auto&& get_task_id) {
+      if (total_items <= 1 || n_workers <= 1 || n_buckets <= 1 || !numa_sched_enabled) {
+        dispatch_phase(phase_kind, total_items);
+        return;
+      }
+      int cnt[kMaxNumaBuckets] = {};
+      bool any_mapped = false;
+      for (int i = 0; i < total_items; ++i) {
+        const int nd = tasks[get_task_id(i)].numa_node;
+        const int b = (nd >= 0 && nd < 64 && node_to_bucket[nd] >= 0) ? node_to_bucket[nd] : -1;
+        if (b >= 0) {
+          ++cnt[b];
+          any_mapped = true;
+        } else {
+          ++cnt[i % n_buckets];
+        }
+      }
+      if (!any_mapped) {
+        dispatch_phase(phase_kind, total_items);
+        return;
+      }
+      int cur[kMaxNumaBuckets] = {};
+      int pos = 0;
+      for (int b = 0; b < n_buckets; ++b) {
+        numa_q[b].beg = pos;
+        cur[b] = pos;
+        pos += cnt[b];
+        numa_q[b].end = pos;
+        numa_q[b].next_item.store(numa_q[b].beg, std::memory_order_relaxed);
+      }
+      numa_order.resize(static_cast<size_t>(total_items));
+      for (int i = 0; i < total_items; ++i) {
+        const int nd = tasks[get_task_id(i)].numa_node;
+        const int b = (nd >= 0 && nd < 64 && node_to_bucket[nd] >= 0) ? node_to_bucket[nd] : (i % n_buckets);
+        numa_order[static_cast<size_t>(cur[b]++)] = i;
+      }
+      work.use_numa_queues = true;
+      work.total_items = total_items;
+      work.phase_kind = phase_kind;
+      work.active_workers.store(n_workers, std::memory_order_relaxed);
+      sync.phase_gen.fetch_add(1u, std::memory_order_seq_cst);
+      if (sync.waiters.load(std::memory_order_seq_cst) > 0u) wake_all_workers();
+      uint32_t spins = 0;
+      while (work.active_workers.load(std::memory_order_acquire) != 0) {
+        m5_cpu_pause();
+        if (++spins > 1000000u) {
+          std::this_thread::yield();
+          spins = 0;
+        }
+      }
+    };
+
+    dispatch_numa_aware(1, static_cast<int>(up_jobs.size()),
+                        [&](int i) { return up_jobs[static_cast<size_t>(i)].task_id; });
 
     // Phase 2: Sub-expert `down` with exact zero-block skipping and T=32 decode-once multi-cell AVX2 INT8.
     int down_chunk = 128;
-    if ((active_tasks <= 2 || (active_tasks <= 10 && n_workers >= 32)) && D_lat >= 256) down_chunk = 32;
-    else if (active_tasks <= 4 || (active_tasks <= 24 && n_workers >= 32)) down_chunk = 64;
+    if (active_tasks <= 12 && D_lat >= 256) down_chunk = 32;
+    else if (active_tasks <= 24 && D_lat >= 256) down_chunk = 64;
     down_jobs.clear();
-    if (use_numa_buckets) {
-      for (int b = 0; b < nb_numa; ++b) tmp_down_buckets[b].clear();
-      for (int t = 0; t < n_tasks; ++t) {
-        if (task_ff[static_cast<size_t>(t)] <= 0) continue;
-        const int bk = (tasks[t].numa_node >= 0) ? node_to_bucket(tasks[t].numa_node) : (t % nb_numa);
-        const int eff_chunk = tasks[t].w_dn_neuron_major ? 128 : down_chunk;
-        for (int d0 = 0; d0 < D_lat; d0 += eff_chunk) {
-          tmp_down_buckets[bk].push_back({t, d0, std::min(D_lat, d0 + eff_chunk)});
-        }
-      }
-      int b_beg[kMaxNumaBuckets] = {}, b_end[kMaxNumaBuckets] = {};
-      for (int b = 0; b < nb_numa; ++b) {
-        b_beg[b] = static_cast<int>(down_jobs.size());
-        down_jobs.insert(down_jobs.end(), tmp_down_buckets[b].begin(), tmp_down_buckets[b].end());
-        b_end[b] = static_cast<int>(down_jobs.size());
-      }
-      dispatch_phase(2, static_cast<int>(down_jobs.size()), nb_numa, b_beg, b_end);
-    } else {
       for (int t = 0; t < n_tasks; ++t) {
         if (task_ff[static_cast<size_t>(t)] <= 0) continue;
         // Neuron-Major VTQ_NM requires 128-element aligned output blocks for inverse R_64 transform.
@@ -3681,8 +3748,8 @@ struct M5CpuMoePool::Impl {
           down_jobs.push_back({t, d0, std::min(D_lat, d0 + eff_chunk)});
         }
       }
-      dispatch_phase(2, static_cast<int>(down_jobs.size()));
-    }
+    dispatch_numa_aware(2, static_cast<int>(down_jobs.size()),
+                        [&](int i) { return down_jobs[static_cast<size_t>(i)].task_id; });
 
     // Final Reduce: sum compact cell_out[0..total_cells) into z_out in strict task index order (0..n_tasks-1).
     const size_t reduce_elems = static_cast<size_t>(total_cells) * static_cast<size_t>(D_lat);
@@ -3751,14 +3818,16 @@ M5ScopedNumaPin::~M5ScopedNumaPin() noexcept {
 #endif
 }
 
-M5CpuMoePool::M5CpuMoePool(int gpu_numa_node, int n_threads)
-    : impl_(std::make_unique<Impl>(gpu_numa_node, n_threads)) {}
+M5CpuMoePool::M5CpuMoePool(int gpu_numa_node, int n_threads, bool reserve_copy_cores)
+    : impl_(std::make_unique<Impl>(gpu_numa_node, n_threads, reserve_copy_cores)) {}
 
 M5CpuMoePool::~M5CpuMoePool() = default;
 
 int M5CpuMoePool::num_threads() const { return impl_->n_workers; }
 
 const std::vector<int>& M5CpuMoePool::numa_nodes() const { return impl_->numa_nodes; }
+
+const std::vector<std::vector<int>>& M5CpuMoePool::package_numa_groups() const { return impl_->pkg_numa_groups; }
 
 const std::vector<int>& M5CpuMoePool::reserved_cpus() const { return impl_->reserved_cpus; }
 
@@ -3838,6 +3907,60 @@ uint8_t* M5CpuMoePool::alloc_numa_interleaved(size_t bytes, const std::vector<in
 #endif
 }
 
+void M5CpuMoePool::bind_numa_range(void* base, size_t offset, size_t bytes, int numa_node) {
+  if (!base || bytes == 0 || numa_node < 0) return;
+#if defined(__linux__) && defined(SYS_mbind)
+  constexpr size_t kMaskWords = 16;
+  constexpr size_t kBitsPerWord = sizeof(unsigned long) * 8;
+  constexpr int kMaxNodes = static_cast<int>(kMaskWords * kBitsPerWord);
+  if (numa_node >= kMaxNodes - 1) return;
+  const long page_sz_l = ::sysconf(_SC_PAGESIZE);
+  const size_t page_sz = (page_sz_l > 0) ? static_cast<size_t>(page_sz_l) : 4096u;
+  const uintptr_t raw0 = reinterpret_cast<uintptr_t>(base) + offset;
+  const uintptr_t raw1 = raw0 + bytes;
+  const uintptr_t p0 = (raw0 + page_sz - 1u) & ~(page_sz - 1u);
+  const uintptr_t p1 = raw1 & ~(page_sz - 1u);
+  if (p1 <= p0) return;
+  unsigned long mask[kMaskWords] = {};
+  mask[static_cast<size_t>(numa_node) / kBitsPerWord] = 1ul << (static_cast<size_t>(numa_node) % kBitsPerWord);
+  const unsigned long maxnode = static_cast<unsigned long>(numa_node + 2);
+  (void)::syscall(SYS_mbind, reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0),
+                  2 /* MPOL_BIND */, mask, maxnode, 0ul);
+#else
+  (void)offset;
+#endif
+}
+
+void M5CpuMoePool::bind_numa_interleaved_range(void* base, size_t offset, size_t bytes, const std::vector<int>& nodes) {
+  if (!base || bytes == 0 || nodes.empty()) return;
+#if defined(__linux__) && defined(SYS_mbind)
+  constexpr size_t kMaskWords = 16;
+  constexpr size_t kBitsPerWord = sizeof(unsigned long) * 8;
+  constexpr int kMaxNodes = static_cast<int>(kMaskWords * kBitsPerWord);
+  const long page_sz_l = ::sysconf(_SC_PAGESIZE);
+  const size_t page_sz = (page_sz_l > 0) ? static_cast<size_t>(page_sz_l) : 4096u;
+  const uintptr_t raw0 = reinterpret_cast<uintptr_t>(base) + offset;
+  const uintptr_t raw1 = raw0 + bytes;
+  const uintptr_t p0 = (raw0 + page_sz - 1u) & ~(page_sz - 1u);
+  const uintptr_t p1 = raw1 & ~(page_sz - 1u);
+  if (p1 <= p0) return;
+  unsigned long mask[kMaskWords] = {};
+  int max_nd = -1;
+  for (int nd : nodes) {
+    if (nd >= 0 && nd < kMaxNodes - 1) {
+      mask[static_cast<size_t>(nd) / kBitsPerWord] |= (1ul << (static_cast<size_t>(nd) % kBitsPerWord));
+      if (nd > max_nd) max_nd = nd;
+    }
+  }
+  if (max_nd < 0) return;
+  const unsigned long maxnode = static_cast<unsigned long>(max_nd + 2);
+  (void)::syscall(SYS_mbind, reinterpret_cast<void*>(p0), static_cast<size_t>(p1 - p0),
+                  3 /* MPOL_INTERLEAVE */, mask, maxnode, 0ul);
+#else
+  (void)offset;
+#endif
+}
+
 void M5CpuMoePool::free_numa_interleaved(uint8_t* ptr, size_t bytes) {
   if (!ptr || bytes == 0) return;
 #if defined(__linux__)
@@ -3846,6 +3969,24 @@ void M5CpuMoePool::free_numa_interleaved(uint8_t* ptr, size_t bytes) {
   (void)bytes;
   vx::platform::free_aligned_bytes(ptr);
 #endif
+}
+
+void M5CpuMoePool::nt_memcpy(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept {
+  if (!dst || !src || bytes == 0) return;
+#if defined(VX_M5_X86)
+  static const bool kHasAvx2 = []() -> bool {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("avx2");
+#else
+    return false;
+#endif
+  }();
+  if (kHasAvx2 && bytes >= 4096u) {
+    nt_memcpy_avx2_impl(dst, src, bytes);
+    return;
+  }
+#endif
+  std::memcpy(dst, src, bytes);
 }
 
 }  // namespace vx::mistral5

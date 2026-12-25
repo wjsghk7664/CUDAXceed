@@ -29,6 +29,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__AVX2__) && !defined(__CUDA_ARCH__)
+#include <immintrin.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -532,7 +535,11 @@ struct MoeLayerWeights {
   std::vector<uint32_t> exp_hits;     // [E_l]: LFU access frequency (aged periodically)
   std::vector<uint64_t> exp_last_used;  // [E_l]: LRU timestamp
   std::vector<uint8_t> remote_exp;      // [E_l]: 1 if owned by 40GbE RemoteAux worker
+  std::vector<int8_t> exp_numa;         // [E_l]: OS NUMA node owning host_up_raw/host_down_raw (-1 = interleaved)
   uint64_t cache_tick = 0;
+  inline int exp_numa_loc(int le) const {
+    return (le >= 0 && static_cast<size_t>(le) < exp_numa.size()) ? static_cast<int>(exp_numa[static_cast<size_t>(le)]) : static_cast<int>(host_numa_node);
+  }
 
   bool is_all_resident() const { return all_live_resident; }
   bool has_gpu_static_table() const {
@@ -736,6 +743,27 @@ struct RankCtx {
   cudaEvent_t meta_done[2] = {};
   int meta_parity = 0;
   bool meta_inflight[2] = {false, false};
+  // Cycle 3B: 64-slot HBM2 VRAM Packed Single-Memcpy Metadata Ring (320 KB VRAM + 320 KB pinned host).
+  // Packs all 7 metadata arrays into 1 contiguous 68..4800 B burst -> 1x HtoD memcpy into L2-cached HBM2,
+  // eliminating 7x tiny HtoD copies, 2-slot host stalls, AND Volta sm_70 PCIe mapped-read stalls!
+  static constexpr int kZcMetaSlots = 64;
+  static constexpr int kZcMetaMaxNg = 64;
+  static constexpr int kZcMetaMaxCells = 256;
+  static constexpr size_t kZcMetaSlotBytes = 5120;  // >= 64*(8+8+4)+4+256*(4+4+4) + alignment slack
+  struct alignas(64) ZcMetaSlot {
+    uint8_t raw[kZcMetaSlotBytes];
+  };
+  ZcMetaSlot* h_zc_meta = nullptr;
+  ZcMetaSlot* d_zc_meta = nullptr;
+  cudaEvent_t zc_meta_done[kZcMetaSlots] = {};
+  bool zc_meta_inflight[kZcMetaSlots] = {};
+  int zc_meta_pos = 0;
+  // Cycle 3B: Mapped device aliases for h_cpu_z_out[0..1] (zero-copy PCIe fold for decode/MTP R <= 16)
+  float* d_cpu_z_out_mapped[2] = {};
+  // Cycle 4A: 32-slot pinned ring for live 8-byte d_static_up_ptr / d_static_dn_ptr LFU+LRU updates
+  static constexpr int kPromoPtrSlots = 32;
+  uint64_t* h_promo_ptrs = nullptr;
+  int promo_ptr_pos = 0;
   cudaEvent_t sc_ready = nullptr;
   cudaEvent_t router_ready = nullptr;
   cudaEvent_t d2h_ready = nullptr;
@@ -1537,6 +1565,7 @@ struct Mistral5Engine::Impl {
   bool vtq_prefill_f16 = true;
   bool graphs_enabled = false;
   bool seg_graphs_enabled = false;
+  bool seg_s3_enabled = false;
   bool ra_balance_enabled = true;
   // S3 Hybrid CPU MoE + Dynamic LFU/LRU VRAM Cache controls & reusable host scratch
   std::unique_ptr<M5CpuMoePool> cpu_moe;
@@ -1615,7 +1644,33 @@ struct Mistral5Engine::Impl {
 
     ~S3CopyPool() { shutdown(); }
 
+    static inline void nt_memcpy(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+      M5CpuMoePool::nt_memcpy(dst, src, n);
+    }
+
+    static inline void copy_slice(uint8_t* dst, const uint8_t* src, size_t n, int part, int total_parts) noexcept {
+      if (n == 0) return;
+      const size_t b0 = ((static_cast<size_t>(part) * n) / static_cast<size_t>(total_parts)) & ~size_t(63);
+      const size_t b1 = (part + 1 == total_parts)
+                            ? n
+                            : (((static_cast<size_t>(part + 1) * n) / static_cast<size_t>(total_parts)) & ~size_t(63));
+      if (b1 > b0) nt_memcpy(dst + b0, src + b0, b1 - b0);
+    }
+
     void copy_part(int part) const noexcept {
+      if (ob < total_parts) {
+        // Byte-stripe every expert across all threads (eliminates ragged size skew & single-expert stall!)
+        for (int k = 0; k < ob; ++k) {
+          const int le = les[k];
+          const size_t ub = (dst_up_offs && dst_dn_offs) ? moe->exp_up_bytes_loc(le) : moe->up_exp_bytes;
+          const size_t db = (dst_up_offs && dst_dn_offs) ? moe->exp_dn_bytes_loc(le) : moe->down_exp_bytes;
+          const size_t uo = (dst_up_offs && dst_dn_offs) ? dst_up_offs[k] : (static_cast<size_t>(k) * ub);
+          const size_t doff = (dst_up_offs && dst_dn_offs) ? dst_dn_offs[k] : (static_cast<size_t>(k) * db);
+          if (ub > 0) copy_slice(dst_up + uo, moe->host_up_raw(le), ub, part, total_parts);
+          if (db > 0) copy_slice(dst_dn + doff, moe->host_down_raw(le), db, part, total_parts);
+        }
+        return;
+      }
       const int k0 = (part * ob) / total_parts;
       const int k1 = ((part + 1) * ob) / total_parts;
       if (dst_up_offs && dst_dn_offs) {
@@ -1623,16 +1678,16 @@ struct Mistral5Engine::Impl {
           const int le = les[k];
           const size_t ub = moe->exp_up_bytes_loc(le);
           const size_t db = moe->exp_dn_bytes_loc(le);
-          if (ub > 0) std::memcpy(dst_up + dst_up_offs[k], moe->host_up_raw(le), ub);
-          if (db > 0) std::memcpy(dst_dn + dst_dn_offs[k], moe->host_down_raw(le), db);
+          if (ub > 0) nt_memcpy(dst_up + dst_up_offs[k], moe->host_up_raw(le), ub);
+          if (db > 0) nt_memcpy(dst_dn + dst_dn_offs[k], moe->host_down_raw(le), db);
         }
       } else {
         const size_t ub = moe->up_exp_bytes;
         const size_t db = moe->down_exp_bytes;
         for (int k = k0; k < k1; ++k) {
           const int le = les[k];
-          std::memcpy(dst_up + static_cast<size_t>(k) * ub, moe->host_up_raw(le), ub);
-          std::memcpy(dst_dn + static_cast<size_t>(k) * db, moe->host_down_raw(le), db);
+          nt_memcpy(dst_up + static_cast<size_t>(k) * ub, moe->host_up_raw(le), ub);
+          nt_memcpy(dst_dn + static_cast<size_t>(k) * db, moe->host_down_raw(le), db);
         }
       }
     }
@@ -1674,7 +1729,7 @@ struct Mistral5Engine::Impl {
                     uint8_t* h_up, uint8_t* h_dn,
                     const uint64_t* up_offs = nullptr, const uint64_t* dn_offs = nullptr) noexcept {
       if (n_exp <= 0) return;
-      const int n_bg = std::min(static_cast<int>(workers.size()), n_exp - 1);
+      const int n_bg = static_cast<int>(workers.size());
       if (n_bg <= 0) {
         if (up_offs && dn_offs) {
           for (int k = 0; k < n_exp; ++k) {

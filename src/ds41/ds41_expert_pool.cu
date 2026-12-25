@@ -18,6 +18,8 @@
 #endif
 #ifdef __linux__
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -34,103 +36,128 @@ namespace {
 
 std::atomic<int> g_runtime_tail_skip{-1};
 
-// Pack #DS3C: Race-free 3-thread parallel memcpy helper (`w1 | w3 | w2` or 3-way split) using clean
-// mutex + condition_variable (zero lost-wakeup deadlock, zero spin-wait CPU burn under cgroup cpu.max).
+// Scoped Linux affinity guard so cudaMallocHost staging slabs physically fault on the GPU's PCIe NUMA node.
+struct ScopedGpuNumaPin {
+#if defined(__linux__)
+  cpu_set_t prev_{};
+  bool saved_ = false;
+  explicit ScopedGpuNumaPin(int numa_node) {
+    if (numa_node >= 0) {
+      CPU_ZERO(&prev_);
+      if (pthread_getaffinity_np(pthread_self(), sizeof(prev_), &prev_) == 0) {
+        if (cpu_moe_pin_current_thread_to_numa(numa_node)) saved_ = true;
+      }
+    }
+  }
+  ~ScopedGpuNumaPin() {
+    if (saved_) (void)pthread_setaffinity_np(pthread_self(), sizeof(prev_), &prev_);
+  }
+#else
+  explicit ScopedGpuNumaPin(int) {}
+#endif
+};
+
+// Multi-slot lock-free 3-thread AVX2-NT parallel memcpy helper (`w1 | w3 | w2` or 3-way split).
+// Up to 4 concurrent TP+EP-4 GPU ranks acquire independent slots with ZERO global mutex contention,
+// pinning helpers to the GPU's physical PCIe NUMA node (e.g. NUMA 5 on 6xV100 EPYC) and using
+// `_mm256_stream_si256` non-temporal stores so CpuMoePool L2/L3 caches are never evicted!
 class ColdCopyPool {
  public:
+  static constexpr int kNumSlots = 4;
+
   static ColdCopyPool& instance() {
     static ColdCopyPool pool;
     return pool;
   }
 
-  static ColdCopyPool& for_device(int dev_id) {
-    static ColdCopyPool pools[4];
-    return pools[(dev_id >= 0 ? dev_id : 0) & 3];
-  }
-
   void copy3(uint8_t* d0, const uint8_t* s0, size_t n0,
              uint8_t* d1, const uint8_t* s1, size_t n1,
-             uint8_t* d2, const uint8_t* s2, size_t n2) {
-    std::unique_lock<std::mutex> call_lk(call_mu_, std::try_to_lock);
-    if (!call_lk.owns_lock()) {
-      cpu_moe_memcpy_nt(d0, s0, n0);
-      cpu_moe_memcpy_nt(d1, s1, n1);
-      cpu_moe_memcpy_nt(d2, s2, n2);
+             uint8_t* d2, const uint8_t* s2, size_t n2,
+             int gpu_numa_node = -1, int slot_hint = 0) {
+    const int base_si = slot_hint & (kNumSlots - 1);
+    for (int off = 0; off < kNumSlots; ++off) {
+      const int si = (base_si + off) & (kNumSlots - 1);
+      auto& sl = slots_[si];
+      std::unique_lock<std::mutex> call_lk(sl.call_mu, std::try_to_lock);
+      if (!call_lk.owns_lock()) continue;
+      sl.ensure_started(gpu_numa_node);
+      {
+        std::lock_guard<std::mutex> lk(sl.mu);
+        sl.dst[0] = d1; sl.src[0] = s1; sl.len[0] = n1;
+        sl.dst[1] = d2; sl.src[1] = s2; sl.len[1] = n2;
+        sl.pending = 2;
+        ++sl.gen;
+      }
+      sl.cv_work.notify_all();
+      if (n0 > 0) cpu_moe_memcpy_nt(d0, s0, n0);
+      std::unique_lock<std::mutex> lk(sl.mu);
+      sl.cv_done.wait(lk, [&]() { return sl.pending == 0; });
       return;
     }
-    ensure_started();
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      dst_[0] = d1; src_[0] = s1; len_[0] = n1;
-      dst_[1] = d2; src_[1] = s2; len_[1] = n2;
-      pending_ = 2;
-      ++gen_;
-    }
-    cv_work_.notify_all();
     if (n0 > 0) cpu_moe_memcpy_nt(d0, s0, n0);
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_done_.wait(lk, [&]() { return pending_ == 0; });
-  }
-
-  ~ColdCopyPool() {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      stop_ = true;
-    }
-    cv_work_.notify_all();
-    for (int i = 0; i < 2; ++i) {
-      if (workers_[i].joinable()) workers_[i].join();
-    }
+    if (n1 > 0) cpu_moe_memcpy_nt(d1, s1, n1);
+    if (n2 > 0) cpu_moe_memcpy_nt(d2, s2, n2);
   }
 
  private:
-  void ensure_started() {
-    if (started_) return;
-    started_ = true;
-    for (int i = 0; i < 2; ++i) {
-      workers_[i] = std::thread([this, i]() { worker_loop(i); });
-    }
-  }
-
-  void worker_loop(int idx) {
-    // Pin staging helper threads to NUMA node 0 (local to PCIe GPUs and GGUF mmap page cache).
-    (void)cpu_moe_pin_current_thread_to_numa(cpu_moe_numa_node_id(0));
-    uint64_t seen = 0;
-    for (;;) {
-      uint8_t* d = nullptr;
-      const uint8_t* s = nullptr;
-      size_t n = 0;
+  struct Slot {
+    ~Slot() {
       {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen; });
-        if (stop_) break;
-        seen = gen_;
-        d = dst_[idx];
-        s = src_[idx];
-        n = len_[idx];
+        std::lock_guard<std::mutex> lk(mu);
+        stop = true;
       }
-      if (n > 0) cpu_moe_memcpy_nt(d, s, n);
-      bool notify = false;
-      {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (--pending_ == 0) notify = true;
+      cv_work.notify_all();
+      for (int i = 0; i < 2; ++i) {
+        if (workers[i].joinable()) workers[i].join();
       }
-      if (notify) cv_done_.notify_one();
     }
-  }
 
-  std::mutex call_mu_;
-  std::mutex mu_;
-  std::condition_variable cv_work_;
-  std::condition_variable cv_done_;
-  std::thread workers_[2];
-  bool started_ = false;
-  bool stop_ = false;
-  uint64_t gen_ = 0;
-  int pending_ = 0;
-  uint8_t* dst_[2] = {nullptr, nullptr};
-  const uint8_t* src_[2] = {nullptr, nullptr};
-  size_t len_[2] = {0, 0};
+    void ensure_started(int numa_node) {
+      if (started) return;
+      started = true;
+      const int pin_node = (numa_node >= 0) ? numa_node : cpu_moe_numa_node_id(0);
+      for (int i = 0; i < 2; ++i) {
+        workers[i] = std::thread([this, i, pin_node]() { worker_loop(i, pin_node); });
+      }
+    }
+
+    void worker_loop(int idx, int pin_node) {
+      (void)cpu_moe_pin_current_thread_to_numa_smt_or_any(pin_node);
+      uint64_t seen = 0;
+      for (;;) {
+        uint8_t* d = nullptr;
+        const uint8_t* s = nullptr;
+        size_t n = 0;
+        {
+          std::unique_lock<std::mutex> lk(mu);
+          cv_work.wait(lk, [&]() { return stop || gen != seen; });
+          if (stop) break;
+          seen = gen;
+          d = dst[idx]; s = src[idx]; n = len[idx];
+        }
+        if (n > 0) cpu_moe_memcpy_nt(d, s, n);
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          if (--pending == 0) cv_done.notify_one();
+        }
+      }
+    }
+
+    std::mutex call_mu;
+    std::mutex mu;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::thread workers[2];
+    uint8_t* dst[2] = {nullptr, nullptr};
+    const uint8_t* src[2] = {nullptr, nullptr};
+    size_t len[2] = {0, 0};
+    uint64_t gen = 0;
+    int pending = 0;
+    bool started = false;
+    bool stop = false;
+  };
+
+  Slot slots_[kNumSlots];
 };
 
 constexpr int kNumExpertBuckets = 8;
@@ -986,20 +1013,21 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
     if (const char* e = std::getenv("VXDS_COPY_THREADS"); e && *e) return std::atoi(e);
     return -1;
   }();
-  const bool use_par3 = (copy_thr_env > 1) || (copy_thr_env < 0 && cc_major_ >= 8);
+  const bool use_par3 = (copy_thr_env > 1) || (copy_thr_env < 0 && cc_major_ >= 7);
 
-  // Pure contiguous memcpy for both VTQ (swizzled on GPU at HBM speed via launch_vtq_canon_to_qp_expert_sm70)
-  // and MXFP4/NVFP3 — Pack #DS3 uses 3-thread parallel memcpy on Blackwell so 13.8 MB staging beats PCIe 5.0!
+  // Pure contiguous AVX2-NT memcpy for both VTQ (swizzled on GPU at HBM speed) and MXFP4/NVFP3:
+  // Multi-slot NUMA-local 3-thread non-temporal copy works concurrently across all sm_70+ ranks!
   if ((st.vtq3_fast || st.vtq2_fast) && static_cast<size_t>(idx) < raw_cold_w1_.size() &&
       raw_cold_w1_[static_cast<size_t>(idx)] != nullptr) {
     if (use_par3) {
-      ColdCopyPool::for_device(dev_).copy3(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1,
-                                           dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1,
-                                           dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
+      ColdCopyPool::instance().copy3(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1,
+                                     dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1,
+                                     dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1,
+                                     stage_numa_node_, dev_);
     } else {
-      std::memcpy(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1);
-      std::memcpy(dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1);
-      std::memcpy(dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
+      cpu_moe_memcpy_nt(dst, raw_cold_w1_[static_cast<size_t>(idx)], sz_w1);
+      cpu_moe_memcpy_nt(dst + sz_w1, raw_cold_w3_[static_cast<size_t>(idx)], sz_w1);
+      cpu_moe_memcpy_nt(dst + 2 * sz_w1, raw_cold_w2_[static_cast<size_t>(idx)], sz_w1);
     }
     return;
   }
@@ -1009,9 +1037,10 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
       const size_t c0 = slab_b / 3;
       const size_t c1 = slab_b / 3;
       const size_t c2 = slab_b - c0 - c1;
-      ColdCopyPool::for_device(dev_).copy3(dst, src, c0, dst + c0, src + c0, c1, dst + c0 + c1, src + c0 + c1, c2);
+      ColdCopyPool::instance().copy3(dst, src, c0, dst + c0, src + c0, c1,
+                                     dst + c0 + c1, src + c0 + c1, c2, stage_numa_node_, dev_);
     } else {
-      std::memcpy(dst, src, slab_b);
+      cpu_moe_memcpy_nt(dst, src, slab_b);
     }
     return;
   }
@@ -1022,13 +1051,13 @@ void GpuExpertPool::copy_cold_expert_to_buf(int idx, uint8_t* dst) const {
   for (int s = 0; s < st.n_shards; ++s) {
     const size_t off = static_cast<size_t>(s) * slice_b;
     if (use_par3) {
-      ColdCopyPool::for_device(dev_).copy3(d1 + off, st.w1[s], slice_b,
-                                           d3 + off, st.w3[s], slice_b,
-                                           d2 + off, st.w2[s], slice_b);
+      ColdCopyPool::instance().copy3(d1 + off, st.w1[s], slice_b,
+                                     d3 + off, st.w3[s], slice_b,
+                                     d2 + off, st.w2[s], slice_b, stage_numa_node_, dev_);
     } else {
-      std::memcpy(d1 + off, st.w1[s], slice_b);
-      std::memcpy(d3 + off, st.w3[s], slice_b);
-      std::memcpy(d2 + off, st.w2[s], slice_b);
+      cpu_moe_memcpy_nt(d1 + off, st.w1[s], slice_b);
+      cpu_moe_memcpy_nt(d3 + off, st.w3[s], slice_b);
+      cpu_moe_memcpy_nt(d2 + off, st.w2[s], slice_b);
     }
   }
 }
@@ -1111,6 +1140,19 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   cc_minor_ = 0;
   (void)cudaDeviceGetAttribute(&cc_major_, cudaDevAttrComputeCapabilityMajor, dev_);
   (void)cudaDeviceGetAttribute(&cc_minor_, cudaDevAttrComputeCapabilityMinor, dev_);
+  gpu_numa_node_ = -1;
+  stage_numa_node_ = -1;
+  {
+    char pci_bdf[32] = {};
+    if (cudaDeviceGetPCIBusId(pci_bdf, sizeof(pci_bdf), dev_) == cudaSuccess) {
+      gpu_numa_node_ = cpu_moe_detect_pci_numa_node(pci_bdf);
+    }
+    if (gpu_numa_node_ >= 0) {
+      int s_nodes[16] = {};
+      const int n_snodes = cpu_moe_socket_numa_nodes(gpu_numa_node_, s_nodes, 16);
+      stage_numa_node_ = (n_snodes > 0) ? s_nodes[dev_ % n_snodes] : gpu_numa_node_;
+    }
+  }
 
   const int n_layers = l_end_ - l_begin_;
   std::vector<uint8_t> idx_mask_kind;  // 1 = VRAM-priority owned, 2 = host-cold owned
@@ -1512,30 +1554,22 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
           : ((need_vtq_raw_stage ? (reserve_promo_stage ? 5ULL : 4ULL) : 2ULL) * static_cast<uint64_t>(max_slab_bytes_));
 
   if (!skip_cold_staging) {
-    {
-      // Ensure pinned H2D staging slabs fault on NUMA node 0 (local to PCIe GPUs & GGUF mmap cache),
-      // then unconditionally restore full process-wide affinity so subsequent Dual-NUMA shard
-      // packing threads inherit all NUMA nodes!
-      struct ScopedNumaPin {
-        explicit ScopedNumaPin(int node) { (void)cpu_moe_pin_current_thread_to_numa(node); }
-        ~ScopedNumaPin() { (void)cpu_moe_pin_current_thread_to_numa(-1); }
-      } pin_stage(cpu_moe_numa_node_id(0));
-      for (int i = 0; i < 2; ++i) {
-        if (cudaMallocHost(&stage_host_[i], max_slab_bytes_) != cudaSuccess || !stage_host_[i] ||
-            cudaMalloc(&stage_dev_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_[i] ||
-            (need_vtq_raw_stage && (cudaMalloc(&stage_dev_raw_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_raw_[i]))) {
-          if (err) *err = "cudaMalloc/cudaMallocHost staging slot failed on GPU " + std::to_string(dev_);
-          shutdown();
-          return false;
-        }
-        std::memset(stage_host_[i], 0, max_slab_bytes_);
-        if (cudaEventCreateWithFlags(&stage_ready_[i], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&stage_h2d_done_[i], cudaEventDisableTiming) != cudaSuccess) {
-          if (err) *err = "cudaEventCreateWithFlags staging event failed on GPU " + std::to_string(dev_);
-          shutdown();
-          return false;
-        }
+    ScopedGpuNumaPin numa_stage_pin(stage_numa_node_ >= 0 ? stage_numa_node_ : cpu_moe_numa_node_id(0));
+    for (int i = 0; i < 2; ++i) {
+      if (cudaMallocHost(&stage_host_[i], max_slab_bytes_) != cudaSuccess || !stage_host_[i] ||
+          cudaMalloc(&stage_dev_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_[i] ||
+          (need_vtq_raw_stage && (cudaMalloc(&stage_dev_raw_[i], max_slab_bytes_) != cudaSuccess || !stage_dev_raw_[i]))) {
+        if (err) *err = "cudaMalloc/cudaMallocHost staging slot failed on GPU " + std::to_string(dev_);
+        shutdown();
+        return false;
+      }
+      std::memset(stage_host_[i], 0, max_slab_bytes_);
+      if (cudaEventCreateWithFlags(&stage_ready_[i], cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming) != cudaSuccess ||
+          cudaEventCreateWithFlags(&stage_h2d_done_[i], cudaEventDisableTiming) != cudaSuccess) {
+        if (err) *err = "cudaEventCreateWithFlags staging event failed on GPU " + std::to_string(dev_);
+        shutdown();
+        return false;
       }
     }
     if (cudaEventCreateWithFlags(&x_d2h_done_, cudaEventDisableTiming) != cudaSuccess ||
@@ -2342,9 +2376,12 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
   // Initialize non-blocking background S3-FIFO promotion worker (Wave E.2 Two-Region Arena:
   // Region 0 tightly packed static-hot, Region 1 uniform `dyn_slot_stride_` dynamic S3-FIFO).
   if (enable_s3_promo && vram_arena_ != nullptr && cand_dyn_stride > 0) {
+    ScopedGpuNumaPin numa_promo_pin(stage_numa_node_);
     const size_t promo_stage_bytes = std::min(max_slab_bytes_, std::max<size_t>(1, cand_dyn_max_slab));
     bool promo_alloc_ok =
         (cudaMallocHost(&promo_stage_host_, promo_stage_bytes) == cudaSuccess) &&
+        (promo_stage_host_ != nullptr) &&
+        (std::memset(promo_stage_host_, 0, promo_stage_bytes), true) &&
         (!need_vtq_raw_stage || cudaMalloc(&promo_stage_dev_raw_, promo_stage_bytes) == cudaSuccess) &&
         (cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking) == cudaSuccess) &&
         (cudaEventCreateWithFlags(&promo_done_ev_, cudaEventDisableTiming) == cudaSuccess) &&

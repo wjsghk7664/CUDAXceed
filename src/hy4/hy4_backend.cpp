@@ -286,7 +286,7 @@ class Hy4ServeBackend final : public serve::Backend {
           !(cfg.penalty_last_n != 0 &&
             (cfg.repeat_penalty != 1.f || cfg.presence_penalty != 0.f || cfg.frequency_penalty != 0.f));
       const bool plain_gpu_greedy = cfg.greedy() && plain_no_extras;
-      const bool plain_gpu_temp = (!cfg.greedy()) && plain_no_extras && (cfg.temperature > 0.0f);
+      const bool plain_gpu_temp = (!cfg.greedy()) && plain_no_extras && (cfg.temperature > 0.0f) && eng_->supports_gpu_temp_verify();
 
       st = spec::advance(st, cfg, it.root);
       int n_acc = 0;
@@ -621,6 +621,9 @@ int run_cli_prefill(const gguf::ModelFiles& mf,
                     const model::ModelBinding& mb,
                     const std::map<std::string, std::string>& opt) {
   Hy4EngineConfig cfg = parse_hy4_config(opt);
+  if (!opt_has(opt, "prefill-chunk")) {
+    cfg.prefill_chunk = 1024;
+  }
   const int pf_len = opt_int(opt, "len", opt_int(opt, "prompt-len", opt_int(opt, "tokens", 4096)));
   const int reps = std::max(1, opt_int(opt, "reps", 3));
   cfg.max_context = std::max(cfg.max_context, pf_len + 64);
@@ -645,7 +648,15 @@ int run_cli_prefill(const gguf::ModelFiles& mf,
     }
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     const double tok_s = (ms > 0.0) ? (pf_len * 1000.0 / ms) : 0.0;
-    std::printf("[hy4-prefill] rep %d/%d: len=%d tok | %.1f ms | %.1f tok/s\n", rep + 1, reps, pf_len, ms, tok_s);
+    int32_t next_tok = -1;
+    if (!logits.empty()) {
+      float best_v = logits[0];
+      next_tok = 0;
+      for (size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > best_v) { best_v = logits[i]; next_tok = static_cast<int32_t>(i); }
+      }
+    }
+    std::printf("[hy4-prefill] rep %d/%d: len=%d tok | %.1f ms | %.1f tok/s | next=%d\n", rep + 1, reps, pf_len, ms, tok_s, next_tok);
     best_tok_s = std::max(best_tok_s, tok_s);
     eng.close_slot(slot);
   }

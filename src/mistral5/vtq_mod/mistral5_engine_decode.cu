@@ -289,25 +289,30 @@ bool Mistral5Engine::Impl::can_use_segmented_graphs(RunMode mode, int R) const {
   if (tp_end() > 1 && !ll8_enabled) return false;
   if (mode != RunMode::Decode && mode != RunMode::Verify) return false;
   if (R <= 0 || R >= 16 || n_moe <= 0) return false;
-  if (!remote_all_vram_2server || !remote_aux_active || !remote_aux || !remote_aux->is_ready()) return false;
-  if (static_cast<int>(layer_is_remote_global.size()) != hp.n_layer) return false;
+  const bool is_local_s3 = seg_s3_enabled && cpu_moe_enabled && cpu_moe != nullptr && !remote_aux_active;
+  const bool is_remote_2srv = remote_all_vram_2server && remote_aux_active && remote_aux && remote_aux->is_ready();
+  if (!is_local_s3 && !is_remote_2srv) return false;
+  if (is_remote_2srv && static_cast<int>(layer_is_remote_global.size()) != hp.n_layer) return false;
   const RankCtx& RL = ranks[0];
   if (!RL.route_stream || !RL.copy_stream || !RL.sc_ready || !RL.router_ready || !RL.d2h_ready || !RL.d_q8_x_route ||
-      !RL.h_cpu_z_in || !RL.d_remote_z_out || !RL.d_remote_z_out_f16) {
+      !RL.h_cpu_z_in) {
     return false;
   }
+  if (is_remote_2srv && (!RL.d_remote_z_out || !RL.d_remote_z_out_f16)) return false;
+  if (is_local_s3 && (!RL.d_cpu_z_out || !RL.h_cpu_z_out[0] || !RL.h_cpu_z_out[1])) return false;
   const int r_tp_end = tp_end();
   for (int r = 0; r < W; ++r) {
     if (R * K_top > ranks[static_cast<size_t>(r)].max_cells_cap) return false;
   }
   for (int l = 0; l < hp.n_layer; ++l) {
     if (ffn_kinds[static_cast<size_t>(l)] != model::FfnKind::MoE) continue;
-    if (layer_is_remote_global[static_cast<size_t>(l)].empty()) return false;
+    if (is_remote_2srv && layer_is_remote_global[static_cast<size_t>(l)].empty()) return false;
     const MoeLayerWeights& m0 = RL.layers[static_cast<size_t>(l)].moe;
     if (!m0.shortcut_moe || m0.gate_inp.lora_slot >= 0 || m0.routed_down.lora_slot >= 0) return false;
     for (int r = 0; r < W; ++r) {
       const MoeLayerWeights& mr = ranks[static_cast<size_t>(r)].layers[static_cast<size_t>(l)].moe;
-      if (!mr.has_gpu_static_table() || !mr.vram_slot.empty()) return false;
+      if (!mr.has_gpu_static_table()) return false;
+      if (is_remote_2srv && !mr.vram_slot.empty()) return false;
     }
   }
   if (ep_aux) {
@@ -536,13 +541,15 @@ void Mistral5Engine::Impl::run_trunk_stage_body_segmented_graphs(RunMode mode, i
     }
 
     try {
-      // Sync all secondary streams before capturing.
+      // Sync all secondary streams (and drain any inflight LFU+LRU promo) before capturing.
       for (int r = 0; r < W; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        if (Rk.promo_inflight) reap_rank_promo(Rk, /*block=*/true);
         VX_CK(cudaSetDevice(Rk.dev));
         if (Rk.route_stream) VX_CK(cudaStreamSynchronize(Rk.route_stream));
         if (Rk.copy_stream) VX_CK(cudaStreamSynchronize(Rk.copy_stream));
         if (Rk.shared_stream) VX_CK(cudaStreamSynchronize(Rk.shared_stream));
+        if (Rk.promo_stream) VX_CK(cudaStreamSynchronize(Rk.promo_stream));
       }
 
       int sync_id = 0;
@@ -1035,7 +1042,17 @@ void Mistral5Engine::Impl::run_trunk_stage_body_segmented_graphs(RunMode mode, i
     }
   };
 
+  const bool is_local_s3 = seg_s3_enabled && cpu_moe_enabled && cpu_moe != nullptr && !remote_aux_active;
   for (const SegMoeGraphs& seg : entry.moe_segs) {
+    if (is_local_s3) {
+      // Reap completed async LFU+LRU promotions BEFORE launching seg.mix_moe so host m.vram_slot and
+      // GPU m.d_static_up_ptr/d_static_dn_ptr are 100% lockstep synchronized!
+      for (int r = 0; r < W; ++r) {
+        if (ranks[static_cast<size_t>(r)].promo_inflight) {
+          reap_rank_promo(ranks[static_cast<size_t>(r)], /*block=*/false);
+        }
+      }
+    }
     if (seg.merged_mix_moe) {
       // A. Launch TP-4 sharded SegRoute[l] across NVLink ranks (~12 us), kick 30 KB D2H on RL.copy_stream,
       //    and IMMEDIATELY launch merged SegMixMoE[l] on ALL W GPUs (zero host bubble before Mixer/LocalMoE!).
@@ -1077,9 +1094,298 @@ void Mistral5Engine::Impl::run_trunk_stage_body_segmented_graphs(RunMode mode, i
       }
     }
 
-    // C. Wait ONLY for tiny route+D2H (completely hidden behind SegMix[l]!) & fire RoCEv2 RemoteAux!
+    // C. Wait ONLY for tiny route+D2H (completely hidden behind SegMixMoE[l]!) & run Local S3 CPU MoE OR RemoteAux!
+    const auto s3_td0 = (is_local_s3 && prof_s3_on) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     VX_CK(cudaSetDevice(RL.dev));
     VX_CK(cudaEventSynchronize(RL.d2h_ready));
+    if (is_local_s3 && prof_s3_on) {
+      s3_prof.d2h_ms += ms_since(s3_td0);
+      ++s3_prof.calls;
+    }
+
+    if (is_local_s3) {
+      const int layer_idx = seg.layer_idx;
+      const int32_t* top_ids = RL.h_top_ids;
+      const float* top_w = RL.h_top_w;
+      if (static_cast<int>(s3_e_cnt.size()) < E) s3_e_cnt.resize(static_cast<size_t>(E));
+      if (static_cast<int>(s3_e_off.size()) < E + 1) s3_e_off.resize(static_cast<size_t>(E + 1));
+      std::fill(s3_e_cnt.begin(), s3_e_cnt.begin() + E, 0);
+      for (int i = 0; i < n_cells; ++i) {
+        const int32_t ge = top_ids[i];
+        if (ge >= 0 && ge < E) ++s3_e_cnt[static_cast<size_t>(ge)];
+      }
+      int tot_c = 0;
+      for (int e = 0; e < E; ++e) {
+        s3_e_off[static_cast<size_t>(e)] = tot_c;
+        tot_c += s3_e_cnt[static_cast<size_t>(e)];
+      }
+      s3_e_off[static_cast<size_t>(E)] = tot_c;
+      if (static_cast<int>(s3_all_row.size()) < tot_c) {
+        s3_all_row.resize(static_cast<size_t>(tot_c));
+        s3_all_w.resize(static_cast<size_t>(tot_c));
+      }
+      int32_t e_cur_stack[512];
+      std::vector<int32_t> e_cur_vec;
+      int32_t* e_cur_p = e_cur_stack;
+      if (E > 512) {
+        e_cur_vec.resize(static_cast<size_t>(E));
+        e_cur_p = e_cur_vec.data();
+      }
+      std::memcpy(e_cur_p, s3_e_off.data(), static_cast<size_t>(E) * sizeof(int32_t));
+      for (int row = 0; row < R; ++row) {
+        for (int k = 0; k < K_top; ++k) {
+          const int idx = row * K_top + k;
+          const int32_t ge = top_ids[idx];
+          if (ge >= 0 && ge < E) {
+            const int dst = e_cur_p[ge]++;
+            s3_all_row[static_cast<size_t>(dst)] = row;
+            s3_all_w[static_cast<size_t>(dst)] = top_w[idx];
+          }
+        }
+      }
+
+      const bool allow_promo = dynamic_cache_enabled && (R <= 8);
+      int promo_cand_le[kMaxWorld];
+      int promo_vic_slot[kMaxWorld];
+      int promo_vic_cls[kMaxWorld];
+      s3_cpu_tasks.clear();
+      for (int r = 0; r < W; ++r) {
+        promo_cand_le[r] = -1;
+        promo_vic_slot[r] = -1;
+        promo_vic_cls[r] = -1;
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+        const bool has_cache = (!m.vram_slot.empty()) && (m.is_ragged ? !m.dyn_classes.empty() : (m.n_res > 0));
+        if (has_cache) {
+          ++m.cache_tick;
+          if (allow_promo) {
+            if (static_cast<int>(s3_active_le.size()) < m.E_l) s3_active_le.resize(static_cast<size_t>(m.E_l));
+            std::fill(s3_active_le.begin(), s3_active_le.begin() + m.E_l, uint8_t{0});
+          }
+        }
+        auto& off_les = s3_rank_off_les[r];
+        off_les.clear();
+        for (int le = 0; le < m.E_l; ++le) {
+          const int ge = m.e0 + le;
+          const int cnt = s3_e_cnt[static_cast<size_t>(ge)];
+          if (cnt <= 0) continue;
+          if (has_cache) {
+            m.exp_hits[static_cast<size_t>(le)] += static_cast<uint32_t>(cnt);
+            m.exp_last_used[static_cast<size_t>(le)] = m.cache_tick;
+            if (allow_promo) s3_active_le[static_cast<size_t>(le)] = 1u;
+          }
+          if (m.dev_up(le) != nullptr) {
+            s3_cache_hits += static_cast<uint64_t>(cnt);
+          } else {
+            s3_cache_misses += static_cast<uint64_t>(cnt);
+            off_les.push_back(le);
+            const int b = s3_e_off[static_cast<size_t>(ge)];
+            const int ffe = m.exp_ff_loc(le);
+            s3_cpu_tasks.push_back({m.host_up_raw(le), m.host_down_raw(le), m.vtype_up, m.vtype_down,
+                                    b, b + cnt, ffe, m.w_dn_neuron_major, m.exp_numa_loc(le)});
+            st.expert_misses += 1;
+            st.expert_miss_bytes += static_cast<uint64_t>(m.exp_pair_bytes_loc(le));
+          }
+        }
+        if (allow_promo && has_cache && !Rk.promo_inflight && !off_les.empty()) {
+          if (m.is_ragged && !m.dyn_classes.empty()) {
+            int best_le = -1, best_cls = -1, best_cnt = 0;
+            uint32_t best_hits = 0;
+            double best_score = -1.0;
+            for (int le : off_les) {
+              const int cls = (static_cast<size_t>(le) < m.exp_dyn_class.size())
+                                  ? static_cast<int>(m.exp_dyn_class[static_cast<size_t>(le)])
+                                  : -1;
+              if (cls < 0) continue;
+              const size_t pb = m.exp_pair_bytes_loc(le);
+              if (pb == 0) continue;
+              const uint32_t h = m.exp_hits[static_cast<size_t>(le)];
+              const int c = s3_e_cnt[static_cast<size_t>(m.e0 + le)];
+              const double sc = static_cast<double>(h) / static_cast<double>(pb);
+              if (best_le < 0 || sc > best_score || (sc == best_score && c > best_cnt)) {
+                best_le = le; best_cls = cls; best_hits = h; best_cnt = c; best_score = sc;
+              }
+            }
+            if (best_le >= 0 && best_cls >= 0) {
+              const auto& dc = m.dyn_classes[static_cast<size_t>(best_cls)];
+              int vic_slot = -1;
+              bool vic_empty = false;
+              uint32_t vic_hits = std::numeric_limits<uint32_t>::max();
+              double vic_score = std::numeric_limits<double>::max();
+              uint64_t vic_lru = std::numeric_limits<uint64_t>::max();
+              for (int s = 0; s < dc.n_slots; ++s) {
+                const int oe = dc.slot_exp[static_cast<size_t>(s)];
+                if (oe < 0) { vic_slot = s; vic_empty = true; vic_hits = 0u; vic_score = 0.0; break; }
+                if (s3_active_le[static_cast<size_t>(oe)]) continue;
+                const uint32_t oh = m.exp_hits[static_cast<size_t>(oe)];
+                const uint64_t ol = m.exp_last_used[static_cast<size_t>(oe)];
+                const size_t opb = std::max<size_t>(1ULL, m.exp_pair_bytes_loc(oe));
+                const double osc = static_cast<double>(oh) / static_cast<double>(opb);
+                if (vic_slot < 0 || osc < vic_score || (osc == vic_score && ol < vic_lru)) {
+                  vic_slot = s; vic_hits = oh; vic_score = osc; vic_lru = ol;
+                }
+              }
+              const bool pass = vic_empty ? (best_hits >= 1u)
+                                          : ((vic_hits == 0u) ? (best_hits >= 2u)
+                                                              : (best_hits >= 2u && best_score >= vic_score * 1.5));
+              if (vic_slot >= 0 && pass) {
+                promo_cand_le[r] = best_le;
+                promo_vic_slot[r] = vic_slot;
+                promo_vic_cls[r] = best_cls;
+              }
+            }
+          } else if (!m.is_ragged && m.n_res > 0) {
+            int best_le = -1, best_cnt = 0;
+            uint32_t best_hits = 0;
+            for (int le : off_les) {
+              const uint32_t h = m.exp_hits[static_cast<size_t>(le)];
+              const int c = s3_e_cnt[static_cast<size_t>(m.e0 + le)];
+              if (best_le < 0 || h > best_hits || (h == best_hits && c > best_cnt)) {
+                best_le = le; best_hits = h; best_cnt = c;
+              }
+            }
+            int vic_slot = -1;
+            bool vic_empty = false;
+            uint32_t vic_hits = std::numeric_limits<uint32_t>::max();
+            uint64_t vic_lru = std::numeric_limits<uint64_t>::max();
+            for (int s = 0; s < m.n_res; ++s) {
+              const int oe = m.slot_exp[static_cast<size_t>(s)];
+              if (oe < 0) { vic_slot = s; vic_empty = true; vic_hits = 0u; break; }
+              if (s3_active_le[static_cast<size_t>(oe)]) continue;
+              const uint32_t oh = m.exp_hits[static_cast<size_t>(oe)];
+              const uint64_t ol = m.exp_last_used[static_cast<size_t>(oe)];
+              if (vic_slot < 0 || oh < vic_hits || (oh == vic_hits && ol < vic_lru)) {
+                vic_slot = s; vic_hits = oh; vic_lru = ol;
+              }
+            }
+            const uint32_t promo_thresh =
+                vic_empty ? 1u : ((vic_hits == 0u) ? 2u : (vic_hits + std::max<uint32_t>(3u, vic_hits / 2u)));
+            if (best_le >= 0 && vic_slot >= 0 && best_hits >= promo_thresh) {
+              promo_cand_le[r] = best_le;
+              promo_vic_slot[r] = vic_slot;
+              promo_vic_cls[r] = -1;
+            }
+          }
+        }
+      }
+
+      // Execute CPU-missed experts on EPYC pool in 100% overlap with seg.mix_moe (or seg.moe_local) on all 6 GPUs!
+      if (!seg.merged_mix_moe) {
+        int cp = -1;
+        if (!s3_cpu_tasks.empty()) {
+          cp = RL.cpu_out_parity;
+          RL.cpu_out_parity ^= 1;
+          if (RL.cpu_h2d_inflight[cp]) {
+            VX_CK(cudaSetDevice(RL.dev));
+            VX_CK(cudaEventSynchronize(RL.cpu_h2d_done[cp]));
+            RL.cpu_h2d_inflight[cp] = false;
+          }
+          S3CpuAsyncRunner::Job cj{};
+          cj.pool = cpu_moe.get();
+          cj.tasks = s3_cpu_tasks.data();
+          cj.n_tasks = static_cast<int>(s3_cpu_tasks.size());
+          cj.cell_rows = s3_all_row.data();
+          cj.cell_w = s3_all_w.data();
+          cj.z_in = RL.h_cpu_z_in;
+          cj.R = R;
+          cj.D_lat = D_lat;
+          cj.exp_ff = 0;
+          cj.clamp_c = clamp_c;
+          cj.use_i8 = cpu_moe_i8 && !cfg.exact_mode;
+          cj.det_reduce = false;
+          cj.z_out = RL.h_cpu_z_out[cp];
+          s3_cpu_runner.submit(cj);
+        }
+        if (ep_aux) {
+          for (int ar = ep_aux_beg(); ar < ep_aux_end(); ++ar) {
+            RankCtx& RA = ranks[static_cast<size_t>(ar)];
+            VX_CK(cudaSetDevice(RA.dev));
+            VX_CK(cudaGraphLaunch(seg.moe_local[ar], RA.stream));
+          }
+        }
+        for (int r = 0; r < r_tp_end; ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          VX_CK(cudaSetDevice(Rk.dev));
+          VX_CK(cudaGraphLaunch(seg.moe_local[r], Rk.stream));
+        }
+        if (cp >= 0) {
+          const auto s3_tc0 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+          s3_cpu_runner.wait_and_rethrow();
+          if (prof_s3_on) s3_prof.cpu_ms += ms_since(s3_tc0);
+          VX_CK(cudaSetDevice(RL.dev));
+          VX_CK(cudaMemcpyAsync(RL.d_cpu_z_out, RL.h_cpu_z_out[cp], z_out_bytes, cudaMemcpyHostToDevice, RL.stream));
+          VX_CK(cudaEventRecord(RL.cpu_h2d_done[cp], RL.stream));
+          RL.cpu_h2d_inflight[cp] = true;
+          kern::launch_m5_add_inplace(RL.d_ar_buf, RL.d_cpu_z_out, static_cast<int64_t>(R) * D_lat, RL.stream);
+        }
+      } else if (!s3_cpu_tasks.empty()) {
+        const int cp = RL.cpu_out_parity;
+        RL.cpu_out_parity ^= 1;
+        if (RL.cpu_h2d_inflight[cp]) {
+          VX_CK(cudaSetDevice(RL.dev));
+          VX_CK(cudaEventSynchronize(RL.cpu_h2d_done[cp]));
+          RL.cpu_h2d_inflight[cp] = false;
+        }
+        const auto s3_tc0 = prof_s3_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        cpu_moe->execute(s3_cpu_tasks.data(), static_cast<int>(s3_cpu_tasks.size()),
+                         s3_all_row.data(), s3_all_w.data(), RL.h_cpu_z_in,
+                         R, D_lat, 0, clamp_c, cpu_moe_i8 && !cfg.exact_mode, false, RL.h_cpu_z_out[cp]);
+        if (prof_s3_on) s3_prof.cpu_ms += ms_since(s3_tc0);
+        VX_CK(cudaSetDevice(RL.dev));
+        VX_CK(cudaMemcpyAsync(RL.d_cpu_z_out, RL.h_cpu_z_out[cp], z_out_bytes, cudaMemcpyHostToDevice, RL.stream));
+        VX_CK(cudaEventRecord(RL.cpu_h2d_done[cp], RL.stream));
+        RL.cpu_h2d_inflight[cp] = true;
+        kern::launch_m5_add_inplace(RL.d_ar_buf, RL.d_cpu_z_out, static_cast<int64_t>(R) * D_lat, RL.stream);
+      }
+
+      // F. Launch SegPostMoE[l] across all NVLink ranks!
+      for (int r = 0; r < r_tp_end; ++r) {
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaGraphLaunch(seg.post[r], Rk.stream));
+      }
+
+      // G. Kick non-blocking background LFU+LRU promotion (coherent with GPU d_static_up_ptr / d_static_dn_ptr)!
+      bool queued_any = false;
+      for (int r = 0; r < W; ++r) {
+        const int cand_le = promo_cand_le[r];
+        const int vic_slot = promo_vic_slot[r];
+        const int vic_cls = promo_vic_cls[r];
+        if (cand_le < 0 || vic_slot < 0) continue;
+        RankCtx& Rk = ranks[static_cast<size_t>(r)];
+        MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaEventRecord(Rk.compute_done, Rk.stream));
+        const int old_exp = (vic_cls >= 0)
+                                ? m.dyn_classes[static_cast<size_t>(vic_cls)].slot_exp[static_cast<size_t>(vic_slot)]
+                                : m.slot_exp[static_cast<size_t>(vic_slot)];
+        if (old_exp >= 0) {
+          m.vram_slot[static_cast<size_t>(old_exp)] = -1;
+          if (m.d_static_up_ptr && m.d_static_dn_ptr) {
+            VX_CK(cudaMemsetAsync(m.d_static_up_ptr + old_exp, 0, sizeof(uint64_t), Rk.stream));
+            VX_CK(cudaMemsetAsync(m.d_static_dn_ptr + old_exp, 0, sizeof(uint64_t), Rk.stream));
+          }
+        }
+        if (vic_cls >= 0) {
+          m.dyn_classes[static_cast<size_t>(vic_cls)].slot_exp[static_cast<size_t>(vic_slot)] = -1;
+        } else {
+          m.slot_exp[static_cast<size_t>(vic_slot)] = -1;
+        }
+        Rk.promo_inflight = true;
+        Rk.promo_moe = &m;
+        Rk.promo_le = cand_le;
+        Rk.promo_slot = vic_slot;
+        Rk.promo_cls = vic_cls;
+        promo_gpu_recorded[r].store(false, std::memory_order_relaxed);
+        {
+          std::lock_guard<std::mutex> lk(promo_mu);
+          promo_q.push_back({r, &m, cand_le, vic_slot, vic_cls});
+        }
+        queued_any = true;
+      }
+      if (queued_any) promo_cv.notify_one();
+      continue;
+    }
 
     const auto& is_rem = layer_is_remote_global[static_cast<size_t>(seg.layer_idx)];
     s3_remote_groups.clear();
