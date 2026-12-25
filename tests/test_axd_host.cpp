@@ -2633,13 +2633,21 @@ void test_v040_usability_suite() {
     axd::server::CanonicalChatResult cres;
     cres.content = "Hello!";
     cres.reasoning = "thought";
-    cres.prompt_tokens = 10;
+    cres.prompt_tokens = 1000;
+    cres.reused_prefix_tokens = 800;
     cres.completion_tokens = 5;
     const std::string anth_out = axd::server::format_anthropic_messages_response("msg_1", "gemma4", cres);
     AXD_EXPECT(anth_out.find("\"type\":\"message\"") != std::string::npos &&
                    anth_out.find("\"thinking\":\"thought\"") != std::string::npos &&
-                   anth_out.find("\"text\":\"Hello!\"") != std::string::npos,
-               "format_anthropic_messages_response formats thinking + text blocks");
+                   anth_out.find("\"text\":\"Hello!\"") != std::string::npos &&
+                   anth_out.find("\"input_tokens\":200") != std::string::npos &&
+                   anth_out.find("\"cache_read_input_tokens\":800") != std::string::npos &&
+                   anth_out.find("\"output_tokens\":5") != std::string::npos,
+               "format_anthropic_messages_response formats thinking + text blocks and subtracts cached input tokens");
+    const auto clamped_u = axd::server::split_anthropic_usage(50, 999, -3);
+    AXD_EXPECT(clamped_u.input_tokens == 0 && clamped_u.cache_read_input_tokens == 50 &&
+                   clamped_u.output_tokens == 0 && clamped_u.cache_creation_input_tokens == 0,
+               "split_anthropic_usage clamps out-of-range reused/output counts safely");
 
     // OpenAI Responses parse with previous_response_id + format
     store.put(axd::server::StoredResponse{"resp_prev", "gemma4", 200, R"({"id":"resp_prev"})",

@@ -319,6 +319,9 @@ struct Hy4BatchedExpertTask {
   int32_t inter_off;
 };
 
+// Returns true iff the Volta sm_70 batched VTQ MoE path is compiled in (CX_ENABLE_DS41) and supports vtq_ggml_type.
+bool hy4_vtq_moe_batched_sm70_supported(uint32_t vtq_ggml_type);
+
 // Volta sm_70 Batched/Tensor-Core VTQ MoE for Prefill (delegates to ds41_kernels_vtq).
 // Returns false if unavailable (caller falls back to per-expert path).
 bool launch_hy4_vtq_moe_batched_sm70(

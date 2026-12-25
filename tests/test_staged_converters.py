@@ -360,14 +360,32 @@ class TestFitqStripVision(unittest.TestCase):
             src_ms = tdp / "v2_ms"
             dst_ms = tdp / "v2_ms_stripped"
             self._build_synthetic_v2(src_ms, mixed_single_shard=False)
+            # P0-1 regression: unrelated *.safetensors in output dir MUST NOT be deleted!
+            dst_ms.mkdir(parents=True, exist_ok=True)
+            unrelated_adapter = dst_ms / "adapter_model.safetensors"
+            unrelated_adapter.write_bytes(b"KEEP_UNRELATED_ADAPTER")
             rc = self.mod.main([str(src_ms), str(dst_ms), "--link-mode", "auto", "--copy-companions"])
             self.assertEqual(rc, 0)
             self.assertTrue((dst_ms / "fitq_manifest.json").is_file())
             self.assertTrue((dst_ms / "config.json").is_file())
             self.assertFalse((dst_ms / "model-00002-of-00002.safetensors").exists())
+            self.assertTrue(unrelated_adapter.is_file(), "Unrelated adapter_model.safetensors was deleted!")
+            self.assertEqual(unrelated_adapter.read_bytes(), b"KEEP_UNRELATED_ADAPTER")
             v_res = self.mod.verify_fitq_v2_folder(dst_ms / "fitq_manifest.json", verify_payload=True)
             self.assertEqual(len(v_res["tensors"]), 1)
             self.assertEqual(len(v_res["shards"]), 1)
+            # Overwriting an existing 2-shard FITQ folder cleans ONLY manifest-owned stale shards, never adapters.
+            dst_ow = tdp / "v2_overwrite"
+            self._build_synthetic_v2(dst_ow, mixed_single_shard=False)
+            ow_adapter = dst_ow / "adapter_model.safetensors"
+            ow_adapter.write_bytes(b"KEEP_OVERWRITE_ADAPTER")
+            rc_ow = self.mod.main([str(src_ms), str(dst_ow), "--copy-companions"])
+            self.assertEqual(rc_ow, 0)
+            self.assertFalse((dst_ow / "model-00001-of-00002.safetensors").exists())
+            self.assertFalse((dst_ow / "model-00002-of-00002.safetensors").exists())
+            self.assertTrue((dst_ow / "model.safetensors").is_file())
+            self.assertTrue(ow_adapter.is_file(), "Unrelated adapter deleted during FITQ dir overwrite!")
+            self.assertEqual(ow_adapter.read_bytes(), b"KEEP_OVERWRITE_ADAPTER")
             # Cross-verify with fitq-engram-assembler v2 cryptographic verifier CLI when present!
             if ASSEMBLER_SCRIPT is not None:
                 rv = subprocess.run(
@@ -600,10 +618,18 @@ class TestHy4FlashVtqConverter(unittest.TestCase):
 
             out_single = tdp / "hy4_vtq.gguf"
             out_engram = tdp / "Hy4.1-flash-Engram-Q8_0.gguf"
+            # P0-2 regression: mixed gate/up vs down expert tiers MUST be rejected before emitting an unloadable GGUF.
+            with self.assertRaises(ValueError):
+                self.hy4.main([
+                    str(hf_dir), str(tdp / "hy4_mixed_bad.gguf"),
+                    "--backend", "cpu", "--vtq-codec", str(VTQ_CODEC_PATH),
+                    "--expert-type", "VTQ_T4", "--expert-down-type", "VTQ_T3",
+                ])
+
             rc = self.hy4.main([
                 str(hf_dir), str(out_single),
                 "--backend", "cpu", "--vtq-codec", str(VTQ_CODEC_PATH),
-                "--expert-type", "VTQ_T3", "--expert-down-type", "VTQ_T4",
+                "--expert-type", "VTQ_T3",
                 "--engram-out", str(out_engram),
             ])
             self.assertEqual(rc, 0)
@@ -627,12 +653,12 @@ class TestHy4FlashVtqConverter(unittest.TestCase):
             self.assertEqual(ts["blk.1.ffn_gate_exps.weight"]["ne"], [128, 128, 4])
             self.assertEqual(ts["blk.1.ffn_gate_exps.weight"]["gtype"], 66)  # VTQ_T3
             self.assertEqual(ts["blk.1.ffn_down_exps.weight"]["ne"], [128, 128, 4])
-            self.assertEqual(ts["blk.1.ffn_down_exps.weight"]["gtype"], 68)  # VTQ_T4
+            self.assertEqual(ts["blk.1.ffn_down_exps.weight"]["gtype"], 66)  # uniform VTQ_T3
 
-            # Decode expert 0 of blk.1.ffn_gate_exps (VTQ_T3) and ffn_down_exps (VTQ_T4) -> verify SQNR!
+            # Decode expert 0 of blk.1.ffn_gate_exps and ffn_down_exps (uniform VTQ_T3) -> verify SQNR!
             for gname, ref_k, vtype, min_db in (
                 ("blk.1.ffn_gate_exps.weight", "model.layers.1.mlp.experts.0.gate_proj.weight", 66, 15.0),
-                ("blk.1.ffn_down_exps.weight", "model.layers.1.mlp.experts.0.down_proj.weight", 68, 21.0),
+                ("blk.1.ffn_down_exps.weight", "model.layers.1.mlp.experts.0.down_proj.weight", 66, 15.0),
             ):
                 ti = ts[gname]
                 exp_nb = _ggml_tensor_nbytes(vtype, [128, 128])
@@ -869,10 +895,18 @@ class TestDs41VtqConverter(unittest.TestCase):
             vision_out = tdp / "ds41_vision.gguf"
             engram_out = tdp / "ds41_engram.gguf"
 
+            # P0-2 regression: DS41ExpertPool requires uniform w1/w2/w3 VTQ tier; converter MUST reject mismatched --expert-down-type.
+            with self.assertRaises(ValueError):
+                self.ds41.main([
+                    str(hf_dir), str(tdp / "ds41_mixed_bad.gguf"),
+                    "--backend", "cpu", "--vtq-codec", str(VTQ_CODEC_PATH),
+                    "--expert-type", "VTQ_T2P5", "--expert-down-type", "VTQ_T3",
+                ])
+
             rc = self.ds41.main([
                 str(hf_dir), str(core_stem),
                 "--backend", "cpu", "--vtq-codec", str(VTQ_CODEC_PATH),
-                "--expert-type", "VTQ_T2P5", "--expert-down-type", "VTQ_T3",
+                "--expert-type", "VTQ_T2P5",
                 "--split-max-gb", "0.0005",
                 "--dspark-out", str(dspark_out),
                 "--vision-out", str(vision_out),
@@ -906,7 +940,7 @@ class TestDs41VtqConverter(unittest.TestCase):
             # Verify 3D expert stacking & VTQ dequant SQNR against exact decoded MXFP4 input
             for gname, ref_k, vtype, min_db in (
                 ("blk.0.ffn_gate_exps.weight", "layers.0.ffn.experts.0.w1.weight", 65, 11.5),
-                ("blk.0.ffn_down_exps.weight", "layers.0.ffn.experts.0.w2.weight", 66, 15.0),
+                ("blk.0.ffn_down_exps.weight", "layers.0.ffn.experts.0.w2.weight", 65, 11.5),
             ):
                 ti, raw_file = all_core_tensors[gname]
                 self.assertEqual(ti["gtype"], vtype)

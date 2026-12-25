@@ -557,6 +557,44 @@ void test_streaming_tool_calls_json_fallback_and_gbnf() {
   const json mf_j = json::parse(mf_res.reply.body);
   check(mf_j["choices"][0]["message"]["content"] == "Recovered text", "content after malformed parameter preserved");
 
+  // 7) P1-8 regression: truncated DSML <invoke>/<parameter> (e.g. max_tokens cut) must NOT fabricate tool_calls
+  const std::string dsml_trunc =
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"write_file\">"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"path\" string=\"true\">app.ts";
+  auto dsml_trunc_toks = tok.encode(dsml_trunc, true);
+  dsml_trunc_toks.push_back(tok.data().eos);
+  backend.set_script(dsml_trunc_toks);
+  auto dt_res = api.chat(nonstream_req.dump());
+  check(dt_res.reply.status == 200, "truncated DSML status 200");
+  const json dt_j = json::parse(dt_res.reply.body);
+  check(!dt_j["choices"][0]["message"].contains("tool_calls") ||
+            dt_j["choices"][0]["message"]["tool_calls"].empty(),
+        "truncated DSML does not fabricate completed tool_calls");
+  check(dt_j["choices"][0]["message"]["content"].is_string() &&
+            dt_j["choices"][0]["message"]["content"].get<std::string>().find("app.ts") != std::string::npos,
+        "truncated DSML raw text preserved in content");
+
+  const std::string dsml_ok =
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"write_file\">"
+      "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"path\" string=\"true\">app.ts"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter>"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>"
+      "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "calls>";
+  auto dsml_ok_toks = tok.encode(dsml_ok, true);
+  dsml_ok_toks.push_back(tok.data().eos);
+  backend.set_script(dsml_ok_toks);
+  auto dok_res = api.chat(nonstream_req.dump());
+  check(dok_res.reply.status == 200, "complete DSML status 200");
+  const json dok_j = json::parse(dok_res.reply.body);
+  check(dok_j["choices"][0]["finish_reason"] == "tool_calls" &&
+            dok_j["choices"][0]["message"]["tool_calls"].size() == 1 &&
+            dok_j["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "write_file",
+        "complete DSML parsed into tool_calls");
+  const json dok_args = json::parse(dok_j["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].get<std::string>());
+  check(dok_args["path"] == "app.ts", "complete DSML parameter value preserved");
+
   sched.stop();
 }
 

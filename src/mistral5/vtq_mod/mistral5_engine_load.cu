@@ -4114,10 +4114,9 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
   }
 
   const bool need_offload = (total_need > budget);
+  M5CpuMoePool* rank_cpu_moe = nullptr;
   if (need_offload) {
-    if (cpu_moe_enabled && !cpu_moe) {
-      cpu_moe = std::make_unique<M5CpuMoePool>(detect_cuda_gpu_numa_node(ranks[0].dev), 0, cfg.prefill_only);
-    }
+    rank_cpu_moe = ensure_cpu_moe(ranks[0].dev, cfg.prefill_only);
     const size_t stage_up_one = std::max<size_t>(max_up_b, 256ULL);
     const size_t stage_dn_one = std::max<size_t>(max_dn_b, 256ULL);
     // Double-buffered raw+swizzled staging pool for S3 prefill streaming + 1-expert async promotion buffer
@@ -4168,7 +4167,7 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
   std::vector<uint8_t> tmp_up;
   std::vector<uint8_t> tmp_dn;
   const std::vector<int> empty_nodes;
-  const std::vector<int>& numa_nodes = cpu_moe ? cpu_moe->numa_nodes() : empty_nodes;
+  const std::vector<int>& numa_nodes = rank_cpu_moe ? rank_cpu_moe->numa_nodes() : empty_nodes;
   out_res_bytes = 0;
 
   auto upload_full_resident_layer = [&](const MoeRef& rf) {
@@ -4243,7 +4242,7 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
             (numa_nodes.size() >= 2 && m.E_l >= 2) &&
             (nb_env == M5TriState::On || (nb_env == M5TriState::Auto && cfg.prefill_only));
         const std::vector<std::vector<int>> empty_pkgs;
-        const auto& pkg_groups = cpu_moe ? cpu_moe->package_numa_groups() : empty_pkgs;
+        const auto& pkg_groups = rank_cpu_moe ? rank_cpu_moe->package_numa_groups() : empty_pkgs;
         const bool sock_band_en =
             !numa_band_en && (pkg_groups.size() >= 2 && m.E_l >= 2) &&
             (parse_m5_tristate_env("VX_M5_SOCKET_BAND", std::getenv("VX_M5_SOCKET_BAND")) != M5TriState::Off);
@@ -4572,7 +4571,7 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
           (numa_nodes.size() >= 2 && m.E_l >= 2) &&
           (nb_env == M5TriState::On || (nb_env == M5TriState::Auto && cfg.prefill_only));
       const std::vector<std::vector<int>> empty_pkgs;
-      const auto& pkg_groups = cpu_moe ? cpu_moe->package_numa_groups() : empty_pkgs;
+      const auto& pkg_groups = rank_cpu_moe ? rank_cpu_moe->package_numa_groups() : empty_pkgs;
       const bool sock_band_en =
           !numa_band_en && (pkg_groups.size() >= 2 && m.E_l >= 2) &&
           (parse_m5_tristate_env("VX_M5_SOCKET_BAND", std::getenv("VX_M5_SOCKET_BAND")) != M5TriState::Off);
@@ -5132,11 +5131,11 @@ void Mistral5Engine::Impl::load_all_ranks_with_remote_aux(uint64_t& out_total_by
   }
 
   // Step 5: Upload local VRAM slabs (and local S3 overflow RAM + dynamic cache when !plan.all_vram_2server or MTP offloads).
-  if ((!plan.all_vram_2server || any_mtp_offload) && cpu_moe_enabled && !cpu_moe) {
-    cpu_moe = std::make_unique<M5CpuMoePool>(detect_cuda_gpu_numa_node(ranks[0].dev));
-  }
+  M5CpuMoePool* rank_cpu_moe = (!plan.all_vram_2server || any_mtp_offload)
+                                   ? ensure_cpu_moe(ranks[0].dev, false)
+                                   : cpu_moe.get();
   const std::vector<int> empty_nodes;
-  const std::vector<int>& numa_nodes = cpu_moe ? cpu_moe->numa_nodes() : empty_nodes;
+  const std::vector<int>& numa_nodes = rank_cpu_moe ? rank_cpu_moe->numa_nodes() : empty_nodes;
 
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];

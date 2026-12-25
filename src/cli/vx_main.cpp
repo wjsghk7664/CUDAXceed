@@ -2763,129 +2763,177 @@ int main(int argc, char** argv) {
     return axd::cli::run_dense_cli(argc - 1, sub_argv.data());
   }
   // P0-1: When `vx serve <dense>` or `vx chat <dense>` targets a universal dense GGUF/FITQ model
-  // (excluding mock/router/remote-client invocations), transparently delegate to the full Xceed-Dense
-  // runtime (`axd::cli::run_dense_cli`) so users get full DFlash-2, radix KV prefix reuse, and continuous batching.
+  // and ONLY uses options supported by Xceed-Dense (or validated aliases), transparently delegate to
+  // `axd::cli::run_dense_cli` so users get full DFlash-2, radix KV prefix reuse, and continuous batching.
+  // Any Unified-only option (e.g. --temperature, --top-p, --port-file, --models-dir, --url, --tok-dir)
+  // or non-default --backend/--mode stays on the Unified `vx serve`/`vx chat` path without regression.
   if (cmd == "serve" || cmd == "chat") {
-    bool skip_dense_delegate = false;
+    const bool is_serve = (cmd == "serve");
+    static const std::set<std::string> kServeValOpts = {
+        "model", "alias", "model-id", "drafter", "draft-svd-head", "mmproj",
+        "models-max", "config", "cache-dir", "vision-mode", "vision-vram-layers",
+        "vision-tokens", "max-soft-tokens", "host", "port", "api-key", "cors-origin",
+        "cors-allow-origin", "reasoning-replay", "ctx", "max-slots", "paged-kv-tokens",
+        "kv-pool-tokens", "prefill-chunk", "chunked-prefill", "dflash-slots", "device",
+        "devices", "parallel", "tp-link", "gpu-share", "tensor-split", "lora",
+        "engram-adapter", "threads", "spec-m", "relax", "relax-prose", "geglu-skip",
+        "dma-ratio", "vram-margin-mb", "wddm-margin-mib", "kv-mode",
+        // Validated/translated Unified aliases:
+        "slots", "requests", "max-context", "dflash", "backend", "mode"};
+    static const std::set<std::string> kServeBoolOpts = {
+        "no-drafter", "no-vision", "allow-local-images", "allow-remote-images",
+        "unlock-concurrency", "max-slots-unlock", "paged-kv", "pp", "no-relax",
+        "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw"};
+    static const std::set<std::string> kChatValOpts = {
+        "model", "config", "cache-dir", "drafter", "draft-svd-head", "mmproj",
+        "system", "reasoning-effort", "temp", "max-tokens", "ctx", "device", "devices",
+        "parallel", "tp-link", "gpu-share", "tensor-split", "paged-kv-tokens",
+        "kv-pool-tokens", "lora", "engram-adapter", "threads", "spec-m",
+        "vram-margin-mb", "wddm-margin-mib", "kv-mode",
+        // Validated/translated Unified aliases:
+        "max-context", "dflash", "backend", "mode"};
+    static const std::set<std::string> kChatBoolOpts = {
+        "no-drafter", "no-vision", "paged-kv", "pp",
+        "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw"};
+
+    const auto& val_opts = is_serve ? kServeValOpts : kChatValOpts;
+    const auto& bool_opts = is_serve ? kServeBoolOpts : kChatBoolOpts;
+
+    bool can_delegate = true;
     std::string candidate_model;
-    static const std::set<std::string> kValOpts = {
-        "model", "mmproj", "image", "tok-dir", "template", "backend", "slots", "requests", "ctx", "max-context",
-        "max-slots", "stages", "device", "replicas", "parallel", "gpu-mode", "gpu-share", "drafter", "dflash",
-        "model-id", "alias", "default-max-tokens", "max-tokens", "max-think-tokens", "reasoning-budget-tokens",
-        "reasoning-replay", "temperature", "top-p", "top-k", "min-p", "repeat-penalty", "presence-penalty",
-        "frequency-penalty", "penalty-last-n", "kv", "mode", "disable", "opt-in", "host", "port", "api-key",
-        "cors-allow-origin", "cors-origin", "threads", "access-log", "port-file", "url", "system", "seed",
-        "models-dir", "config", "cache-dir", "swap-dir", "lora", "vision-max-tokens", "vision-quant",
-        "dflash2-dir", "lang-guard", "ko-en-penalty", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb"};
+    std::vector<std::string> dense_args;
+    dense_args.reserve(static_cast<size_t>(argc) + 4);
+    dense_args.push_back(argv[0]);
+    dense_args.push_back(cmd);
+    bool emitted_model = false;
+
+    auto looks_like_tp_arg = [](std::string_view s) -> bool {
+      if (s.empty()) return false;
+      for (char ch : s) {
+        if (!((ch >= '0' && ch <= '9') || ch == ',')) return false;
+      }
+      return true;
+    };
+
     for (int i = 2; i < argc; ++i) {
       const std::string a(argv[i]);
-      if (a == "-h" || a == "--help" || a == "--models-dir" || a.rfind("--models-dir=", 0) == 0 ||
-          a == "--url" || a.rfind("--url=", 0) == 0 || a == "--tok-dir" || a.rfind("--tok-dir=", 0) == 0 ||
-          a == "--backend=mock") {
-        skip_dense_delegate = true;
+      if (a.empty()) {
+        can_delegate = false;
         break;
       }
-      if (a == "--backend" && i + 1 < argc) {
-        if (std::string_view(argv[i + 1]) == "mock") {
-          skip_dense_delegate = true;
+      if (a[0] != '-') {
+        if (!candidate_model.empty()) {
+          can_delegate = false;
           break;
         }
-        ++i;
-        continue;
-      }
-      if (a == "--model" && i + 1 < argc) {
-        candidate_model = argv[++i];
-        continue;
-      }
-      if (a.rfind("--model=", 0) == 0) {
-        candidate_model = a.substr(8);
-        continue;
-      }
-      if (a.rfind("--", 0) == 0) {
-        if (a.find('=') == std::string::npos) {
-          const std::string key = a.substr(2);
-          if (kValOpts.count(key) && i + 1 < argc && std::string_view(argv[i + 1]).rfind("--", 0) != 0) {
-            ++i;
-          }
-        }
-        continue;
-      }
-      if (candidate_model.empty() && !a.empty() && a[0] != '-') {
         candidate_model = a;
-      }
-    }
-    if (!skip_dense_delegate && !candidate_model.empty() &&
-        axd::cli::is_dense_model_path(utf8_path(candidate_model))) {
-      std::vector<std::string> dense_args;
-      dense_args.reserve(static_cast<size_t>(argc) + 4);
-      dense_args.push_back(argv[0]);
-      dense_args.push_back(cmd);
-      bool emitted_model = false;
-      for (int i = 2; i < argc; ++i) {
-        const std::string a(argv[i]);
-        auto split_eq = [&](const std::string& flag, std::string& val_out) -> bool {
-          const std::string pfx = flag + "=";
-          if (a.rfind(pfx, 0) == 0) {
-            val_out = a.substr(pfx.size());
-            return true;
-          }
-          if (a == flag && i + 1 < argc) {
-            val_out = argv[++i];
-            return true;
-          }
-          return false;
-        };
-        std::string val;
-        if (split_eq("--backend", val)) {
-          continue;  // Dense runtime always uses GPU
-        }
-        if (split_eq("--mode", val)) {
-          continue;  // Dense runtime defaults to exact lossless
-        }
-        if (split_eq("--model", val)) {
-          dense_args.push_back("--model");
-          dense_args.push_back(val);
-          emitted_model = true;
-          continue;
-        }
-        if (split_eq("--slots", val) || split_eq("--requests", val)) {
-          dense_args.push_back("--max-slots");
-          dense_args.push_back(val);
-          continue;
-        }
-        if (split_eq("--max-context", val)) {
-          dense_args.push_back("--ctx");
-          dense_args.push_back(val);
-          continue;
-        }
-        if (split_eq("--dflash", val)) {
-          dense_args.push_back("--drafter");
-          dense_args.push_back(val);
-          continue;
-        }
-        if (a == "--no-drafter" || a == "--no-drafter=1" || a == "--no-drafter=true") {
-          dense_args.push_back("--drafter");
-          dense_args.push_back("none");
-          continue;
-        }
-        if (split_eq("--alias", val)) {
-          dense_args.push_back("--model-id");
-          dense_args.push_back(val);
-          continue;
-        }
-        if (split_eq("--cors-origin", val)) {
-          dense_args.push_back("--cors-allow-origin");
-          dense_args.push_back(val);
-          continue;
-        }
-        if (!emitted_model && !a.empty() && a[0] != '-' && a == candidate_model) {
+        if (!emitted_model) {
           dense_args.push_back("--model");
           dense_args.push_back(a);
           emitted_model = true;
-          continue;
         }
-        dense_args.push_back(a);
+        continue;
       }
+      if (a.rfind("--", 0) != 0) {
+        can_delegate = false;
+        break;
+      }
+      const size_t eq = a.find('=');
+      const std::string key = (eq == std::string::npos) ? a.substr(2) : a.substr(2, eq - 2);
+      const bool has_eq = (eq != std::string::npos);
+      const std::string eq_val = has_eq ? a.substr(eq + 1) : std::string();
+
+      if (key == "tp") {
+        if (has_eq) {
+          if (!looks_like_tp_arg(eq_val)) {
+            can_delegate = false;
+            break;
+          }
+          dense_args.push_back("--tp");
+          dense_args.push_back(eq_val);
+        } else {
+          dense_args.push_back("--tp");
+          if (i + 1 < argc && looks_like_tp_arg(argv[i + 1])) {
+            dense_args.push_back(argv[++i]);
+          }
+        }
+        continue;
+      }
+
+      if (bool_opts.count(key)) {
+        if (key == "no-drafter") {
+          if (!has_eq || eq_val == "1" || eq_val == "true") {
+            dense_args.push_back("--drafter");
+            dense_args.push_back("none");
+          } else {
+            can_delegate = false;
+            break;
+          }
+        } else if (!has_eq) {
+          dense_args.push_back(a);
+        } else {
+          can_delegate = false;
+          break;
+        }
+        continue;
+      }
+
+      if (!val_opts.count(key)) {
+        can_delegate = false;
+        break;
+      }
+      std::string val;
+      if (has_eq) {
+        val = eq_val;
+      } else if (i + 1 < argc) {
+        val = argv[++i];
+      } else {
+        can_delegate = false;
+        break;
+      }
+
+      if (key == "backend") {
+        if (val != "gpu") {
+          can_delegate = false;
+          break;
+        }
+        continue;
+      }
+      if (key == "mode") {
+        if (val != "default" && val != "exact" && val != "lossless") {
+          can_delegate = false;
+          break;
+        }
+        continue;
+      }
+      if (key == "model") {
+        candidate_model = val;
+        dense_args.push_back("--model");
+        dense_args.push_back(val);
+        emitted_model = true;
+      } else if (key == "slots" || key == "requests") {
+        dense_args.push_back("--max-slots");
+        dense_args.push_back(val);
+      } else if (key == "max-context") {
+        dense_args.push_back("--ctx");
+        dense_args.push_back(val);
+      } else if (key == "dflash") {
+        dense_args.push_back("--drafter");
+        dense_args.push_back(val);
+      } else if (key == "alias") {
+        dense_args.push_back("--model-id");
+        dense_args.push_back(val);
+      } else if (key == "cors-origin") {
+        dense_args.push_back("--cors-allow-origin");
+        dense_args.push_back(val);
+      } else {
+        dense_args.push_back("--" + key);
+        dense_args.push_back(val);
+      }
+    }
+
+    if (can_delegate && !candidate_model.empty() &&
+        axd::cli::is_dense_model_path(utf8_path(candidate_model))) {
       std::vector<char*> dense_argv;
       dense_argv.reserve(dense_args.size() + 1);
       for (auto& s : dense_args) dense_argv.push_back(s.data());

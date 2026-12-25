@@ -5546,12 +5546,14 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
       .key("delta").begin_object().key("stop_reason").value(sr);
   if (emit_stop_seq) md.key("stop_sequence").value(cres.matched_stop);
   else md.key("stop_sequence").null();
+  const AnthropicUsageSplit anth_u =
+      split_anthropic_usage(cres.prompt_tokens, cres.reused_prefix_tokens, cres.completion_tokens);
   md.end_object()
       .key("usage").begin_object()
-      .key("input_tokens").value(cres.prompt_tokens)
-      .key("output_tokens").value(cres.completion_tokens)
-      .key("cache_creation_input_tokens").value(0)
-      .key("cache_read_input_tokens").value(cres.reused_prefix_tokens)
+      .key("input_tokens").value(anth_u.input_tokens)
+      .key("output_tokens").value(anth_u.output_tokens)
+      .key("cache_creation_input_tokens").value(anth_u.cache_creation_input_tokens)
+      .key("cache_read_input_tokens").value(anth_u.cache_read_input_tokens)
       .end_object().end_object();
   if (!send_sse_chunk(csock, format_anthropic_sse_event("message_delta", md.str()), sse_chunked)) return false;
   if (!send_sse_chunk(csock, format_anthropic_sse_event("message_stop", R"({"type":"message_stop"})"), sse_chunked)) return false;

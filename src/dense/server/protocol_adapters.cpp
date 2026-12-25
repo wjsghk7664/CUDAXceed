@@ -472,14 +472,27 @@ std::string format_anthropic_messages_response(const std::string& msg_id,
   jw.key("stop_reason").value(stop_reason);
   if (emit_stop_seq) jw.key("stop_sequence").value(res.matched_stop);
   else jw.key("stop_sequence").null();
+  const AnthropicUsageSplit usage =
+      split_anthropic_usage(res.prompt_tokens, res.reused_prefix_tokens, res.completion_tokens);
   jw.key("usage").begin_object();
-  jw.key("input_tokens").value(res.prompt_tokens);
-  jw.key("output_tokens").value(res.completion_tokens);
-  jw.key("cache_creation_input_tokens").value(0);
-  jw.key("cache_read_input_tokens").value(res.reused_prefix_tokens);
+  jw.key("input_tokens").value(usage.input_tokens);
+  jw.key("output_tokens").value(usage.output_tokens);
+  jw.key("cache_creation_input_tokens").value(usage.cache_creation_input_tokens);
+  jw.key("cache_read_input_tokens").value(usage.cache_read_input_tokens);
   jw.end_object();
   jw.end_object();
   return jw.str();
+}
+
+AnthropicUsageSplit split_anthropic_usage(int prompt_tokens, int reused_prefix_tokens, int completion_tokens) {
+  const int safe_total = std::max(0, prompt_tokens);
+  const int clamped_cached = std::clamp(reused_prefix_tokens, 0, safe_total);
+  return AnthropicUsageSplit{
+      safe_total - clamped_cached,
+      std::max(0, completion_tokens),
+      0,
+      clamped_cached,
+  };
 }
 
 std::string format_anthropic_error(std::string_view err_type, std::string_view message) {

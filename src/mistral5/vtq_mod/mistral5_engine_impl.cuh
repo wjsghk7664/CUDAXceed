@@ -1569,7 +1569,16 @@ struct Mistral5Engine::Impl {
   bool ra_balance_enabled = true;
   // S3 Hybrid CPU MoE + Dynamic LFU/LRU VRAM Cache controls & reusable host scratch
   std::unique_ptr<M5CpuMoePool> cpu_moe;
+  std::mutex cpu_moe_mu;
   bool cpu_moe_enabled = true;
+  M5CpuMoePool* ensure_cpu_moe(int gpu_dev, bool prefill_only_mode) {
+    if (!cpu_moe_enabled) return nullptr;
+    std::lock_guard<std::mutex> lk(cpu_moe_mu);
+    if (!cpu_moe) {
+      cpu_moe = std::make_unique<M5CpuMoePool>(detect_cuda_gpu_numa_node(gpu_dev), 0, prefill_only_mode);
+    }
+    return cpu_moe.get();
+  }
   bool cpu_moe_i8 = true;
   bool dynamic_cache_enabled = true;
   bool sc_lookahead_enabled = true;  // Upgrade 3: Shortcut-MoE lookahead overlap for S3 offload (VX_M5_SC_LOOKAHEAD=0 disables)

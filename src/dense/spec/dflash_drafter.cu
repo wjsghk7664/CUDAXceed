@@ -2501,6 +2501,14 @@ struct DFlashDrafter::Impl {
   std::vector<int> slot_max_committed;
   std::vector<int> slot_min_valid_pos;
   std::vector<int> slot_max_written_end;  // Exclusive max KV position written per slot (incl. rejected proposals!)
+
+  void note_slot_ingest_gap(int slot_id, int start_pos) {
+    const size_t sid = static_cast<size_t>(slot_id);
+    if (start_pos > slot_committed[sid]) {
+      slot_min_valid_pos[sid] = std::max(slot_min_valid_pos[sid], start_pos);
+      if (slot_id == 0) min_valid_pos = slot_min_valid_pos[0];
+    }
+  }
   int proposal_top_k_val = 16;
   int ingest_cap = kIngestChunk;
   int min_swa_ring_cap = 0;
@@ -3841,11 +3849,7 @@ void DFlashDrafter::ingest_slot_contiguous_taps(int slot_id, const uint16_t* d_t
   const auto t0 = std::chrono::steady_clock::now();
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
-  if (start_pos > impl_->slot_committed[static_cast<size_t>(slot_id)]) {
-    impl_->slot_min_valid_pos[static_cast<size_t>(slot_id)] =
-        std::max(impl_->slot_min_valid_pos[static_cast<size_t>(slot_id)], start_pos);
-    if (slot_id == 0) impl_->min_valid_pos = impl_->slot_min_valid_pos[0];
-  }
+  impl_->note_slot_ingest_gap(slot_id, start_pos);
   const int safe_cap = (impl_->min_swa_ring_cap > 0)
                            ? std::min(impl_->ingest_cap, impl_->min_swa_ring_cap)
                            : impl_->ingest_cap;
@@ -3878,6 +3882,7 @@ void DFlashDrafter::ingest_indexed_taps(const uint16_t* d_taps_bf16,
   AXD_DF_CK(cudaSetDevice(impl_->device));
 
   const int total = static_cast<int>(row_indices.size());
+  impl_->note_slot_ingest_gap(0, start_pos);
   const int safe_cap = (impl_->min_swa_ring_cap > 0)
                            ? std::min(impl_->ingest_cap, impl_->min_swa_ring_cap)
                            : impl_->ingest_cap;
@@ -3966,6 +3971,7 @@ void DFlashDrafter::ingest_batch_indexed_taps_single(const uint16_t* d_taps_bf16
       flat_pos.push_back(it.start_pos + i);
       flat_sid.push_back(it.slot_id);
     }
+    impl_->note_slot_ingest_gap(it.slot_id, it.start_pos);
     impl_->slot_committed[static_cast<size_t>(it.slot_id)] = it.start_pos + n;
     impl_->slot_max_committed[static_cast<size_t>(it.slot_id)] =
         std::max(impl_->slot_max_committed[static_cast<size_t>(it.slot_id)], it.start_pos + n);

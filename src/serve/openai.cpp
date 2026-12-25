@@ -1023,12 +1023,18 @@ class Router {
       const std::string fn_name = extract_dsml_attr(inv_attrs, "name");
       size_t cb = 0, ca = 0, ce = 0;
       const bool has_close = find_dsml_tag(body, ie, true, "invoke", cb, ca, ce);
-      const std::string_view inv_body = has_close ? body.substr(ie, cb - ie) : body.substr(ie);
-      pos = has_close ? ce : body.size();
+      if (!has_close) {
+        // Unclosed <invoke> indicates a truncated tool call (e.g. max_tokens cut); do not fabricate a completed call.
+        out.clear();
+        return false;
+      }
+      const std::string_view inv_body = body.substr(ie, cb - ie);
+      pos = ce;
       if (fn_name.empty()) continue;
 
       json args = json::object();
       size_t ppos = 0;
+      bool truncated_param = false;
       while (ppos < inv_body.size()) {
         size_t pb = 0, pa = 0, pe = 0;
         if (!find_dsml_tag(inv_body, ppos, false, "parameter", pb, pa, pe)) break;
@@ -1036,7 +1042,10 @@ class Router {
         const std::string pname = extract_dsml_attr(pattrs, "name");
         const std::string pstr = extract_dsml_attr(pattrs, "string");
         size_t pcb = 0, pca = 0, pce = 0;
-        if (!find_dsml_tag(inv_body, pe, true, "parameter", pcb, pca, pce)) break;
+        if (!find_dsml_tag(inv_body, pe, true, "parameter", pcb, pca, pce)) {
+          truncated_param = true;
+          break;
+        }
         std::string raw_val(inv_body.substr(pe, pcb - pe));
         ppos = pce;
         if (pname.empty()) continue;
@@ -1049,6 +1058,10 @@ class Router {
             args[pname] = raw_val;
           }
         }
+      }
+      if (truncated_param) {
+        out.clear();
+        return false;
       }
       ToolCall tc;
       tc.name = fn_name;

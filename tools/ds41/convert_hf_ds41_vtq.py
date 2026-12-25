@@ -690,7 +690,12 @@ def write_ds41_dspark_sidecar(
     if not mtp_ids:
         raise KeyError("No mtp.* tensors found for --dspark-out")
     mtp_exp_type = args.mtp_expert_type or args.expert_type
-    mtp_down_type = args.expert_down_type or mtp_exp_type
+    mtp_down_type = mtp_exp_type
+    if args.expert_down_type and args.expert_down_type != mtp_exp_type:
+        raise ValueError(
+            f"Mixed MTP routed-expert tiers (--mtp-expert-type {mtp_exp_type} vs --expert-down-type {args.expert_down_type}) "
+            "are not supported by DS41ExpertPool (w1/w2/w3 must share one uniform tier)."
+        )
     enc: list[dict[str, Any]] = []
     for mid in mtp_ids:
         enc.extend(_collect_layer_and_experts(
@@ -805,6 +810,11 @@ def convert_ds41(args: argparse.Namespace) -> dict[str, Any]:
 
     expert_type = args.expert_type
     expert_down_type = args.expert_down_type or expert_type
+    if expert_down_type != expert_type:
+        raise ValueError(
+            f"Mixed routed-expert tiers (--expert-type {expert_type} vs --expert-down-type {expert_down_type}) "
+            "are not supported by DS41ExpertPool (w1/w2/w3 must share one uniform tier)."
+        )
     mtp_exp_type = args.mtp_expert_type or expert_type
     need_vtq = any(t in VTQ_TYPES for t in (expert_type, expert_down_type, mtp_exp_type))
     vtq_enc = VtqEncoder(

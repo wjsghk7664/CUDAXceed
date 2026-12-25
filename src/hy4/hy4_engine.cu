@@ -4,6 +4,7 @@
 #include "hy4/hy4_engine.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -468,6 +469,17 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
     rk->layer_exp_pool.assign(n_layers_, nullptr);
     ranks_[r] = std::move(rk);
   }
+  if (W > 1) {
+    for (int r = 1; r < W; ++r) {
+      if ((ranks_[r]->cc == 70) != (ranks_[0]->cc == 70)) {
+        if (err_out) {
+          *err_out = "hy4: mixed Volta (sm_70) and non-Volta multi-GPU configurations are not supported; select homogeneous --gpus";
+        }
+        unload();
+        return false;
+      }
+    }
+  }
   if (cfg.prefill_chunk <= 0) {
     size_t min_free_b = SIZE_MAX;
     for (int r = 0; r < W; ++r) {
@@ -483,6 +495,9 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
     else max_batch_ = 1024;
     std::fprintf(stderr, "[hy4] Auto prefill_chunk=%d (min_free=%.1f GiB across %d GPU(s))\n", max_batch_, min_free_gb, W);
   }
+  // Physical SWA ring holds the 512-token logical lookback window PLUS an entire
+  // prefill/verify batch (up to max_batch_) without wraparound overwrite or CTA write races.
+  swa_ring_cap_ = std::min(max_ctx_, Hy4Constants::kSwaWindow + max_batch_);
   {
     const char* s = std::getenv("VX_HY4_NO_GRAPH");
     cuda_graphs_enabled_ = !(s && std::atoi(s) != 0);
@@ -943,8 +958,20 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
         rk.output_v_rows = 0;
       }
     }
-    const bool scratch_ok = rk.sc_pos && rk.sc_exp_mid &&
-                            (rk.cc == 70 || rk.sc_mid_act128 != nullptr) &&
+    const bool sm70_scr_ok =
+        (rk.cc != 70) ||
+        (rk.sc_ihc_part && rk.sc_eng_raw_4_flat && rk.sc_idx_meta && rk.sc_prefill_cnt && rk.sc_prefill_cur &&
+         rk.sc_moe_tasks && rk.sc_moe_inter_f32 && rk.moe_gpu_scr.d_x_vtq && rk.moe_gpu_scr.d_mid_f16 &&
+         rk.moe_gpu_scr.d_mid_vtq && rk.moe_gpu_scr.d_n_active_e && rk.moe_gpu_scr.d_total_pairs &&
+         rk.moe_gpu_scr.d_active_local_e && rk.moe_gpu_scr.d_e_tok_off && rk.moe_gpu_scr.d_e_tok_cnt &&
+         rk.moe_gpu_scr.d_pair_tok && rk.moe_gpu_scr.d_pair_wt);
+    const bool non_sm70_scr_ok =
+        (rk.cc == 70) ||
+        (rk.sc_mid_act128 != nullptr && rk.sc_eng_raw_4[0] && rk.sc_eng_raw_4[1] &&
+         rk.sc_eng_raw_4[2] && rk.sc_eng_raw_4[3]);
+    const bool scratch_ok = rk.sc_pos && rk.sc_exp_mid && rk.sc_emb && rk.sc_h4 && rk.sc_x &&
+                            rk.sc_lat_in && rk.sc_lat_out && rk.sc_lat_out16 && rk.sc_shexp_out &&
+                            rk.sc_sub && rk.sc_final_h && sm70_scr_ok && non_sm70_scr_ok &&
                             (r != 0 || (rk.sc_logits && rk.sc_argmax_ids && last_h_t_dev_));
     if (!scratch_ok) {
       if (err_out) *err_out = "hy4: OOM allocating scratch buffers";
@@ -1101,8 +1128,11 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
     return !(s && std::atoi(s) != 0);
   }());
 
+  static_assert(Hy4Constants::kExpertFf == Hy4Constants::kMoeLatentDim,
+                "Hy4 routed expert gate/up/down matrices must have matching dimensions");
   const size_t src_row_b = quant::row_bytes(exp_type, lat);
   const size_t src_mat_b = static_cast<size_t>(eff) * src_row_b;
+  const size_t need_exp_bytes = static_cast<size_t>(E) * src_mat_b;
   std::vector<int> rank_e0(W, 0);
   {
     int acc_e = 0;
@@ -1128,9 +1158,29 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
       unload();
       return false;
     }
+    if (tg->type != exp_type || tu->type != exp_type || td->type != exp_type) {
+      if (err_out) {
+        *err_out = "hy4: mixed routed expert types at layer " + std::to_string(l) +
+                   " are not supported (gate/up/down must share one uniform type)";
+      }
+      unload();
+      return false;
+    }
+    if (tg->nbytes < need_exp_bytes || tu->nbytes < need_exp_bytes || td->nbytes < need_exp_bytes) {
+      if (err_out) {
+        *err_out = "hy4: routed expert tensor byte size smaller than expected at layer " + std::to_string(l);
+      }
+      unload();
+      return false;
+    }
     const uint8_t* raw_g = mf.tensor_data(*tg);
     const uint8_t* raw_u = mf.tensor_data(*tu);
     const uint8_t* raw_d = mf.tensor_data(*td);
+    if (!raw_g || !raw_u || !raw_d) {
+      if (err_out) *err_out = "hy4: missing routed expert tensor data at layer " + std::to_string(l);
+      unload();
+      return false;
+    }
 
     // Allocate one contiguous GPU expert pool per rank for layer l
     std::vector<uint8_t*> rank_pool_slab(W, nullptr);
@@ -2695,12 +2745,30 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
     auto& ge = v100_graph_cache_[gkey];
     if (!cuda_graphs_enabled_ && ge.state == 0) ge.state = -1;
     const int n_out = all_row_logits ? M : 1;
-    if (compute_logits && out_logits_host) {
-      out_logits_host->resize(static_cast<size_t>(n_out) * vocab_size_);
+    bool all_argmax_ready = (compute_logits && out_argmax_host != nullptr && out_logits_host == nullptr && n_out <= 16);
+    if (all_argmax_ready) {
+      const int n_check = sharded_lm_head_ok_ ? W : 1;
+      for (int rc = 0; rc < n_check; ++rc) {
+        const auto& rkc = *ranks_[rc];
+        if (!rkc.sc_argmax_val || !rkc.sc_argmax_idx || !rkc.h_argmax_val || !rkc.h_argmax_idx) {
+          all_argmax_ready = false;
+          break;
+        }
+      }
     }
-
-    const bool fast_argmax = (compute_logits && out_argmax_host != nullptr && out_logits_host == nullptr &&
-                              n_out <= 16 && ranks_[0]->sc_argmax_val != nullptr && ranks_[0]->h_argmax_val != nullptr);
+    const bool fast_argmax = all_argmax_ready;
+    const bool need_host_logits = compute_logits && (out_logits_host != nullptr || (out_argmax_host != nullptr && !fast_argmax));
+    std::vector<float> tmp_logits_host;
+    float* host_logits_dst = nullptr;
+    if (need_host_logits) {
+      if (out_logits_host) {
+        out_logits_host->resize(static_cast<size_t>(n_out) * vocab_size_);
+        host_logits_dst = out_logits_host->data();
+      } else {
+        tmp_logits_host.resize(static_cast<size_t>(n_out) * vocab_size_);
+        host_logits_dst = tmp_logits_host.data();
+      }
+    }
     auto copy_logits_and_sync = [&](int r) {
       auto& rk = *ranks_[r];
       if (fast_argmax) {
@@ -2719,14 +2787,14 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
           cudaMemcpyAsync(rk.h_argmax_idx, rk.sc_argmax_idx, static_cast<size_t>(n_out) * sizeof(int32_t),
                           cudaMemcpyDeviceToHost, rk.stream);
         }
-      } else if (compute_logits && out_logits_host) {
+      } else if (need_host_logits && host_logits_dst != nullptr) {
         if (sharded_lm_head_ok_) {
           if (n_out == 1) {
-            cudaMemcpyAsync(out_logits_host->data() + rk.v_begin, rk.sc_logits_shard,
+            cudaMemcpyAsync(host_logits_dst + rk.v_begin, rk.sc_logits_shard,
                             static_cast<size_t>(rk.v_local) * sizeof(float),
                             cudaMemcpyDeviceToHost, rk.stream);
           } else {
-            cudaMemcpy2DAsync(out_logits_host->data() + rk.v_begin,
+            cudaMemcpy2DAsync(host_logits_dst + rk.v_begin,
                               static_cast<size_t>(vocab_size_) * sizeof(float),
                               rk.sc_logits_shard,
                               static_cast<size_t>(rk.v_local) * sizeof(float),
@@ -2735,7 +2803,7 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
                               cudaMemcpyDeviceToHost, rk.stream);
           }
         } else if (r == 0) {
-          cudaMemcpyAsync(out_logits_host->data(), rk.sc_logits,
+          cudaMemcpyAsync(host_logits_dst, rk.sc_logits,
                           static_cast<size_t>(n_out) * vocab_size_ * sizeof(float),
                           cudaMemcpyDeviceToHost, rk.stream);
         }
@@ -2822,6 +2890,17 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
           const float rv = ranks_[r]->h_argmax_val[m];
           const int32_t ri = ranks_[r]->h_argmax_idx[m];
           if (rv > bv || (rv == bv && ri < bi)) { bv = rv; bi = ri; }
+        }
+        (*out_argmax_host)[static_cast<size_t>(m)] = bi;
+      }
+    } else if (compute_logits && out_argmax_host != nullptr && host_logits_dst != nullptr) {
+      out_argmax_host->resize(static_cast<size_t>(n_out));
+      for (int m = 0; m < n_out; ++m) {
+        const float* row = host_logits_dst + static_cast<size_t>(m) * vocab_size_;
+        float bv = -FLT_MAX;
+        int32_t bi = 0;
+        for (int v = 0; v < vocab_size_; ++v) {
+          if (row[v] > bv) { bv = row[v]; bi = v; }
         }
         (*out_argmax_host)[static_cast<size_t>(m)] = bi;
       }
@@ -3022,12 +3101,20 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
       // L1..L41 LatentMoE (3072->1536->512E Top-16 clamped 10.0->1536->3072) + Unclamped Shared Expert!
       // Fast Path 1: 100% On-GPU Zero-Sync Grouped VTQ MoE (M <= 16, 100% VRAM residency!)
       const bool use_gpu_grouped = (stats_.cpu_cold_experts == 0) && all_ranks_have_router_ && exp_is_vtq_ && (M <= 16);
-      const bool use_gpu_prefill_vtq =
+      bool all_prefill_vtq_ready =
           (!use_gpu_grouped) && (stats_.cpu_cold_experts == 0) && all_ranks_have_router_ && exp_is_vtq_ &&
-          (ranks_[0]->cc == 70) && (ranks_[0]->sc_prefill_cnt != nullptr) &&
-          (ranks_[0]->sc_moe_tasks != nullptr) && (ranks_[0]->sc_moe_inter_f32 != nullptr) &&
-          (M * Hy4Constants::kTopK <= ranks_[0]->sc_moe_inter_cap);
+          kern::hy4_vtq_moe_batched_sm70_supported(exp_ggml_type_);
+      for (int r = 0; r < W && all_prefill_vtq_ready; ++r) {
+        const auto& rkc = *ranks_[r];
+        if (rkc.cc != 70 || !rkc.sc_prefill_cnt || !rkc.sc_prefill_cur ||
+            !rkc.sc_moe_tasks || !rkc.sc_moe_inter_f32 || M * Hy4Constants::kTopK > rkc.sc_moe_inter_cap) {
+          all_prefill_vtq_ready = false;
+        }
+      }
+      const bool use_gpu_prefill_vtq = all_prefill_vtq_ready;
+      bool fast_moe_done = false;
       if (use_gpu_grouped || use_gpu_prefill_vtq) {
+        bool fast_ok = true;
         for (int r = 0; r < W; ++r) {
           auto& rk = *ranks_[r];
           const auto& lw = rk.layers[l];
@@ -3055,12 +3142,16 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
                   rk.exp_begin, rk.exp_end, rk.layer_exp_pool[l], exp_slab_bytes_,
                   rk.sc_prefill_cnt, rk.sc_prefill_cur,
                   rk.sc_exp_toks, rk.sc_exp_wts, rk.sc_moe_tasks, rk.stream);
-              (void)kern::launch_hy4_vtq_moe_batched_sm70(
+              const bool ok_batched = kern::launch_hy4_vtq_moe_batched_sm70(
                   rk.sc_lat_in, rk.sc_exp_toks, rk.sc_exp_wts,
                   rk.sc_moe_tasks, rk.exp_end - rk.exp_begin,
                   (M >= 64 ? 32 : 16), M * Hy4Constants::kTopK, M, exp_ggml_type_,
                   rk.sc_lat_out, rk.sc_moe_inter_f32,
                   lat, eff, Hy4Constants::kSwigluLimit, rk.stream);
+              if (!ok_batched) {
+                fast_ok = false;
+                break;
+              }
             }
           }
           // Shared expert (unclamped!) on same stream, zero host sync!
@@ -3076,7 +3167,9 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
           }
           dense_linear(lw.shexp_down, rk.sc_ffn_g, rk.sc_shexp_out, M, rk.cc, rk.stream);
         }
-      } else {
+        fast_moe_done = fast_ok;
+      }
+      if (!fast_moe_done) {
         // Step 1: Router on rank 0 + Latent down projection + Shared expert TP slice on all ranks!
         for (int r = 0; r < W; ++r) {
           auto& rk = *ranks_[r];
@@ -3294,13 +3387,32 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
       kern::launch_linear_bf16_to_f32(h_in, rk0.output_bf16, rk0.sc_logits, n_out, vocab_size_, D, rk0.stream);
     }
 
-    if (out_argmax_host && !out_logits_host && n_out <= 16 && rk0.sc_argmax_val && rk0.h_argmax_val) {
+    const bool fast_argmax_prefill =
+        (out_argmax_host && !out_logits_host && n_out <= 16 &&
+         rk0.sc_argmax_val && rk0.sc_argmax_idx && rk0.h_argmax_idx);
+    if (fast_argmax_prefill) {
       kern::launch_sharded_argmax_rows_f32(rk0.sc_logits, n_out, vocab_size_, 0,
                                            rk0.sc_argmax_val, rk0.sc_argmax_idx, rk0.stream);
       cudaMemcpyAsync(rk0.h_argmax_idx, rk0.sc_argmax_idx, static_cast<size_t>(n_out) * sizeof(int32_t),
                       cudaMemcpyDeviceToHost, rk0.stream);
       cudaStreamSynchronize(rk0.stream);
       out_argmax_host->assign(rk0.h_argmax_idx, rk0.h_argmax_idx + n_out);
+    } else if (out_argmax_host && !out_logits_host) {
+      std::vector<float> tmp_logits(static_cast<size_t>(n_out) * vocab_size_);
+      cudaMemcpyAsync(tmp_logits.data(), rk0.sc_logits,
+                      static_cast<size_t>(n_out) * vocab_size_ * sizeof(float),
+                      cudaMemcpyDeviceToHost, rk0.stream);
+      cudaStreamSynchronize(rk0.stream);
+      out_argmax_host->resize(static_cast<size_t>(n_out));
+      for (int m = 0; m < n_out; ++m) {
+        const float* row = tmp_logits.data() + static_cast<size_t>(m) * vocab_size_;
+        float bv = -FLT_MAX;
+        int32_t bi = 0;
+        for (int v = 0; v < vocab_size_; ++v) {
+          if (row[v] > bv) { bv = row[v]; bi = v; }
+        }
+        (*out_argmax_host)[static_cast<size_t>(m)] = bi;
+      }
     } else {
       if (out_logits_host) {
         out_logits_host->resize(static_cast<size_t>(n_out) * vocab_size_);
@@ -3309,6 +3421,18 @@ bool Hy4Engine::forward_chunk(int slot, const int32_t* toks, int M, int start_po
                         cudaMemcpyDeviceToHost, rk0.stream);
       }
       cudaStreamSynchronize(rk0.stream);
+      if (out_argmax_host && out_logits_host) {
+        out_argmax_host->resize(static_cast<size_t>(n_out));
+        for (int m = 0; m < n_out; ++m) {
+          const float* row = out_logits_host->data() + static_cast<size_t>(m) * vocab_size_;
+          float bv = -FLT_MAX;
+          int32_t bi = 0;
+          for (int v = 0; v < vocab_size_; ++v) {
+            if (row[v] > bv) { bv = row[v]; bi = v; }
+          }
+          (*out_argmax_host)[static_cast<size_t>(m)] = bi;
+        }
+      }
     }
   }
   for (int r = 0; r < W; ++r) {

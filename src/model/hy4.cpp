@@ -559,7 +559,9 @@ ModelBinding bind_hy4(const gguf::ModelFiles& mf) {
     if (!mf.tensor(std::string(g) + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
   }
 
-  // Validate routed expert 3D tensor shapes: [latent_dim, expert_ff, n_expert] for gate/up and [expert_ff, latent_dim, n_expert] for down.
+  // Validate routed expert 3D tensor shapes and uniform quantization type across gate/up/down.
+  uint32_t uniform_exp_type = UINT32_MAX;
+  std::string uniform_exp_ref;
   for (const auto& bt : mb.tensors) {
     if (!bt.info || bt.category != Category::RoutedExpert) continue;
     const auto& sh = bt.info->shape;
@@ -571,6 +573,13 @@ ModelBinding bind_hy4(const gguf::ModelFiles& mf) {
     if (static_cast<int>(sh[0]) != exp_in || static_cast<int>(sh[1]) != exp_out) {
       fail("hy4: routed expert '{}' shape [{}x{}x{}] mismatches [{}x{}x{}]",
            bt.info->name, sh[0], sh[1], sh[2], exp_in, exp_out, hp.n_expert);
+    }
+    if (uniform_exp_type == UINT32_MAX) {
+      uniform_exp_type = bt.info->type;
+      uniform_exp_ref = bt.info->name;
+    } else if (bt.info->type != uniform_exp_type) {
+      fail("hy4: mixed routed expert types are not supported ('{}' is {} vs '{}' {})",
+           bt.info->name, ggml_type_name(bt.info->type), uniform_exp_ref, ggml_type_name(uniform_exp_type));
     }
   }
 

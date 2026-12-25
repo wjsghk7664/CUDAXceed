@@ -973,29 +973,19 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
               }
             }
           }
+          bool dflash_reused = false;
           if (best_donor >= 0 && best_df_shared >= engine::kKvBlockSize &&
               static_cast<size_t>(best_df_shared) < prompt_span.size()) {
             shared = target_.prepare_slot_prefix(
                 chosen_sid, prompt_span.subspan(0, static_cast<size_t>(best_df_shared) + 1), true);
             const int first_draft_pos = static_cast<int>(prompt_span.size());
-            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos)) {
-              // Synchronized Target zero-copy Radix + DFlash D2D prefix reuse!
-            } else {
-              // VoltaXceed-Dense#10: keep Target zero-copy Paged Radix prefix whenever DFlash is all-SWA
-              // (or same-slot linear layers still cover `shared`); reset only DFlash to re-warm on suffix taps.
-              if (allow_cache && dflash_drafter_->all_layers_swa()) {
-                shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, true);
-              } else {
-                shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
-              }
-              dflash_drafter_->reset_slot_kv(chosen_sid);
-            }
-          } else {
-            if (allow_cache && dflash_drafter_->all_layers_swa()) {
-              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, true);
-            } else {
-              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
-            }
+            dflash_reused = (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos));
+          }
+          if (!dflash_reused) {
+            // VoltaXceed-Dense#10: keep Target zero-copy Paged Radix prefix whenever DFlash is all-SWA;
+            // reset only DFlash so suffix tap ingestion advances slot_min_valid_pos and avoids reading stale KV.
+            const bool keep_target_prefix = allow_cache && dflash_drafter_->all_layers_swa();
+            shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, keep_target_prefix);
             dflash_drafter_->reset_slot_kv(chosen_sid);
           }
         }
@@ -1005,10 +995,11 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
           const int cand_lcp = static_cast<int>(best_lcp);
           const int first_draft_pos = static_cast<int>(prompt_span.size());
           const bool ok_t = target_.can_reuse_slot_kv_prefix(chosen_sid, cand_lcp);
-          if (ok_t) {
+          const bool ok_df = !use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos);
+          if (ok_t && (ok_df || dflash_drafter_->all_layers_swa())) {
             target_.truncate_slot_kv(chosen_sid, cand_lcp);
             if (use_dflash_batched_) {
-              if (dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos)) {
+              if (ok_df) {
                 dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
               } else {
                 dflash_drafter_->reset_slot_kv(chosen_sid);

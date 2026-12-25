@@ -1279,6 +1279,24 @@ def strip_fitq_v2_vision(
     n_out = len(shard_plan)
     run_id = f"{os.getpid()}.{uuid.uuid4().hex[:12]}"
     with _output_dir_lock(dst_dir, run_id):
+        # Record shard filenames owned by an existing FITQ manifest (if any) BEFORE overwriting it,
+        # so stale cleanup never touches unrelated *.safetensors files (e.g. LoRA adapters) in dst_dir.
+        prior_manifest_shards: set[str] = set()
+        prior_man_path = dst_dir / MANIFEST_NAME
+        if prior_man_path.is_file():
+            try:
+                prev_doc = json.loads(prior_man_path.read_text(encoding="utf-8"))
+                prev_meta = prev_doc.get("meta") if isinstance(prev_doc, dict) else None
+                prev_shards = prev_meta.get("shards") if isinstance(prev_meta, dict) else None
+                if isinstance(prev_shards, list):
+                    for psm in prev_shards:
+                        if isinstance(psm, dict) and isinstance(psm.get("file"), str):
+                            pf = psm["file"]
+                            if pf and "/" not in pf and "\\" not in pf and pf not in (".", ".."):
+                                prior_manifest_shards.add(pf)
+            except Exception:
+                prior_manifest_shards = set()
+
         staged_pairs: list[tuple[Path, Path]] = []
         created_tmps: list[Path] = []
         out_shards_meta: list[dict[str, Any]] = []
@@ -1389,14 +1407,15 @@ def strip_fitq_v2_vision(
             run_id,
         )
 
-        # Clean any stale extra shard files left over if overwriting a directory with more shards
-        new_shard_names = {sm["file"] for sm in out_shards_meta}
-        for stale in dst_dir.glob(f"*{SAFETENSORS_EXT}"):
-            if stale.name not in new_shard_names:
-                stale.unlink(missing_ok=True)
-
         if verify:
             verify_fitq_v2_folder(dst_dir / MANIFEST_NAME, verify_payload=True)
+
+        # Clean ONLY stale shard files that belonged to the prior FITQ manifest (after verify succeeds).
+        new_shard_names = {sm["file"] for sm in out_shards_meta}
+        for stale_name in sorted(prior_manifest_shards - new_shard_names):
+            stale = dst_dir / stale_name
+            if stale.parent == dst_dir and stale.is_file() and not stale.is_symlink():
+                stale.unlink(missing_ok=True)
 
         dst_total_bytes = sum(int(sm["bytes"]) for sm in out_shards_meta)
 

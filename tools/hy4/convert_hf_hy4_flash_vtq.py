@@ -775,7 +775,12 @@ def convert_hy4_flash(args: argparse.Namespace) -> dict[str, Any]:
 
     expert_type = args.expert_type
     expert_down_type = args.expert_down_type or expert_type
-    need_vtq = (expert_type in VTQ_TYPES) or (expert_down_type in VTQ_TYPES) or (args.dense_ffn_type in VTQ_TYPES)
+    if expert_down_type != expert_type:
+        raise ValueError(
+            f"Mixed routed-expert tiers (--expert-type {expert_type} vs --expert-down-type {expert_down_type}) "
+            "are not supported by Hy4Engine (gate/up/down must share one uniform tier)."
+        )
+    need_vtq = (expert_type in VTQ_TYPES) or (args.dense_ffn_type in VTQ_TYPES)
     vtq_enc = VtqEncoder(
         backend=args.backend, lib_path=args.lib, device=args.device, vtq_codec_path=args.vtq_codec
     ) if need_vtq else None

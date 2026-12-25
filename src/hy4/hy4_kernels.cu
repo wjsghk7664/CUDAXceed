@@ -7141,15 +7141,16 @@ k_hy4_lamport_hier6_f16(int my_rank, uint4* my_peer_buf, const __half* __restric
       const size_t host_plane = (my_rank == 4) ? 0ULL : 1ULL;
       out_u = hy4_wait_clear_f16(my_peer_buf + sbase + host_plane * plane_stride + tid);
     } else {
-      float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
-      hy4_add_u4_f16(self_v, s0, s1, s2, s3, s4, s5, s6, s7);
       uint4 push_v = self_v;
       if (my_rank == 0 || my_rank == 1) {
-        // Stage 1: fold leaf partial (4->0, 5->1)
+        // Stage 1: fold leaf partial (4->0, 5->1) and round once to sanitized FP16 so all core ranks
+        // consume bit-identical Stage-2 inputs.
+        float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f, f4 = 0.f, f5 = 0.f, f6 = 0.f, f7 = 0.f;
+        hy4_add_u4_f16(self_v, f0, f1, f2, f3, f4, f5, f6, f7);
         const size_t leaf_plane = (my_rank == 0) ? 4ULL : 5ULL;
         const uint4 lv = hy4_wait_clear_f16(my_peer_buf + sbase + leaf_plane * plane_stride + tid);
-        hy4_add_u4_f16(lv, s0, s1, s2, s3, s4, s5, s6, s7);
-        push_v = hy4_pack_san_f16_8(s0, s1, s2, s3, s4, s5, s6, s7);
+        hy4_add_u4_f16(lv, f0, f1, f2, f3, f4, f5, f6, f7);
+        push_v = hy4_pack_san_f16_8(f0, f1, f2, f3, f4, f5, f6, f7);
       }
       // Stage 2: NVLink-4 full mesh A2A among ranks 0..3 (unrolled literal peer ptrs -> STACK:0!)
       const size_t peer_off = sbase + static_cast<size_t>(my_rank) * plane_stride + tid;
@@ -7158,11 +7159,18 @@ k_hy4_lamport_hier6_f16(int my_rank, uint4* my_peer_buf, const __half* __restric
       if (my_rank != 2) hy4_st_vol_u4(peers.ptr[2] + peer_off, push_v);
       if (my_rank != 3) hy4_st_vol_u4(peers.ptr[3] + peer_off, push_v);
 
+      // Accumulate Stage-2 packets in canonical rank order (0->1->2->3) from identical FP16 values
+      // so every rank (0..5) obtains bit-exact identical output.
       uint4* my_base = my_peer_buf + sbase + tid;
-      if (my_rank != 0) hy4_add_u4_f16(hy4_wait_clear_f16(my_base + 0ULL * plane_stride), s0, s1, s2, s3, s4, s5, s6, s7);
-      if (my_rank != 1) hy4_add_u4_f16(hy4_wait_clear_f16(my_base + 1ULL * plane_stride), s0, s1, s2, s3, s4, s5, s6, s7);
-      if (my_rank != 2) hy4_add_u4_f16(hy4_wait_clear_f16(my_base + 2ULL * plane_stride), s0, s1, s2, s3, s4, s5, s6, s7);
-      if (my_rank != 3) hy4_add_u4_f16(hy4_wait_clear_f16(my_base + 3ULL * plane_stride), s0, s1, s2, s3, s4, s5, s6, s7);
+      const uint4 v0 = (my_rank == 0) ? push_v : hy4_wait_clear_f16(my_base + 0ULL * plane_stride);
+      const uint4 v1 = (my_rank == 1) ? push_v : hy4_wait_clear_f16(my_base + 1ULL * plane_stride);
+      const uint4 v2 = (my_rank == 2) ? push_v : hy4_wait_clear_f16(my_base + 2ULL * plane_stride);
+      const uint4 v3 = (my_rank == 3) ? push_v : hy4_wait_clear_f16(my_base + 3ULL * plane_stride);
+      float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f, s4 = 0.f, s5 = 0.f, s6 = 0.f, s7 = 0.f;
+      hy4_add_u4_f16(v0, s0, s1, s2, s3, s4, s5, s6, s7);
+      hy4_add_u4_f16(v1, s0, s1, s2, s3, s4, s5, s6, s7);
+      hy4_add_u4_f16(v2, s0, s1, s2, s3, s4, s5, s6, s7);
+      hy4_add_u4_f16(v3, s0, s1, s2, s3, s4, s5, s6, s7);
 
       out_u = hy4_pack_san_f16_8(s0, s1, s2, s3, s4, s5, s6, s7);
       // Stage 3: broadcast final result to leaf (0->4, 1->5)
@@ -8210,6 +8218,25 @@ void launch_hy4_vtq_moe_gpu_grouped(
     default:
       break;
   }
+}
+
+bool hy4_vtq_moe_batched_sm70_supported(uint32_t vtq_ggml_type) {
+#if defined(CX_ENABLE_DS41)
+  switch (static_cast<GgmlType>(vtq_ggml_type)) {
+    case GgmlType::VTQ_T2:
+    case GgmlType::VTQ_T2P5:
+    case GgmlType::VTQ_T3:
+    case GgmlType::VTQ_T3P5:
+    case GgmlType::VTQ_T4:
+    case GgmlType::VTQ_T5:
+      return true;
+    default:
+      return false;
+  }
+#else
+  (void)vtq_ggml_type;
+  return false;
+#endif
 }
 
 bool launch_hy4_vtq_moe_batched_sm70(

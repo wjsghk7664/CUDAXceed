@@ -99,6 +99,14 @@ bool parse_anthropic_messages_request(const JsonValue& body,
                                       CanonicalChatRequest& out,
                                       std::string& err_out,
                                       bool require_max_tokens = true);
+struct AnthropicUsageSplit {
+  int input_tokens = 0;
+  int output_tokens = 0;
+  int cache_creation_input_tokens = 0;
+  int cache_read_input_tokens = 0;
+};
+AnthropicUsageSplit split_anthropic_usage(int prompt_tokens, int reused_prefix_tokens, int completion_tokens);
+
 std::string format_anthropic_messages_response(const std::string& msg_id,
                                                const std::string& model,
                                                const CanonicalChatResult& res);
