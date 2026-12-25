@@ -2249,7 +2249,7 @@ struct BwMxfp8Scratch {
   }
 
   bool ensure_b(size_t need_codes, size_t need_scales) {
-    if (need_codes > (64u * 1024u * 1024u)) return false;  // cap dense weight L2 scratch at 64 MiB
+    if (need_codes > (128u * 1024u * 1024u)) return false;  // cap dense weight scratch at 128 MiB (fits 96 MiB B-strip + 79 MiB GDP QKV)
     if (need_codes > cap_b_codes) {
       const size_t alloc_c = std::max<size_t>(need_codes, 16u * 1024u * 1024u);
       size_t free_b = 0, tot_b = 0;

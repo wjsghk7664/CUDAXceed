@@ -79,6 +79,7 @@ struct BatchJob {
   float dn_skip_tau = 0.0f;      // For Mxfp4Nm: skip neuron j if h[j] <= dn_skip_tau * max_h (0.0 = exact h>0 skip)
   int dn_topk_pct = 0;           // Optional explicit top-k% cap for Mxfp4Nm active neurons (0 = use dn_skip_tau)
   bool collect_sparsity = false; // Record live ReLU^2 exact-zero & skip counters in pool
+  bool fast_q8_up = false;       // Clean-room Q8-activation AVX-VNNI/AVX2 MXFP4 W_up (off by default for exact fixtures)
 };
 
 // Persistent non-blocking spin-then-sleep CPU worker pool for GGUF MXFP4 / VTQ / AsymT2Q2 MoE batches.

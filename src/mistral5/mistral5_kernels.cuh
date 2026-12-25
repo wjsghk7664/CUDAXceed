@@ -268,14 +268,14 @@ void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
 
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
-                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16 = false);
+                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16 = false, bool use_fp8 = false);
 
 void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                                             const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
                                             const float* ar_buf, float* streams,
                                             float ret0, float ret1, float ret2,
                                             float wr0, float wr1, float wr2,
-                                            int R, int D, cudaStream_t s, bool use_f16 = false);
+                                            int R, int D, cudaStream_t s, bool use_f16 = false, bool use_fp8 = false);
 
 // Self-resetting deterministic multi-CTA row reduction barrier (0 cudaMemset, CUDA-Graph safe, bit-exact across ranks).
 struct alignas(16) M5RowBar {

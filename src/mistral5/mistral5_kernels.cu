@@ -3,6 +3,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -5888,6 +5889,14 @@ __device__ __forceinline__ uint2 m5_ld_u2_cv(const uint2* p) {
   asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
   return v;
 }
+__device__ __forceinline__ uint32_t m5_ld_u32_cv(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ void m5_st_u2_wt(uint2* p, uint2 v) {
+  asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
+}
 __device__ __forceinline__ uint16_t m5_ld_u16_cv(const uint16_t* p) {
   uint16_t v;
   asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
@@ -6138,6 +6147,198 @@ __global__ void __launch_bounds__(64) m5_ll128_host_ar_f16_kernel(
     s2p[1] = make_float4(fmaf(ret2, s2b.x, wr2 * a4), fmaf(ret2, s2b.y, wr2 * a5),
                          fmaf(ret2, s2b.z, wr2 * a6), fmaf(ret2, s2b.w, wr2 * a7));
   }
+}
+
+// Clean-Room Per-32 Micro-Scaled LL128-FP8 (E4M3) Mapped-Host AllReduce (sm_89+ / Blackwell sm_120a):
+// - 64 threads/CTA own 512 elements -> 512 B FP8 payload (64 x uint2 = 2.0x smaller PCIe bursts vs LL128-F16!)
+// - 16 exact FP16 group scales (1 per 32 elements, outlier-proof!) piggybacked inside bytes [16..47] of the
+//   existing 64B cache-line flag record (`my_flag + (blk << 4)`), adding ZERO extra PCIe flag cache lines!
+// - Fixed rank-ordered FP32 sum with round-tripped self quantization guarantees bit-identical results across ranks.
+template <bool FUSED_WR>
+__global__ void __launch_bounds__(64) m5_ll128_host_ar_fp8_kernel(
+    uint2* ring_base, int rank, int world,
+    const uint32_t* __restrict__ d_epoch, int sync_id, size_t ll8_stride,
+    const float* __restrict__ src_buf, float* __restrict__ dst_buf, float* __restrict__ streams,
+    float ret0, float ret1, float ret2, float wr0, float wr1, float wr2,
+    int R, int D, int64_t n) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+  __shared__ int sm_timed_out;
+  __shared__ uint16_t sm_my_sc_h[16];
+  __shared__ float sm_peer_sc[16];
+  const int tid = static_cast<int>(threadIdx.x);  // 0..63
+  const int grp = tid >> 2;                        // 0..15 (each group = 4 threads = 32 elems)
+  const int64_t blk = static_cast<int64_t>(blockIdx.x);
+  const int64_t elem0 = (blk << 9) + (static_cast<int64_t>(tid) << 3);  // 512 elems/CTA, 8 elems/thread
+  const bool active = (elem0 + 8 <= n);
+
+  const uint32_t ep = *d_epoch;
+  const uint32_t seq = (ep << 8) | static_cast<uint32_t>(sync_id & 0xFF);
+  const int slot = sync_id & 3;
+  const size_t slice_bytes = ll8_stride * sizeof(uint2);
+  const size_t flag_byte_off = (ll8_stride + 63ULL) & ~63ULL;
+  uint8_t* slot_base = reinterpret_cast<uint8_t*>(ring_base) +
+                       static_cast<size_t>(slot) * static_cast<size_t>(world) * slice_bytes;
+
+  float sf0 = 0.0f, sf1 = 0.0f, sf2 = 0.0f, sf3 = 0.0f;
+  float sf4 = 0.0f, sf5 = 0.0f, sf6 = 0.0f, sf7 = 0.0f;
+  float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float amax = 0.0f;
+  if (active) {
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + elem0);
+    v0 = __ldg(s4 + 0);
+    v1 = __ldg(s4 + 1);
+    amax = fmaxf(fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+                 fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+
+  float sc = 0.0f;
+  float inv_sc = 0.0f;
+  uint16_t sc_h_bits = 0u;
+  if (amax > 0.0f && isfinite(amax)) {
+    const float sc_raw = fmaxf(amax * (1.0f / 448.0f), 6.103515625e-5f);
+    const __half sc_h = __float2half_ru(sc_raw);
+    sc_h_bits = *reinterpret_cast<const uint16_t*>(&sc_h);
+    sc = __half2float(sc_h);
+    inv_sc = 1.0f / sc;
+  }
+  if ((tid & 3) == 0) sm_my_sc_h[grp] = sc_h_bits;
+
+  if (active) {
+    const uint16_t p0 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(v0.x * inv_sc, v0.y * inv_sc), __NV_SATFINITE, __NV_E4M3));
+    const uint16_t p1 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(v0.z * inv_sc, v0.w * inv_sc), __NV_SATFINITE, __NV_E4M3));
+    const uint16_t p2 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(v1.x * inv_sc, v1.y * inv_sc), __NV_SATFINITE, __NV_E4M3));
+    const uint16_t p3 = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(v1.z * inv_sc, v1.w * inv_sc), __NV_SATFINITE, __NV_E4M3));
+    uint2* my_data = reinterpret_cast<uint2*>(slot_base + static_cast<size_t>(rank) * slice_bytes);
+    m5_st_u2_wt(my_data + (elem0 >> 3),
+                make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                           static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16)));
+    const __half2_raw r0 = __nv_cvt_fp8x2_to_halfraw2(p0, __NV_E4M3);
+    const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2(p1, __NV_E4M3);
+    const __half2_raw r2 = __nv_cvt_fp8x2_to_halfraw2(p2, __NV_E4M3);
+    const __half2_raw r3 = __nv_cvt_fp8x2_to_halfraw2(p3, __NV_E4M3);
+    const float2 q0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+    const float2 q1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+    const float2 q2 = __half22float2(*reinterpret_cast<const __half2*>(&r2));
+    const float2 q3 = __half22float2(*reinterpret_cast<const __half2*>(&r3));
+    sf0 = q0.x * sc; sf1 = q0.y * sc; sf2 = q1.x * sc; sf3 = q1.y * sc;
+    sf4 = q2.x * sc; sf5 = q2.y * sc; sf6 = q3.x * sc; sf7 = q3.y * sc;
+  }
+  __syncthreads();
+
+  uint32_t* my_rec = reinterpret_cast<uint32_t*>(
+      slot_base + static_cast<size_t>(rank) * slice_bytes + flag_byte_off) + (blk << 4);
+  if (tid < 8) {
+    const uint32_t pair = static_cast<uint32_t>(sm_my_sc_h[tid * 2]) |
+                          (static_cast<uint32_t>(sm_my_sc_h[tid * 2 + 1]) << 16);
+    m5_st_u32_wt(my_rec + 4 + tid, pair);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    sm_timed_out = 0;
+    __threadfence_system();
+    m5_st_u32_rel_sys(my_rec, seq);
+
+    constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+    unsigned long long t_end = 0ULL;
+    for (int p = 0; p < world; ++p) {
+      if (p == rank) continue;
+      const uint32_t* pf = reinterpret_cast<const uint32_t*>(
+          slot_base + static_cast<size_t>(p) * slice_bytes + flag_byte_off) + (blk << 4);
+      uint32_t spins = 0u;
+      while (m5_ld_u32_acq_sys(pf) != seq) {
+        __nanosleep(32);
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = m5_gtime() + kTimeoutNs;
+          else if (m5_gtime() > t_end) {
+            sm_timed_out = 1;
+            break;
+          }
+        }
+      }
+      if (sm_timed_out) break;
+    }
+  }
+  __syncthreads();
+  if (sm_timed_out) return;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  const int64_t u2_idx = elem0 >> 3;
+  for (int p = 0; p < world; ++p) {
+    if (p == rank) {
+      if (active) {
+        a0 += sf0; a1 += sf1; a2 += sf2; a3 += sf3;
+        a4 += sf4; a5 += sf5; a6 += sf6; a7 += sf7;
+      }
+    } else {
+      if (tid < 8) {
+        const uint32_t* pf = reinterpret_cast<const uint32_t*>(
+            slot_base + static_cast<size_t>(p) * slice_bytes + flag_byte_off) + (blk << 4);
+        const uint32_t pair = m5_ld_u32_cv(pf + 4 + tid);
+        const uint16_t lo_h = static_cast<uint16_t>(pair & 0xFFFFu);
+        const uint16_t hi_h = static_cast<uint16_t>(pair >> 16);
+        sm_peer_sc[tid * 2 + 0] = __half2float(*reinterpret_cast<const __half*>(&lo_h));
+        sm_peer_sc[tid * 2 + 1] = __half2float(*reinterpret_cast<const __half*>(&hi_h));
+      }
+      __syncthreads();
+      if (active) {
+        const float psc = sm_peer_sc[grp];
+        const uint2* pd = reinterpret_cast<const uint2*>(slot_base + static_cast<size_t>(p) * slice_bytes);
+        const uint2 raw = m5_ld_u2_cv(pd + u2_idx);
+        const __half2_raw r0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(raw.x & 0xFFFFu), __NV_E4M3);
+        const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(raw.x >> 16), __NV_E4M3);
+        const __half2_raw r2 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(raw.y & 0xFFFFu), __NV_E4M3);
+        const __half2_raw r3 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(raw.y >> 16), __NV_E4M3);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+        const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&r2));
+        const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&r3));
+        a0 = fmaf(f0.x, psc, a0); a1 = fmaf(f0.y, psc, a1);
+        a2 = fmaf(f1.x, psc, a2); a3 = fmaf(f1.y, psc, a3);
+        a4 = fmaf(f2.x, psc, a4); a5 = fmaf(f2.y, psc, a5);
+        a6 = fmaf(f3.x, psc, a6); a7 = fmaf(f3.y, psc, a7);
+      }
+      __syncthreads();
+    }
+  }
+  if (!active) return;
+
+  if constexpr (!FUSED_WR) {
+    float4* d4 = reinterpret_cast<float4*>(dst_buf + elem0);
+    d4[0] = make_float4(a0, a1, a2, a3);
+    d4[1] = make_float4(a4, a5, a6, a7);
+  } else {
+    (void)R;
+    const int r = static_cast<int>(elem0 / D);
+    const int d = static_cast<int>(elem0 - static_cast<int64_t>(r) * D);
+    float* st = streams + static_cast<int64_t>(r) * 3 * D;
+    float4* s0p = reinterpret_cast<float4*>(st + d);
+    float4* s1p = reinterpret_cast<float4*>(st + D + d);
+    float4* s2p = reinterpret_cast<float4*>(st + 2 * D + d);
+    const float4 s0a = s0p[0], s0b = s0p[1];
+    const float4 s1a = s1p[0], s1b = s1p[1];
+    const float4 s2a = s2p[0], s2b = s2p[1];
+    s0p[0] = make_float4(fmaf(ret0, s0a.x, wr0 * a0), fmaf(ret0, s0a.y, wr0 * a1),
+                         fmaf(ret0, s0a.z, wr0 * a2), fmaf(ret0, s0a.w, wr0 * a3));
+    s0p[1] = make_float4(fmaf(ret0, s0b.x, wr0 * a4), fmaf(ret0, s0b.y, wr0 * a5),
+                         fmaf(ret0, s0b.z, wr0 * a6), fmaf(ret0, s0b.w, wr0 * a7));
+    s1p[0] = make_float4(fmaf(ret1, s1a.x, wr1 * a0), fmaf(ret1, s1a.y, wr1 * a1),
+                         fmaf(ret1, s1a.z, wr1 * a2), fmaf(ret1, s1a.w, wr1 * a3));
+    s1p[1] = make_float4(fmaf(ret1, s1b.x, wr1 * a4), fmaf(ret1, s1b.y, wr1 * a5),
+                         fmaf(ret1, s1b.z, wr1 * a6), fmaf(ret1, s1b.w, wr1 * a7));
+    s2p[0] = make_float4(fmaf(ret2, s2a.x, wr2 * a0), fmaf(ret2, s2a.y, wr2 * a1),
+                         fmaf(ret2, s2a.z, wr2 * a2), fmaf(ret2, s2a.w, wr2 * a3));
+    s2p[1] = make_float4(fmaf(ret2, s2b.x, wr2 * a4), fmaf(ret2, s2b.y, wr2 * a5),
+                         fmaf(ret2, s2b.z, wr2 * a6), fmaf(ret2, s2b.w, wr2 * a7));
+  }
+#else
+  (void)ring_base; (void)rank; (void)world; (void)d_epoch; (void)sync_id; (void)ll8_stride;
+  (void)src_buf; (void)dst_buf; (void)streams; (void)ret0; (void)ret1; (void)ret2;
+  (void)wr0; (void)wr1; (void)wr2; (void)R; (void)D; (void)n;
+#endif
 }
 
 // Zero-stack-frame specialized LL8 Direct-PUSH AllReduce (WORLD = 2 or 4, optional HALF2 FP16-pair packing,
@@ -8092,9 +8293,13 @@ static void launch_gemv_q8_0_dp4a_r(const uint8_t* W, const M5Q8Act32* Xq,
     const int gx = M;  // KS=8 -> RG=1
     m5_gemv_q8_0_dp4a_kernel<R_BLK, 8><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
         W, Xq, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, add_to_y);
-  } else if (nblk1 * gy < 96 && nb >= 32) {
-    const int gx = (M + 1) >> 1;  // KS=4 -> RG=2
+  } else if (nblk1 * gy < 224 && nb >= 32) {
+    const int gx = (M + 1) >> 1;  // KS=4 -> RG=2 (fills 170-SM Blackwell & large-SM GPUs)
     m5_gemv_q8_0_dp4a_kernel<R_BLK, 4><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
+        W, Xq, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, add_to_y);
+  } else if (nblk1 * gy < 448 && nb >= 16) {
+    const int gx = (M + 3) >> 2;  // KS=2 -> RG=4
+    m5_gemv_q8_0_dp4a_kernel<R_BLK, 2><<<dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy)), 256, 0, s>>>(
         W, Xq, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, add_to_y);
   } else {
     m5_gemv_q8_0_dp4a_kernel<R_BLK, 1><<<dim3(static_cast<unsigned>(nblk1), static_cast<unsigned>(gy)), 256, 0, s>>>(
@@ -9058,7 +9263,7 @@ static void dispatch_m5_ll8(Ll8Peers8 peers, int rank, int world, bool is_host_r
                             const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
                             const float* src_buf, float* dst_buf, float* streams,
                             float ret0, float ret1, float ret2, float wr0, float wr1, float wr2,
-                            int R, int D, int64_t n, cudaStream_t s) {
+                            int R, int D, int64_t n, cudaStream_t s, bool use_fp8 = false) {
   if constexpr (HALF2) {
     if (is_host_ring && (n & 7) == 0 && (!FUSED_WR || (D & 7) == 0) &&
         ll8_stride >= 64 && (ll8_stride & 7) == 0 && n <= static_cast<int64_t>(ll8_stride) &&
@@ -9066,12 +9271,19 @@ static void dispatch_m5_ll8(Ll8Peers8 peers, int rank, int world, bool is_host_r
         (FUSED_WR ? ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u)
                   : ((reinterpret_cast<uintptr_t>(dst_buf) & 15u) == 0u))) {
       const int g_ll128 = static_cast<int>((n + 511) >> 9);
-      m5_ll128_host_ar_f16_kernel<FUSED_WR><<<g_ll128, 64, 0, s>>>(
-          peers.ptr[0], rank, world, d_epoch, sync_id, ll8_stride,
-          src_buf, dst_buf, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, n);
+      if (use_fp8) {
+        m5_ll128_host_ar_fp8_kernel<FUSED_WR><<<g_ll128, 64, 0, s>>>(
+            peers.ptr[0], rank, world, d_epoch, sync_id, ll8_stride,
+            src_buf, dst_buf, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, n);
+      } else {
+        m5_ll128_host_ar_f16_kernel<FUSED_WR><<<g_ll128, 64, 0, s>>>(
+            peers.ptr[0], rank, world, d_epoch, sync_id, ll8_stride,
+            src_buf, dst_buf, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, n);
+      }
       return;
     }
   }
+  (void)use_fp8;
   const int64_t n_pkts = HALF2 ? (n >> 1) : n;
   const int g = static_cast<int>((n_pkts + 255) >> 8);
   if (world == 4) {
@@ -9105,14 +9317,14 @@ static void dispatch_m5_ll8(Ll8Peers8 peers, int rank, int world, bool is_host_r
 
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
-                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16) {
+                             float* ar_buf, int64_t n, cudaStream_t s, bool use_f16, bool use_fp8) {
   if (n <= 0 || world <= 1) return;
   if (use_f16 && ((n & 1) == 0)) {
     dispatch_m5_ll8<true, false>(peers, rank, world, is_host_ring, d_epoch, sync_id, ll8_stride,
-                                 ar_buf, ar_buf, nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, n, s);
+                                 ar_buf, ar_buf, nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, n, s, use_fp8);
   } else {
     dispatch_m5_ll8<false, false>(peers, rank, world, is_host_ring, d_epoch, sync_id, ll8_stride,
-                                  ar_buf, ar_buf, nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, n, s);
+                                  ar_buf, ar_buf, nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, n, s, false);
   }
 }
 
@@ -9121,15 +9333,15 @@ void launch_m5_ll8_allreduce_wide_res_write(Ll8Peers8 peers, int rank, int world
                                             const float* ar_buf, float* streams,
                                             float ret0, float ret1, float ret2,
                                             float wr0, float wr1, float wr2,
-                                            int R, int D, cudaStream_t s, bool use_f16) {
+                                            int R, int D, cudaStream_t s, bool use_f16, bool use_fp8) {
   const int64_t total = static_cast<int64_t>(R) * D;
   if (total <= 0) return;
   if (use_f16 && ((D & 1) == 0)) {
     dispatch_m5_ll8<true, true>(peers, rank, world, is_host_ring, d_epoch, sync_id, ll8_stride,
-                                ar_buf, nullptr, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, total, s);
+                                ar_buf, nullptr, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, total, s, use_fp8);
   } else {
     dispatch_m5_ll8<false, true>(peers, rank, world, is_host_ring, d_epoch, sync_id, ll8_stride,
-                                 ar_buf, nullptr, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, total, s);
+                                 ar_buf, nullptr, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, total, s, false);
   }
 }
 

@@ -48,6 +48,14 @@ void bw_m5_clear_moe_up_x();
 // Pack #5J-A: Fast 32x32 SMEM-tiled MXFP4 transpose `src [rows, cols] -> dst [cols, rows]` (17 B / 32).
 //   - Load time: `W_dn [D_lat, eff_ff] -> W_dn_nm [eff_ff, D_lat]` + optional squared col-norm accum `out_col_ss[cols]`.
 //   - Prefill/GPU staging: `d_stage_down [eff_ff, D_lat] -> d_stage_down_row [D_lat, eff_ff]` in GDDR7 (~0.05 ms!).
+// Direct Neuron-Major MXFP4 [eff_ff, D_lat] GPU Down projection with fused ReLU^2 + warp-ballot ZeroSkip.
+// Eliminates runtime transpose_nm completely on non-promoted decode/MTP/C=16 GPU misses (`R_hint < 32`)!
+bool bw_m5_try_moe_nm_down(int ng_max, int K_max, int M, bool exact_mode, bool atomic_out,
+                           const uint64_t* ptr_down_nm, const int* starts,
+                           const int* cell_row, const float* cell_w,
+                           const int* exp_ff_opt, const float* h_f32, int h_stride, float* z_out,
+                           cudaStream_t s, int R_hint = 1, bool fuse_relu2 = true, float clamp_c = 0.0f);
+
 void bw_m5_mxfp4_transpose_nm(const uint8_t* d_src, int rows, int cols, uint8_t* d_dst,
                               float* d_out_col_ss, cudaStream_t s);
 

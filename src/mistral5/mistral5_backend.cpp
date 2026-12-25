@@ -1510,6 +1510,11 @@ class Mistral5GpuBackend final : public serve::Backend {
         bool any_vin_logits = false;
         for (size_t k = 0; k < wb; ++k) {
           trees[k] = builders[k]->take();
+          // Finalize any pending frontier leaf left pruned when OffloadSpecPolicy stopped deterministic drafting early,
+          // so verify_tree checks the accepted prefix AND extract_chain_tokens/append_chain_suffix stay 100% in sync!
+          if (early_stopped[k] && cfgs[k].greedy() && trees[k].nodes.size() > 1) {
+            spec::append_chain_suffix(trees[k], nullptr, 0);
+          }
           vin[k].slot = wave_slots[k];
           const auto& it = items[spec_idx[w0 + k]];
           // Post-Draft 0-ms Suffix Extension + Grammar-Jump Tail Extension (offload-capped to bound cold-expert blowup!)
@@ -1557,8 +1562,14 @@ class Mistral5GpuBackend final : public serve::Backend {
                 }
                 if (grammar_jump_on && has_g && ext_room > 0) {
                   const std::vector<int32_t> tail_forced = cfgs[k].grammar->forced_tokens(gs.grammar_state, ext_room);
-                  if (!tail_forced.empty()) {
-                    spec::append_chain_suffix(trees[k], tail_forced.data(), static_cast<int>(tail_forced.size()));
+                  int valid = 0;
+                  for (; valid < static_cast<int>(tail_forced.size()); ++valid) {
+                    const int32_t tk = tail_forced[static_cast<size_t>(valid)];
+                    if (!cfgs[k].grammar->is_allowed(gs.grammar_state, tk)) break;
+                    gs = spec::advance(gs, cfgs[k], tk);
+                  }
+                  if (valid > 0) {
+                    spec::append_chain_suffix(trees[k], tail_forced.data(), valid);
                   }
                 }
               }

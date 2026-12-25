@@ -1355,7 +1355,7 @@ int linux_cgroup_cpu_quota_cores() {
 }
 #endif
 
-int default_cpu_threads() {
+int default_cpu_threads(bool include_e_cores) {
   if (const char* env = std::getenv("VX_M5_CPU_THREADS"); env && *env) {
     const int v = std::atoi(env);
     if (v > 0) return std::min(v, 128);
@@ -1374,7 +1374,7 @@ int default_cpu_threads() {
         }
       }
     }
-    p_cores = !seen_p.empty() ? static_cast<int>(seen_p.size()) : static_cast<int>(seen_all.size());
+    p_cores = (include_e_cores || seen_p.empty()) ? static_cast<int>(seen_all.size()) : static_cast<int>(seen_p.size());
   }
   if (p_cores <= 0) {
     p_cores = ci.physical_cores > 0 ? ci.physical_cores
