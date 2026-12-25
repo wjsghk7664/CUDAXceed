@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Hy4.1-flash (`hy_v4_flash`) Multi-Architecture Core CUDA Kernels:
 //   - iHC 4-stream (broadcast, fused pre+RMSNorm, post add, final head+output_norm)
 //   - Engram GPU post-gather (ENGRAM_EPS = 1.1920929e-7f lookup_norm, gate, delta, zero-dead-after-bias)

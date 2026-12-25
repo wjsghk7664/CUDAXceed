@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "model/qwen4exp.h"
 
 #include <algorithm>

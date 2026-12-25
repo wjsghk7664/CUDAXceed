@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/arch_tc2_table.cuh
 // TuringXceed (sm_75: Quadro RTX 8000/6000, Titan RTX, RTX 2080 Ti, T4) static per-shape decode TC2 winner table.

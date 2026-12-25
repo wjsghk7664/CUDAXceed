@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // src/arch/turing/pf_attn_gdn_sm75.cu
 // Stage A3: sm_86/sm_89/sm_120 High-Speed Prefill QSA Attention:
 //   1. Dense Causal FA2 (Br=64, Bc=32, HD=256) using full-rate HMMA.16816.F16 (2.26x faster TC on sm_86).

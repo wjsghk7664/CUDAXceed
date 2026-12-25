@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Hy4.1-flash (`hy_v4_flash`) Hybrid Gated-MLA, Compressed DSA Indexer, SWA-512 & `hy4-synth` Kernels.
 // Native across ALL 5 architectures (sm_70 / sm_75 / sm_80-86 / sm_89 Ada L2 Pinning / sm_120a).
 // Zero register spills (STACK=0, LOCAL=0), <= 4 KiB SMEM/CTA (full occupancy on Turing sm_75!).

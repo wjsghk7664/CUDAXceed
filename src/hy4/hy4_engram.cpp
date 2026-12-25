@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "hy4/hy4_engram.h"
 
 #include <algorithm>

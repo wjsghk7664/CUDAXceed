@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # TuringXceed fork profile (NVIDIA Turing sm_75: Quadro RTX 8000 / RTX 2080 Ti / Tesla T4 · MoE + Dense)
 set(CX_BRAND_NAME "TuringXceed")
 set(CX_BRAND_SLUG "turingxceed")

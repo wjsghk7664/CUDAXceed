@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # TuringXceed-Dense fork profile (NVIDIA Turing sm_75 · Lightweight Dense/VLM only)
 set(CX_BRAND_NAME "TuringXceed-Dense")
 set(CX_BRAND_SLUG "turingxceed-dense")

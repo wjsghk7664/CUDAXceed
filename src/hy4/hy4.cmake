@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # CUDAXceed Hy4.1-flash (`hy_v4_flash`) cross-platform host & all-5-arch CUDA targets.
 # Native specialized across Volta sm_70, Turing sm_75, Ampere sm_80/86, Ada sm_89, and Blackwell sm_120a.
 # Supports VTQ 1.0 GGUF (VTQ_T2..T5), FITQ 1.0 (.fitq), standard GGUF (Q4_K/Q8_0/BF16),

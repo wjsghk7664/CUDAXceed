@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Turing (sm_75 TU102/TU104/TU106/TU116: Quadro RTX 8000/6000, Titan RTX, RTX 2080 Ti, T4) architecture pack
 target_sources(vxhost PRIVATE "${CMAKE_CURRENT_LIST_DIR}/arch_registry_hook.cpp")
 if(CX_ENABLE_MOE_MODELS AND TARGET vxcuda AND CX_TURING_CUDA_ARCHS)

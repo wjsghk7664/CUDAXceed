@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // Hy4.1-flash DFly2.1 5-Layer Speculative Drafter (Schema v1 + Schema v2).
 // Reuses target `token_embd` (host/GPU), `output.weight` (BF16), compressed MLA `K_cache`,

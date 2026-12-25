@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Hy4.1-flash DFly2.1 5-Layer Speculative Drafter (Schema v1 + Schema v2) & GPU Kernels.
 // Native across ALL 5 architectures; zero register spills (STACK=0, LOCAL=0).
 #include "hy4/hy4_dfly.h"

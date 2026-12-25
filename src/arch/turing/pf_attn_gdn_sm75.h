@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/pf_attn_gdn_sm75.h
 // Stage A3/A4: sm_86/sm_89/sm_120 (GeForce/Workstation Ampere+) High-Speed Prefill QSA & GDN kernels.

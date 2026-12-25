@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Hy4.1-flash (`hy_v4_flash`) Serving Backend (`vx::serve::Backend`) & CLI Runners (`vx run` / `vx-prefill`).
 #include "hy4/hy4_backend.h"
 

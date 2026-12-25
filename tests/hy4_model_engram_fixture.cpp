@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Unit & Parity Test Fixture for Hy4.1-flash (`hy_v4_flash`):
 //   1. Bit-exact Hy4EngramHostRuntime hash (pad overhang, dead mask, rolling XOR, multi-slot rollback) + Q8_0 dequant
 //   2. PreKind::HyV4 3-stage Isolated pre-tokenizer + special token handling

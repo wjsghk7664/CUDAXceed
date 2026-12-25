@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/hc_tc_turing.cuh
 // Native Ampere (sm_80 GA100: A100 40/80GB & CMP 170HX 64/80GB; sm_86 GA10x: RTX 3050..3090 Ti / A6000)

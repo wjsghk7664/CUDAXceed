@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/arch_pf_gemm_hook.cuh
 // TuringXceed (sm_75 TU102/TU104/TU106/TU116: Quadro RTX 8000/6000, Titan RTX, RTX 2080 Ti, T4)

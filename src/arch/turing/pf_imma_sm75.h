@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/pf_imma_sm75.h
 // Stage A2: Native zero-dependency Ampere (sm_86/sm_89/sm_120 + cuBLAS-less fallback) prefill dense & HC kernels.

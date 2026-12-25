@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // src/arch/turing/pf_imma_sm75.cu
 // Stage A2: Native zero-dependency Ampere (sm_86/sm_89/sm_120 + cuBLAS-less fallback) prefill dense & HC kernels.
 //   - Fast 128-bit 8-lane sub-warp dynamic INT8 quantizer (FP32 and FP16 inputs) with shared per-device X-cache.

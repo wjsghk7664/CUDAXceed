@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // Hy4.1-flash (`hy_v4_flash`) Multi-Architecture CUDA Kernel Interface.
 // Native optimized across ALL 5 architectures:

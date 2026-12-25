@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // Hy4.1-flash (`hy_v4_flash`) Full-Stack Multi-Architecture Multi-GPU Inference Engine.
 // Supports:

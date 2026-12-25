@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/turingq_imma4_sm75.cuh
 // TuringQ (TQ4) — Dedicated NVIDIA Turing (sm_75) Bit-Sliced W4 x A8 & Hadamard W4A4 Engine

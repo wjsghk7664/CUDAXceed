@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // CUDAXceed Hy4.1-flash (`hy_v4_flash`) canonical architecture & runtime configuration.
 // Supports:

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // src/arch/turing/pf_fitq_imma_turing.cuh
 // AmpereXceed v4: Zero-Sync, Zero-HBM-Deq Persistent Grouped FITQ-128 -> INT8 IMMA (624 TOPS) Prefill Engine.

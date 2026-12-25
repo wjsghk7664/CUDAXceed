@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 // Hy4.1-flash (`hy_v4_flash`) Serving Backend (`vx::serve::Backend`) & CLI Entry Points.
 #include <cstdint>

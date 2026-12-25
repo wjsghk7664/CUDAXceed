@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "hy4/hy4_cpu_moe.h"
 
 #include <algorithm>

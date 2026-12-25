@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Hy4.1-flash (`hy_v4_flash`) Multi-GPU TP+EP + 2-Tier GpuExpertPool Engine Orchestrator.
 // Compiled as host C++ (no <<< >>> launches; calls vx::hy4::kern::* & Hy4DflyDrafter).
 #include "hy4/hy4_engine.h"
