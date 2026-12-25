@@ -867,6 +867,13 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
         cfg.prefill_chunk, pc_env, cfg.exact_mode, pp_hybrid, has_remote_aux_cfg,
         n_nv_probe, n_aux_probe, min_nv_free, min_aux_free, est_nv_slack);
     cfg.prefill_chunk = pc_dec.chunk;
+    // Cycle 3 Offload Prefill Chunk Upgrade: when offloading large MoEs (est_nv_slack == 0) onto
+    // >= 20 GiB GPUs (e.g., 2x RTX 6000 24GB running 422B), chunk=2048 cuts PCIe expert streaming
+    // passes 4x (512 -> 2048) with < 350 MiB extra activation workspace!
+    if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
+        cfg.prefill_chunk == 512 && est_nv_slack == 0ULL && min_nv_free >= (20ULL << 30)) {
+      cfg.prefill_chunk = 2048;
+    }
   }
 
   // Initialize CUDA devices, streams, P2P NVLink access
@@ -1385,7 +1392,26 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     ll8_stride = static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(D_lat + D);
     const size_t ring_bytes = 4ULL * static_cast<size_t>(ar_w) * ll8_stride * sizeof(uint2);
     const size_t ring_total_bytes = ring_bytes + kern::kM5Ll8WrapBarBytes;
-    if (p2p_all) {
+    // Cross-NUMA non-NVLink SYS pairs (e.g., dual-socket Intel UPI PCIe 3.0): host-mapped LL8
+    // is ~2x faster than PCIe P2P spin-wait for small decode/verify AllReduce (R <= 32), while
+    // keeping p2p_all = true for large prefill transfers!
+    bool prefer_host_ll8 = false;
+    if (p2p_all && !p2p_nvlink && ar_w >= 2) {
+      const char* lh_env = std::getenv("VX_M5_LL8_HOST");
+      if (lh_env && *lh_env) {
+        prefer_host_ll8 = (std::atoi(lh_env) != 0);
+      } else {
+        const int n0 = detect_cuda_gpu_numa_node(ranks[static_cast<size_t>(ar_beg)].dev);
+        for (int r = ar_beg + 1; r < ar_end; ++r) {
+          const int nr = detect_cuda_gpu_numa_node(ranks[static_cast<size_t>(r)].dev);
+          if (n0 >= 0 && nr >= 0 && nr != n0) {
+            prefer_host_ll8 = true;
+            break;
+          }
+        }
+      }
+    }
+    if (p2p_all && !prefer_host_ll8) {
       ll8_enabled = true;
       ll8_is_host = false;
       for (int r = ar_beg; r < ar_end; ++r) {

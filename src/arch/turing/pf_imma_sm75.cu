@@ -985,11 +985,10 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_hmma_f16_sm75_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union Smem {
     struct {
-      uint4 w_raw[2][128][2];   //  8,192 B (128 rows x 32 int8)
-      uint4 x[2][64][4];        //  8,192 B (64 toks x 32 half, XOR-swizzled: c ^ ((r >> 1) & 3))
+      uint4 x[1][64][4];        //  4,096 B (64 toks x 32 half, XOR-swizzled: c ^ ((r >> 1) & 3))
       uint4 w_h[128][4];        //  8,192 B (128 rows x 32 half, XOR-swizzled: c ^ ((r >> 1) & 3))
       uint16_t w_d[128][10];    //  2,560 B (preloaded once for K <= 320)
-    } st;                       // 27,136 B total (~26.5 KiB -> 3 CTAs/SM on sm_86!)
+    } st;                       // 14,848 B total -> union 17,408 B -> 3 CTAs/SM on sm_75!
     float epi_f32[32][132];     // 16,896 B
     __half epi_f16[64][136];    // 17,408 B
   };
@@ -1059,16 +1058,7 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_hmma_f16_sm75_kernel(
 
   const __half2 c1152 = __floats2half2_rn(1152.0f, 1152.0f);
 
-  auto stage_k32 = [&](int b, int stg) {
-    const uint4* sw = w_valid ? (reinterpret_cast<const uint4*>(w + static_cast<int64_t>(m_tile + wr) * row_bytes + b * 32) + wh)
-                              : reinterpret_cast<const uint4*>(w);
-    vx::gpu::cp_async_cg_16B_pred(&sm.st.w_raw[stg][wr][wh], sw, w_valid);
-    const uint4* sx = x_valid
-                          ? (reinterpret_cast<const uint4*>(x_f16 + static_cast<int64_t>(n_tile + xr_st) * ldx_f16 + b * 32) + xc_st)
-                          : reinterpret_cast<const uint4*>(x_f16);
-    vx::gpu::cp_async_cg_16B_pred(&sm.st.x[stg][xr_st][xc_swiz], sx, x_valid);
-    vx::gpu::cp_async_commit();
-  };
+  __syncthreads();
 
   auto deq4_to_h2 = [&](uint32_t q4, const __half2& d2, uint32_t& out0, uint32_t& out1) {
     const uint32_t u = q4 ^ 0x80808080u;
@@ -1080,8 +1070,13 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_hmma_f16_sm75_kernel(
     out1 = *reinterpret_cast<const uint32_t*>(&f1);
   };
 
-  auto dequant_smem_w = [&](int b, int cur) {
-    const uint4 qv = sm.st.w_raw[cur][wr][wh];
+  auto stage_and_dequant_k32 = [&](int b) {
+    sm.st.x[0][xr_st][xc_swiz] =
+        x_valid ? __ldg(reinterpret_cast<const uint4*>(x_f16 + static_cast<int64_t>(n_tile + xr_st) * ldx_f16 + b * 32) + xc_st)
+                : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 qv = w_valid
+                         ? __ldg(reinterpret_cast<const uint4*>(w + static_cast<int64_t>(m_tile + wr) * row_bytes + b * 32) + wh)
+                         : make_uint4(0u, 0u, 0u, 0u);
     const __half2 d2 = __float2half2_rn(fast_f16_to_f32(sm.st.w_d[wr][b]) * 32.0f);
     uint4 v0, v1;
     deq4_to_h2(qv.x, d2, v0.x, v0.y); deq4_to_h2(qv.y, d2, v0.z, v0.w);
@@ -1107,12 +1102,10 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_hmma_f16_sm75_kernel(
   }
 
   for (int b = 0; b < nb32; ++b) {
-    const int cur = b & 1;
-    const int nxt = cur ^ 1;
+    const int cur = 0;
     const bool has_nxt = (b + 1 < nb32);
 
-    if (has_nxt) stage_k32(b + 1, nxt);
-    dequant_smem_w(b, cur);
+    stage_and_dequant_k32(b);
     __syncthreads();
 
 #pragma unroll
@@ -2028,11 +2021,10 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_mix_f16_sm75_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   union Smem {
     struct {
-      uint4 w_raw[2][128][2];   //  8,192 B (4 streams x 32 channels x 32 int8)
-      uint4 x[2][64][4];        //  8,192 B (64 toks x 32 half, XOR-swizzled)
+      uint4 x[1][64][4];        //  4,096 B (64 toks x 32 half, XOR-swizzled)
       uint4 w_h[128][4];        //  8,192 B (128 rows x 32 half, XOR-swizzled)
       uint16_t w_d[128][10];    //  2,560 B (preloaded once for K <= 320)
-    } st;                       // 27,136 B (~26.5 KiB -> 3 CTAs/SM on sm_86!)
+    } st;                       // 14,848 B -> union 16,896 B -> 3 CTAs/SM on sm_75!
     float epi_f32[32][132];     // 16,896 B (32 toks x [4 streams x 32 channels])
   };
   __shared__ __align__(16) Smem sm;
@@ -2099,15 +2091,7 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_mix_f16_sm75_kernel(
 
   const __half2 c1152 = __floats2half2_rn(1152.0f, 1152.0f);
 
-  auto stage_k32 = [&](int b, int stg) {
-    const uint4* sw = reinterpret_cast<const uint4*>(w + static_cast<int64_t>(w_gr) * row_bytes + b * 32) + wh;
-    vx::gpu::cp_async_cg_16B_pred(&sm.st.w_raw[stg][wr][wh], sw, true);
-    const uint4* sx = x_valid
-                          ? (reinterpret_cast<const uint4*>(x_f16 + static_cast<int64_t>(n_tile + xr_st) * ldx_f16 + b * 32) + xc_st)
-                          : reinterpret_cast<const uint4*>(x_f16);
-    vx::gpu::cp_async_cg_16B_pred(&sm.st.x[stg][xr_st][xc_swiz], sx, x_valid);
-    vx::gpu::cp_async_commit();
-  };
+  __syncthreads();
 
   auto deq4_to_h2 = [&](uint32_t q4, const __half2& d2, uint32_t& out0, uint32_t& out1) {
     const uint32_t u = q4 ^ 0x80808080u;
@@ -2119,8 +2103,11 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_mix_f16_sm75_kernel(
     out1 = *reinterpret_cast<const uint32_t*>(&f1);
   };
 
-  auto dequant_smem_w = [&](int b, int cur) {
-    const uint4 qv = sm.st.w_raw[cur][wr][wh];
+  auto stage_and_dequant_k32 = [&](int b) {
+    sm.st.x[0][xr_st][xc_swiz] =
+        x_valid ? __ldg(reinterpret_cast<const uint4*>(x_f16 + static_cast<int64_t>(n_tile + xr_st) * ldx_f16 + b * 32) + xc_st)
+                : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 qv = __ldg(reinterpret_cast<const uint4*>(w + static_cast<int64_t>(w_gr) * row_bytes + b * 32) + wh);
     const __half2 d2 = __float2half2_rn(fast_f16_to_f32(sm.st.w_d[wr][b]) * 32.0f);
     uint4 v0, v1;
     deq4_to_h2(qv.x, d2, v0.x, v0.y); deq4_to_h2(qv.y, d2, v0.z, v0.w);
@@ -2146,12 +2133,10 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_up_mix_f16_sm75_kernel(
   }
 
   for (int b = 0; b < nb32; ++b) {
-    const int cur = b & 1;
-    const int nxt = cur ^ 1;
+    const int cur = 0;
     const bool has_nxt = (b + 1 < nb32);
 
-    if (has_nxt) stage_k32(b + 1, nxt);
-    dequant_smem_w(b, cur);
+    stage_and_dequant_k32(b);
     __syncthreads();
 
 #pragma unroll

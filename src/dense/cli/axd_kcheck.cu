@@ -387,7 +387,7 @@ int run_gpu_kcheck(int device) {
                     (cos_sp > 0.999995) &&
                     (cos_sp8_imma > 0.99992) &&
                     (cos_sp8_dp4a > 0.99992) &&
-                    ((prop.major < 8) ? (cos_sp8_imma > 0.999995) : (max_sp8_imma_vs_dp4a < 2e-4f)) &&
+                    ((prop.major * 10 + prop.minor < 75) ? (cos_sp8_imma > 0.999995) : (max_sp8_imma_vs_dp4a < 2e-4f)) &&
                     (max_sp_invar_diff == 0.0f);
     if (!ok) ++failures;
     std::printf(" [%s] %-10s SQNR=%5.2f dB | SP8-IMMA cos=%.7f (vs dp4a=%.1e) | SP-m8n8k4 cos=%.7f (M1/M16=%.1e)\n",

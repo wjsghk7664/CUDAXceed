@@ -118,6 +118,11 @@ inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t 
     return volta_pf::try_launch_pf_vtq<VTYPE, HILO>(a, grid, s, cc);
   }
 #endif
+#if defined(CX_ARCH_PACK_TURING)
+  if (cc == 750 || cc == 75) {
+    if (turing_pf::try_launch_pf_vtq<VTYPE, HILO>(a, grid, s, cc)) return true;
+  }
+#endif
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (cc == 120 || cc == 121 || cc == 1200 || cc == 1210) {
     if (blackwell_pf::try_launch_pf_vtq<VTYPE, HILO>(a, grid, s, cc)) return true;
@@ -133,6 +138,11 @@ inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t sla
 #if defined(CX_ARCH_PACK_VOLTA)
   if (cc == 700 || cc == 70) {
     return volta_pf::try_launch_pf_vtq_gu_silu<VTYPE>(a, slab_gu, hbuf, grid, s, cc);
+  }
+#endif
+#if defined(CX_ARCH_PACK_TURING)
+  if (cc == 750 || cc == 75) {
+    if (turing_pf::try_launch_pf_vtq_gu_silu<VTYPE>(a, slab_gu, hbuf, grid, s, cc)) return true;
   }
 #endif
   (void)a; (void)slab_gu; (void)hbuf; (void)grid; (void)s; (void)cc;

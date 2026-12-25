@@ -1700,7 +1700,7 @@ struct Mistral5Engine::Impl {
         fail("mistral5: MTP expert_count={} must be >= device count {}", mtp_E, W);
       }
       if (mtp_exp_ff < 64 || (mtp_exp_ff % 64) != 0) {
-        fail("mistral5: MTP expert_feed_forward_length={} must be >= 128 and divisible by 128", mtp_exp_ff);
+        fail("mistral5: MTP expert_feed_forward_length={} must be >= 64 and divisible by 64", mtp_exp_ff);
       }
     }
     max_E = std::max(E, mtp_E);
@@ -1708,7 +1708,7 @@ struct Mistral5Engine::Impl {
     for (int eff : hp.exp_ff_lengths) {
       if (eff > 0) {
         if (eff < 64 || (eff % 64) != 0) {
-          fail("mistral5: per-layer expert_feed_forward_length={} must be >= 128 and divisible by 128", eff);
+          fail("mistral5: per-layer expert_feed_forward_length={} must be >= 64 and divisible by 64", eff);
         }
         max_exp_ff = std::max(max_exp_ff, eff);
       }
@@ -1909,7 +1909,7 @@ struct Mistral5Engine::Impl {
       (void)cudaGetLastError();
       rk_free_vram[static_cast<size_t>(r)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
       const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
-                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : 0.75)));
+                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : (dinfo.cc >= 75 ? 0.90 : 0.75))));
       rk_speed[static_cast<size_t>(r)] = spd;
       min_vram_ep = std::min(min_vram_ep, static_cast<uint64_t>(tot_b));
       max_vram_ep = std::max(max_vram_ep, static_cast<uint64_t>(tot_b));

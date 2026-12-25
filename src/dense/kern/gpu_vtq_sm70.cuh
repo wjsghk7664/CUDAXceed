@@ -2416,16 +2416,20 @@ __global__ void __launch_bounds__(128, 5) k_vtq_qp_tc_sm86(
 // (`284 TOPS` vs `71 TFLOPS` on RTX 3090, `102 TOPS` vs `25 TFLOPS` on RTX 3060):
 //   - For `VTQ_T4`: 4 KiB sign-baked 2-weight SMEM LUT (`cb_t4[8][256]`) cuts decode ALU 3.5x (`STACK:0`)!
 //   - Compact `12.5-16.25 KiB` SMEM -> 6 CTAs/SM at `carveout=100`!
-template <int NP, int VTYPE>
+__device__ __forceinline__ float vtq_fast_i2f_s32_exact22(int32_t x) {
+  return __uint_as_float(static_cast<uint32_t>(x + 0x4B400000)) - 12582912.0f;
+}
+
+template <int NP, int VTYPE, int X_STAGES = 2>
 struct alignas(16) VtqQpImmaSm86Smem {
   VtqFastLut<VTYPE> lut;                    // Sign-baked 2-weight SMEM LUT (256B..5KiB)
   union {
     alignas(16) uint4 w_u4[4][16][8];       // 8 KiB: 4 warps x 16 rows x 128 u8 (XOR-swizzled, 0 bank conflicts!)
     int is_last_split;
   };
-  alignas(16) int8_t x_i8[2][NP * 8][128];  // 2-stage async double-buffered INT8 activations: 2/4 KiB!
-  float x_sc[2][NP * 8];
-  int32_t x_bias[2][NP * 8];
+  alignas(16) int8_t x_i8[X_STAGES][NP * 8][128];
+  float x_sc[X_STAGES][NP * 8];
+  int32_t x_bias[X_STAGES][NP * 8];
 };
 static_assert(sizeof(VtqQpImmaSm86Smem<2, vx::quant::vtq::kVTQ_T3>) <= 14336,
               "VtqQpImmaSm86Smem<2, T3> must stay <= 14 KiB for 6 CTAs/SM");
@@ -2435,7 +2439,11 @@ static_assert(sizeof(VtqQpImmaSm86Smem<2, vx::quant::vtq::kVTQ_T3P5>) <= 18432,
               "VtqQpImmaSm86Smem<2, T3P5> must stay <= 18 KiB for 5 CTAs/SM (20 warps/SM, STACK:0)");
 
 template <int VTYPE, int NP, typename OutSegT, bool SPLIT_K = true, bool ALIGNED = true>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+__global__ void __launch_bounds__(128, 4) k_vtq_qp_imma_sm86(
+#else
 __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP == 2) ? 5 : 6) k_vtq_qp_imma_sm86(
+#endif
     const uint8_t* __restrict__ weight_qp, int N, int K,
     const VtqAct128* __restrict__ xq, int M,
     OutSegT out_segs, bool accumulate,
@@ -2444,7 +2452,8 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
-  __shared__ VtqQpImmaSm86Smem<NP, VTYPE> sm;
+  constexpr int kXSt = 2;
+  __shared__ VtqQpImmaSm86Smem<NP, VTYPE, kXSt> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -2490,7 +2499,7 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
   const bool do_copy = (NP == 2 || tid < 64);
   const bool x_valid_copy = do_copy && (copy_tok < M);
   void* dst_x0 = &sm.x_i8[0][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4];
-  void* dst_x1 = &sm.x_i8[1][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4];
+  void* dst_x1 = &sm.x_i8[kXSt > 1 ? 1 : 0][copy_tok][(copy_c16 ^ (copy_tok & 7)) << 4];
   const VtqAct128* xq_copy_ptr = x_valid_copy ? (xq + static_cast<size_t>(copy_tok) * nb + b_start) : xq;
   const bool do_meta = (tid < NP * 8);
   const bool meta_valid = do_meta && (tid < M);
@@ -2547,7 +2556,7 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
         if (meta_valid) ++xq_meta_ptr;
         if (fast0) rg0_ptr += TB;
         if (fast1) rg1_ptr += TB;
-        issue_x(st_x ^ 1);
+        if constexpr (kXSt > 1) issue_x(st_x ^ 1);
         if (fast0) vtq_qp_load_raw<VTYPE>(rg0_ptr, lane, j, r0_nxt);
         if (fast1) vtq_qp_load_raw<VTYPE>(rg1_ptr, lane, j, r1_nxt);
       }
@@ -2639,17 +2648,23 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
           const float sc1 = sm.x_sc[st_x][c1];
           const int32_t bs0 = sm.x_bias[st_x][c0];
           const int32_t bs1 = sm.x_bias[st_x][c1];
-          acc[p][0] = __fmaf_rn(static_cast<float>(sub[p][0] - bs0), d_lo * sc0, acc[p][0]);
-          acc[p][1] = __fmaf_rn(static_cast<float>(sub[p][1] - bs1), d_lo * sc1, acc[p][1]);
-          acc[p][2] = __fmaf_rn(static_cast<float>(sub[p][2] - bs0), d_hi * sc0, acc[p][2]);
-          acc[p][3] = __fmaf_rn(static_cast<float>(sub[p][3] - bs1), d_hi * sc1, acc[p][3]);
+          acc[p][0] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][0] - bs0), d_lo * sc0, acc[p][0]);
+          acc[p][1] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][1] - bs1), d_lo * sc1, acc[p][1]);
+          acc[p][2] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][2] - bs0), d_hi * sc0, acc[p][2]);
+          acc[p][3] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][3] - bs1), d_hi * sc1, acc[p][3]);
         }
       }
 
       if (has_next) {
-        vx::gpu::cp_async_wait<0>();
-        __syncthreads();
-        st_x ^= 1;
+        if constexpr (kXSt > 1) {
+          vx::gpu::cp_async_wait<0>();
+          __syncthreads();
+          st_x ^= 1;
+        } else {
+          __syncthreads();
+          issue_x(0);
+          __syncthreads();
+        }
         r0_cur = r0_nxt;
         r1_cur = r1_nxt;
       }
@@ -2727,13 +2742,13 @@ __global__ void __launch_bounds__(128, (VTYPE == vx::quant::vtq::kVTQ_T3P5 && NP
 // High-Batch Native Ampere sm_80/sm_86 INT8 IMMA (`mma.m16n8k32.s32.u8.s8.s32`) VTQ-QP Kernel (`64x64`, `M > 32`):
 // Eliminates global FP16 unpack scratch traffic (`~8.8 GB` write+read on DFlash-2 M=256!) while delivering full
 // 4x INT8 Tensor Core throughput (`284 TOPS` RTX 3090) in ONE single-stream CUDA-Graph-safe kernel launch!
-template <int VTYPE>
+template <int VTYPE, int X_STAGES = 2>
 struct alignas(16) VtqQpImma64x64Sm86Smem {
   VtqFastLut<VTYPE> lut;                 // Sign-baked 2-weight SMEM LUT (256B..5KiB)
   alignas(16) uint4 w_u4[4][16][8];      // 8 KiB: 4 warps x 16 rows x 128 u8
-  alignas(16) int8_t x_i8[2][64][128];   // 16 KiB: 2-stage async double-buffered INT8 activations (64 tokens!)
-  float x_sc[2][64];
-  int32_t x_bias[2][64];
+  alignas(16) int8_t x_i8[X_STAGES][64][128];
+  float x_sc[X_STAGES][64];
+  int32_t x_bias[X_STAGES][64];
   int is_last_split;
 };
 static_assert(sizeof(VtqQpImma64x64Sm86Smem<vx::quant::vtq::kVTQ_T3P5>) <= 32768,
@@ -2749,7 +2764,8 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
   using namespace vx::quant::vtq;
   static constexpr int BB = Traits<VTYPE>::kBlockBytes;
   static constexpr int TB = Traits<VTYPE>::kTileBytes;
-  __shared__ VtqQpImma64x64Sm86Smem<VTYPE> sm;
+  constexpr int kXSt = 2;
+  __shared__ VtqQpImma64x64Sm86Smem<VTYPE, kXSt> sm;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -2764,8 +2780,27 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
   __syncthreads();
 
   const int nb = K >> 7;
-  const int tile = static_cast<int>(blockIdx.x);
-  const int m_base = static_cast<int>(blockIdx.y) * 64;
+  int tile = static_cast<int>(blockIdx.x);
+  int m_tile = static_cast<int>(blockIdx.y);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+  if constexpr (!SPLIT_K) {
+    // 2D L2 CTA swizzle (GROUP_N=4) improves weight & activation L2 hit rate on Turing's 6 MB L2!
+    const int num_x = static_cast<int>(gridDim.x);
+    const int num_y = static_cast<int>(gridDim.y);
+    if (num_x >= 4 && num_y >= 2) {
+      constexpr int kGrpX = 4;
+      const int lin = m_tile * num_x + tile;
+      const int grp_sz = kGrpX * num_y;
+      const int grp_id = lin / grp_sz;
+      const int first_x = grp_id * kGrpX;
+      const int gx = min(num_x - first_x, kGrpX);
+      const int in_g = lin - grp_id * grp_sz;
+      tile = first_x + (in_g % gx);
+      m_tile = in_g / gx;
+    }
+  }
+#endif
+  const int m_base = m_tile * 64;
   if (tile * 64 >= N || m_base >= M) return;
   const int mc = min(64, M - m_base);
   const int full_rows = N & ~7;
@@ -2801,7 +2836,7 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
     const int tok = copy_tok0 + u * 16;
     const bool valid = (tok < mc);
     dst_x0[u] = &sm.x_i8[0][tok][(copy_c16 ^ (tok & 7)) << 4];
-    dst_x1[u] = &sm.x_i8[1][tok][(copy_c16 ^ (tok & 7)) << 4];
+    dst_x1[u] = &sm.x_i8[kXSt > 1 ? 1 : 0][tok][(copy_c16 ^ (tok & 7)) << 4];
     xq_copy_ptr[u] = valid ? (xq + static_cast<size_t>(m_base + tok) * nb + b_start) : xq;
     copy_valid[u] = valid;
   }
@@ -2863,7 +2898,7 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
         if (meta_valid) ++xq_meta_ptr;
         if (fast0) rg0_ptr += TB;
         if (fast1) rg1_ptr += TB;
-        issue_x(st_x ^ 1);
+        if constexpr (kXSt > 1) issue_x(st_x ^ 1);
         if (fast0) vtq_qp_load_raw<VTYPE>(rg0_ptr, lane, j, r0_nxt);
         if (fast1) vtq_qp_load_raw<VTYPE>(rg1_ptr, lane, j, r1_nxt);
       }
@@ -2951,17 +2986,23 @@ __global__ void __launch_bounds__(128, 3) k_vtq_qp_imma_64x64_sm86(
           const float sc1 = sm.x_sc[st_x][c1];
           const int32_t bs0 = sm.x_bias[st_x][c0];
           const int32_t bs1 = sm.x_bias[st_x][c1];
-          acc[p][0] = __fmaf_rn(static_cast<float>(sub[p][0] - bs0), d_lo * sc0, acc[p][0]);
-          acc[p][1] = __fmaf_rn(static_cast<float>(sub[p][1] - bs1), d_lo * sc1, acc[p][1]);
-          acc[p][2] = __fmaf_rn(static_cast<float>(sub[p][2] - bs0), d_hi * sc0, acc[p][2]);
-          acc[p][3] = __fmaf_rn(static_cast<float>(sub[p][3] - bs1), d_hi * sc1, acc[p][3]);
+          acc[p][0] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][0] - bs0), d_lo * sc0, acc[p][0]);
+          acc[p][1] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][1] - bs1), d_lo * sc1, acc[p][1]);
+          acc[p][2] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][2] - bs0), d_hi * sc0, acc[p][2]);
+          acc[p][3] = __fmaf_rn(vtq_fast_i2f_s32_exact22(sub[p][3] - bs1), d_hi * sc1, acc[p][3]);
         }
       }
 
       if (has_next) {
-        vx::gpu::cp_async_wait<0>();
-        __syncthreads();
-        st_x ^= 1;
+        if constexpr (kXSt > 1) {
+          vx::gpu::cp_async_wait<0>();
+          __syncthreads();
+          st_x ^= 1;
+        } else {
+          __syncthreads();
+          issue_x(0);
+          __syncthreads();
+        }
         r0_cur = r0_nxt;
         r1_cur = r1_nxt;
       }
