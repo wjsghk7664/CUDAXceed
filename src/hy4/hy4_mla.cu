@@ -47,7 +47,9 @@ __device__ __forceinline__ float block_sum_128(float v, float* sm4) {
     if (lane == 0) sm4[0] = s;
   }
   __syncthreads();
-  return sm4[0];
+  const float out = sm4[0];
+  __syncthreads();
+  return out;
 }
 
 __device__ __forceinline__ void block_sum_128_x4(float& v0, float& v1, float& v2, float& v3, float (*sm)[4]) {
@@ -72,6 +74,7 @@ __device__ __forceinline__ void block_sum_128_x4(float& v0, float& v1, float& v2
   v1 = sm[1][0];
   v2 = sm[2][0];
   v3 = sm[3][0];
+  __syncthreads();
 }
 
 __device__ __forceinline__ uint32_t f32_to_order_u32(float f) {
@@ -1474,6 +1477,7 @@ k_mla_prefill_softmax_f16(const float* __restrict__ s_f32, const float* __restri
   __half* prow = p_f16 + (static_cast<size_t>(h) * mt + m) * l_pad;
 
   __shared__ float sm[8];
+  __shared__ float s_max;
   const int lane = tid & 31;
   const int wid = tid >> 5;
 
@@ -1489,11 +1493,11 @@ k_mla_prefill_softmax_f16(const float* __restrict__ s_f32, const float* __restri
     float v = (lane < 8) ? sm[lane] : -FLT_MAX;
 #pragma unroll
     for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
-    if (lane == 0) sm[0] = v;
+    if (lane == 0) s_max = v;
   }
   __syncthreads();
   const float sink_l = attn_sinks ? attn_sinks[h] : -FLT_MAX;
-  const float m_max = fmaxf(sm[0], sink_l);
+  const float m_max = fmaxf(s_max, sink_l);
 
   float sum = 0.0f;
   for (int j = j_lo + tid; j <= j_hi; j += 256) {

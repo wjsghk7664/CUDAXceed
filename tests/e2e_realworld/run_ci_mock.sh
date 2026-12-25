@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Lane A: Fast CPU-only Mock CI runner (<45s, zero GPU required).
 # Executes selfcheck + all `@pytest.mark.mock` wire/CLI/Router/error tests with zero required skips.
 set -euo pipefail

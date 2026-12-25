@@ -838,95 +838,105 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
     const int M = max_batch_;
     const int Hmax = (Hy4Constants::kSwaHeads + W - 1) / W;
     const int FFmax = std::max((Hy4Constants::kDenseFf + W - 1) / W + 32, Hy4Constants::kSharedFf);
-    rk.sc_h4 = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 4 * D * sizeof(float)));
-    rk.sc_pre = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 4 * sizeof(float)));
-    rk.sc_post = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 4 * sizeof(float)));
-    rk.sc_emb = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
-    rk.sc_x = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
-    rk.sc_qr = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 1024 * sizeof(__half)));
-    rk.sc_q = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 256 * sizeof(__half)));
-    rk.sc_q_nope = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 192 * sizeof(__half)));
-    rk.sc_q_pe = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 64 * sizeof(__half)));
-    rk.sc_q_abs = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 512 * sizeof(__half)));
-    rk.sc_kv_raw = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 576 * sizeof(__half)));
-    rk.sc_kv = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 576 * sizeof(__half)));
-    rk.sc_o_lat = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 512 * sizeof(__half)));
-    rk.sc_o = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 256 * sizeof(__half)));
-    rk.sc_gate = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hmax * 256 * sizeof(__half)));
-    rk.sc_sub = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
-    rk.sc_split_attn = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(std::min(M, 8)) * Hmax * 8 * 514 * sizeof(float)));
-    rk.sc_idx_q = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 16 * 128 * sizeof(__half)));
-    rk.sc_idx_k = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 128 * sizeof(__half)));
-    rk.sc_idx_w = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 16 * sizeof(float)));
-    rk.sc_idx_iv = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 128 * sizeof(float)));
-    rk.sc_idx_ig = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 128 * sizeof(float)));
-    rk.sc_idx_scores = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * max_groups * sizeof(float)));
-    rk.sc_sel_groups = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kIdxPriorGroupTopK * sizeof(int32_t)));
-    rk.sc_n_sel = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(M) * sizeof(int32_t)));
+    bool scratch_alloc_ok = true;
+    auto req_alloc = [&](size_t bytes) -> void* {
+      void* p = rk.gpu_alloc(bytes);
+      if (bytes > 0 && !p) scratch_alloc_ok = false;
+      return p;
+    };
+    rk.sc_h4 = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 4 * D * sizeof(float)));
+    rk.sc_pre = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 4 * sizeof(float)));
+    rk.sc_post = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 4 * sizeof(float)));
+    rk.sc_emb = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
+    rk.sc_x = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
+    rk.sc_qr = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 1024 * sizeof(__half)));
+    rk.sc_q = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 256 * sizeof(__half)));
+    rk.sc_q_nope = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 192 * sizeof(__half)));
+    rk.sc_q_pe = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 64 * sizeof(__half)));
+    rk.sc_q_abs = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 512 * sizeof(__half)));
+    rk.sc_kv_raw = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 576 * sizeof(__half)));
+    rk.sc_kv = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 576 * sizeof(__half)));
+    rk.sc_o_lat = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 512 * sizeof(__half)));
+    rk.sc_o = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 256 * sizeof(__half)));
+    rk.sc_gate = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hmax * 256 * sizeof(__half)));
+    rk.sc_sub = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
+    rk.sc_split_attn = static_cast<float*>(req_alloc(static_cast<size_t>(std::min(M, 8)) * Hmax * 8 * 514 * sizeof(float)));
+    rk.sc_idx_q = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 16 * 128 * sizeof(__half)));
+    rk.sc_idx_k = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 128 * sizeof(__half)));
+    rk.sc_idx_w = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 16 * sizeof(float)));
+    rk.sc_idx_iv = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 128 * sizeof(float)));
+    rk.sc_idx_ig = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 128 * sizeof(float)));
+    rk.sc_idx_scores = static_cast<float*>(req_alloc(static_cast<size_t>(M) * max_groups * sizeof(float)));
+    rk.sc_sel_groups = static_cast<int32_t*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kIdxPriorGroupTopK * sizeof(int32_t)));
+    rk.sc_n_sel = static_cast<int32_t*>(req_alloc(static_cast<size_t>(M) * sizeof(int32_t)));
     max_idx_groups_ = max_groups;
-    rk.sc_eng_raw = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 1536 * sizeof(float)));
-    rk.sc_eng_valid = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * sizeof(float)));
-    rk.sc_eng_r = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 1536 * sizeof(__half)));
-    rk.sc_eng_kv = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * 5 * D * sizeof(__half)));
-    rk.sc_ffn_g = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * FFmax * sizeof(__half)));
-    rk.sc_ffn_u = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * FFmax * sizeof(__half)));
-    rk.sc_router_logits = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kNumExperts * sizeof(float)));
-    rk.sc_topk_idx = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(int32_t)));
-    rk.sc_topk_w = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(float)));
-    rk.sc_lat_in = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(__half)));
-    rk.sc_lat_out = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(float)));
-    rk.sc_lat_out16 = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(__half)));
-    rk.sc_exp_toks = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(int32_t)));
-    rk.sc_exp_wts = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(float)));
-    rk.sc_shexp_out = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
-    rk.sc_final_h = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
-    rk.sc_pos = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(M) * sizeof(int32_t)));
+    rk.sc_eng_raw = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 1536 * sizeof(float)));
+    rk.sc_eng_valid = static_cast<float*>(req_alloc(static_cast<size_t>(M) * sizeof(float)));
+    rk.sc_eng_r = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 1536 * sizeof(__half)));
+    rk.sc_eng_kv = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * 5 * D * sizeof(__half)));
+    rk.sc_ffn_g = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * FFmax * sizeof(__half)));
+    rk.sc_ffn_u = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * FFmax * sizeof(__half)));
+    rk.sc_router_logits = static_cast<float*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kNumExperts * sizeof(float)));
+    rk.sc_topk_idx = static_cast<int32_t*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(int32_t)));
+    rk.sc_topk_w = static_cast<float*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(float)));
+    rk.sc_lat_in = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(__half)));
+    rk.sc_lat_out = static_cast<float*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(float)));
+    rk.sc_lat_out16 = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(__half)));
+    rk.sc_exp_toks = static_cast<int32_t*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(int32_t)));
+    rk.sc_exp_wts = static_cast<float*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * sizeof(float)));
+    rk.sc_shexp_out = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
+    rk.sc_final_h = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
+    rk.sc_pos = static_cast<int32_t*>(req_alloc(static_cast<size_t>(M) * sizeof(int32_t)));
 
     if (rk.cc == 70) {
-      rk.sc_exp_mid = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kExpertFf * sizeof(__half)));
-      rk.sc_ihc_part = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * 9 * 8 * sizeof(float)));
-      rk.sc_eng_raw_4_flat = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(4) * M * 1536 * sizeof(float)));
+      rk.sc_exp_mid = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kExpertFf * sizeof(__half)));
+      rk.sc_ihc_part = static_cast<float*>(req_alloc(static_cast<size_t>(M) * 9 * 8 * sizeof(float)));
+      rk.sc_eng_raw_4_flat = static_cast<float*>(req_alloc(static_cast<size_t>(4) * M * 1536 * sizeof(float)));
       rk.sc_moe_tasks = static_cast<kern::Hy4BatchedExpertTask*>(
-          rk.gpu_alloc(Hy4Constants::kNumExperts * sizeof(kern::Hy4BatchedExpertTask)));
-      rk.sc_idx_meta = static_cast<int32_t*>(rk.gpu_alloc(2 * sizeof(int32_t)));
-      rk.sc_prefill_cnt = static_cast<int32_t*>(rk.gpu_alloc(Hy4Constants::kNumExperts * sizeof(int32_t)));
-      rk.sc_prefill_cur = static_cast<int32_t*>(rk.gpu_alloc(Hy4Constants::kNumExperts * sizeof(int32_t)));
+          req_alloc(Hy4Constants::kNumExperts * sizeof(kern::Hy4BatchedExpertTask)));
+      rk.sc_idx_meta = static_cast<int32_t*>(req_alloc(2 * sizeof(int32_t)));
+      rk.sc_prefill_cnt = static_cast<int32_t*>(req_alloc(Hy4Constants::kNumExperts * sizeof(int32_t)));
+      rk.sc_prefill_cur = static_cast<int32_t*>(req_alloc(Hy4Constants::kNumExperts * sizeof(int32_t)));
       rk.sc_moe_inter_cap = M * Hy4Constants::kTopK;
       rk.sc_moe_inter_f32 = static_cast<float*>(
-          rk.gpu_alloc(static_cast<size_t>(rk.sc_moe_inter_cap) * Hy4Constants::kExpertFf * sizeof(float)));
+          req_alloc(static_cast<size_t>(rk.sc_moe_inter_cap) * Hy4Constants::kExpertFf * sizeof(float)));
       if (rk.sc_moe_inter_f32) {
         cudaMemset(rk.sc_moe_inter_f32, 0, static_cast<size_t>(rk.sc_moe_inter_cap) * Hy4Constants::kExpertFf * sizeof(float));
       }
       const size_t act_b = kern::hy4_vtq_act128_bytes();
       const int nb_lat = Hy4Constants::kMoeLatentDim / 128;
-      rk.moe_gpu_scr.d_x_vtq = rk.gpu_alloc(16ULL * nb_lat * act_b);
-      rk.moe_gpu_scr.d_mid_f16 = static_cast<__half*>(rk.gpu_alloc(256ULL * Hy4Constants::kExpertFf * sizeof(__half)));
-      rk.moe_gpu_scr.d_mid_vtq = rk.gpu_alloc(256ULL * nb_lat * act_b);
-      rk.moe_gpu_scr.d_n_active_e = static_cast<int32_t*>(rk.gpu_alloc(sizeof(int32_t)));
-      rk.moe_gpu_scr.d_total_pairs = static_cast<int32_t*>(rk.gpu_alloc(sizeof(int32_t)));
-      rk.moe_gpu_scr.d_active_local_e = static_cast<int32_t*>(rk.gpu_alloc(256 * sizeof(int32_t)));
-      rk.moe_gpu_scr.d_e_tok_off = static_cast<int32_t*>(rk.gpu_alloc(256 * sizeof(int32_t)));
-      rk.moe_gpu_scr.d_e_tok_cnt = static_cast<int32_t*>(rk.gpu_alloc(256 * sizeof(int32_t)));
-      rk.moe_gpu_scr.d_pair_tok = static_cast<int32_t*>(rk.gpu_alloc(256 * sizeof(int32_t)));
-      rk.moe_gpu_scr.d_pair_wt = static_cast<float*>(rk.gpu_alloc(256 * sizeof(float)));
+      rk.moe_gpu_scr.d_x_vtq = req_alloc(16ULL * nb_lat * act_b);
+      rk.moe_gpu_scr.d_mid_f16 = static_cast<__half*>(req_alloc(256ULL * Hy4Constants::kExpertFf * sizeof(__half)));
+      rk.moe_gpu_scr.d_mid_vtq = req_alloc(256ULL * nb_lat * act_b);
+      rk.moe_gpu_scr.d_n_active_e = static_cast<int32_t*>(req_alloc(sizeof(int32_t)));
+      rk.moe_gpu_scr.d_total_pairs = static_cast<int32_t*>(req_alloc(sizeof(int32_t)));
+      rk.moe_gpu_scr.d_active_local_e = static_cast<int32_t*>(req_alloc(256 * sizeof(int32_t)));
+      rk.moe_gpu_scr.d_e_tok_off = static_cast<int32_t*>(req_alloc(256 * sizeof(int32_t)));
+      rk.moe_gpu_scr.d_e_tok_cnt = static_cast<int32_t*>(req_alloc(256 * sizeof(int32_t)));
+      rk.moe_gpu_scr.d_pair_tok = static_cast<int32_t*>(req_alloc(256 * sizeof(int32_t)));
+      rk.moe_gpu_scr.d_pair_wt = static_cast<float*>(req_alloc(256 * sizeof(float)));
       rk.sc_argmax_val = static_cast<float*>(rk.gpu_alloc(16 * sizeof(float)));
       rk.sc_argmax_idx = static_cast<int32_t*>(rk.gpu_alloc(16 * sizeof(int32_t)));
       rk.h_argmax_val = static_cast<float*>(alloc_pinned(16 * sizeof(float)));
       rk.h_argmax_idx = static_cast<int32_t*>(alloc_pinned(16 * sizeof(int32_t)));
     } else {
       for (int ei = 0; ei < 4; ++ei) {
-        rk.sc_eng_raw_4[ei] = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(16) * 1536 * sizeof(float)));
+        rk.sc_eng_raw_4[ei] = static_cast<float*>(req_alloc(static_cast<size_t>(16) * 1536 * sizeof(float)));
       }
-      rk.sc_exp_mid = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * Hy4Constants::kExpertFf * sizeof(__half)));
+      rk.sc_exp_mid = static_cast<__half*>(req_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * Hy4Constants::kExpertFf * sizeof(__half)));
       const size_t act128_sz = kern::hy4_vtq_act128_sizeof();
-      rk.sc_lat_act128 = rk.gpu_alloc(static_cast<size_t>(M) * (Hy4Constants::kMoeLatentDim / 128) * act128_sz);
-      rk.sc_mid_act128 = rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * (Hy4Constants::kExpertFf / 128) * act128_sz);
-      rk.sc_exp_counts = static_cast<int32_t*>(rk.gpu_alloc(Hy4Constants::kNumExperts * sizeof(int32_t)));
-      rk.sc_exp_offsets = static_cast<int32_t*>(rk.gpu_alloc((Hy4Constants::kNumExperts + 1) * sizeof(int32_t)));
-      rk.sc_tok_ids = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(M) * sizeof(int32_t)));
+      rk.sc_lat_act128 = req_alloc(static_cast<size_t>(M) * (Hy4Constants::kMoeLatentDim / 128) * act128_sz);
+      rk.sc_mid_act128 = req_alloc(static_cast<size_t>(M) * Hy4Constants::kTopK * (Hy4Constants::kExpertFf / 128) * act128_sz);
+      rk.sc_exp_counts = static_cast<int32_t*>(req_alloc(Hy4Constants::kNumExperts * sizeof(int32_t)));
+      rk.sc_exp_offsets = static_cast<int32_t*>(req_alloc((Hy4Constants::kNumExperts + 1) * sizeof(int32_t)));
+      rk.sc_tok_ids = static_cast<int32_t*>(req_alloc(static_cast<size_t>(M) * sizeof(int32_t)));
       if (W > 1) {
-        rk.d_p2p_f16 = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
-        rk.d_p2p_f32 = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(float)));
+        rk.d_p2p_f16 = static_cast<__half*>(
+            p2p_enabled_ ? req_alloc(static_cast<size_t>(M) * D * sizeof(__half))
+                         : rk.gpu_alloc(static_cast<size_t>(M) * D * sizeof(__half)));
+        rk.d_p2p_f32 = static_cast<float*>(
+            p2p_enabled_ ? req_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(float))
+                         : rk.gpu_alloc(static_cast<size_t>(M) * Hy4Constants::kMoeLatentDim * sizeof(float)));
         if (W == 2) {
           const size_t ar2_slot_bytes = static_cast<size_t>(16) * static_cast<size_t>(D) * sizeof(float);
           rk.d_ar2_stage = rk.gpu_alloc(8 * ar2_slot_bytes);
@@ -944,15 +954,15 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
 
     if (r == 0) {
       const int max_ver = std::max(16, cfg.max_rows);
-      rk.sc_logits = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(max_ver) * vocab_size_ * sizeof(float)));
-      rk.sc_argmax_ids = static_cast<int32_t*>(rk.gpu_alloc(static_cast<size_t>(max_ver) * sizeof(int32_t)));
-      rk.sc_argmax_vals = static_cast<float*>(rk.gpu_alloc(static_cast<size_t>(max_ver) * sizeof(float)));
-      rk.sc_verify_pair = static_cast<int32_t*>(rk.gpu_alloc(2 * sizeof(int32_t)));
-      rk.sc_draft_toks = static_cast<int32_t*>(rk.gpu_alloc(16 * sizeof(int32_t)));
-      last_h_t_dev_ = static_cast<__half*>(rk.gpu_alloc(static_cast<size_t>(D) * sizeof(__half)));
+      rk.sc_logits = static_cast<float*>(req_alloc(static_cast<size_t>(max_ver) * vocab_size_ * sizeof(float)));
+      rk.sc_argmax_ids = static_cast<int32_t*>(req_alloc(static_cast<size_t>(max_ver) * sizeof(int32_t)));
+      rk.sc_argmax_vals = static_cast<float*>(req_alloc(static_cast<size_t>(max_ver) * sizeof(float)));
+      rk.sc_verify_pair = static_cast<int32_t*>(req_alloc(2 * sizeof(int32_t)));
+      rk.sc_draft_toks = static_cast<int32_t*>(req_alloc(16 * sizeof(int32_t)));
+      last_h_t_dev_ = static_cast<__half*>(req_alloc(static_cast<size_t>(D) * sizeof(__half)));
       for (int i = 0; i < 5; ++i) {
         verify_sel_groups_[i] = static_cast<int32_t*>(
-            rk.gpu_alloc(static_cast<size_t>(max_ver) * Hy4Constants::kIdxPriorGroupTopK * sizeof(int32_t)));
+            req_alloc(static_cast<size_t>(max_ver) * Hy4Constants::kIdxPriorGroupTopK * sizeof(int32_t)));
       }
     } else if (r == 1 && rk.output_bf16 && rk.output_v_rows > 0) {
       const int max_ver = std::max(16, cfg.max_rows);
@@ -964,23 +974,7 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
         rk.output_v_rows = 0;
       }
     }
-    const bool sm70_scr_ok =
-        (rk.cc != 70) ||
-        (rk.sc_ihc_part && rk.sc_eng_raw_4_flat && rk.sc_idx_meta && rk.sc_prefill_cnt && rk.sc_prefill_cur &&
-         rk.sc_moe_tasks && rk.sc_moe_inter_f32 && rk.moe_gpu_scr.d_x_vtq && rk.moe_gpu_scr.d_mid_f16 &&
-         rk.moe_gpu_scr.d_mid_vtq && rk.moe_gpu_scr.d_n_active_e && rk.moe_gpu_scr.d_total_pairs &&
-         rk.moe_gpu_scr.d_active_local_e && rk.moe_gpu_scr.d_e_tok_off && rk.moe_gpu_scr.d_e_tok_cnt &&
-         rk.moe_gpu_scr.d_pair_tok && rk.moe_gpu_scr.d_pair_wt);
-    const bool non_sm70_scr_ok =
-        (rk.cc == 70) ||
-        (rk.sc_mid_act128 != nullptr && rk.sc_eng_raw_4[0] && rk.sc_eng_raw_4[1] &&
-         rk.sc_eng_raw_4[2] && rk.sc_eng_raw_4[3] &&
-         (W <= 1 || !p2p_enabled_ || (rk.d_p2p_f16 != nullptr && rk.d_p2p_f32 != nullptr)));
-    const bool scratch_ok = rk.sc_pos && rk.sc_exp_mid && rk.sc_emb && rk.sc_h4 && rk.sc_x &&
-                            rk.sc_lat_in && rk.sc_lat_out && rk.sc_lat_out16 && rk.sc_shexp_out &&
-                            rk.sc_sub && rk.sc_final_h && sm70_scr_ok && non_sm70_scr_ok &&
-                            (r != 0 || (rk.sc_logits && rk.sc_argmax_ids && last_h_t_dev_));
-    if (!scratch_ok) {
+    if (!scratch_alloc_ok) {
       if (err_out) *err_out = "hy4: OOM allocating scratch buffers";
       unload();
       return false;
@@ -1208,6 +1202,10 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
       } else {
         rank_pool_i8[r] = static_cast<int8_t*>(ranks_[r]->gpu_alloc(static_cast<size_t>(cnt) * 3 * q8_i8_mat));
         rank_pool_s[r] = static_cast<__half*>(ranks_[r]->gpu_alloc(static_cast<size_t>(cnt) * 3 * q8_s_mat));
+        if (!rank_pool_i8[r] || !rank_pool_s[r]) {
+          rank_pool_i8[r] = nullptr;
+          rank_pool_s[r] = nullptr;
+        }
       }
     }
 
@@ -1259,7 +1257,7 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
       ep.host_down = ed;
       ++stats_.total_experts;
 
-      if (cur_r < W && (rank_pool_slab[cur_r] || rank_pool_i8[cur_r])) {
+      if (cur_r < W && (rank_pool_slab[cur_r] || (rank_pool_i8[cur_r] && rank_pool_s[cur_r]))) {
         ep.owner_rank = cur_r;
         if (is_vtq_exp) {
           ep.gpu_slab = rank_pool_slab[cur_r] + static_cast<size_t>(cur_slot) * exp_slab_bytes;

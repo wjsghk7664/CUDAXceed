@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: MIT -->
 # CUDAXceed v1.0.0 — Real-World E2E Test Suite (`tests/e2e_realworld/`)
 
 - [English](#english)

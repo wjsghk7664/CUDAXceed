@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Shared stdlib-first helpers for the CUDAXceed v1.0.0 Real-World E2E Test Suite.
 
 Design goals:

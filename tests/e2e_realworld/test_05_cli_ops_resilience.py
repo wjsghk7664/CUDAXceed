@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Category 5: CLI, File Paths, Router Mode, Security, Signals & REPL Resilience Tests.
 
 Covers:

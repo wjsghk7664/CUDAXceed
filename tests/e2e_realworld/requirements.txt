@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Core test runner
 pytest>=8.0.0
 

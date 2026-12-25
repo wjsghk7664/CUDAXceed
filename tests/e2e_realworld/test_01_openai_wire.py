@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Category 1: OpenAI Wire Contract E2E Tests (`/v1/models`, `/v1/chat/completions`, `/v1/responses`).
 
 Runs parametrized across BOTH unified `vx serve` and dense `vx dense serve` (depending on lane).
@@ -507,9 +508,15 @@ def test_single_and_parallel_tool_calls(server: ActiveServer) -> None:
 @pytest.mark.live_gpu
 def test_deepseek_dsml_tool_calls(e2e_cfg: E2EConfig, server: ActiveServer) -> None:
     """P1-2 gate: DeepSeek-V4.1 `<｜DSML｜calls>` must parse into structured `tool_calls`."""
-    is_ds41 = bool(e2e_cfg.ds41_model) or "ds41" in server.model_id.lower() or "deepseek" in server.model_id.lower()
+    is_ds41 = (
+        (bool(e2e_cfg.ds41_model) and server.model_path == e2e_cfg.ds41_model)
+        or "ds41" in server.model_id.lower()
+        or "deepseek" in server.model_id.lower()
+        or "ds41" in server.family_hint.lower()
+        or "deepseek" in server.family_hint.lower()
+    )
     if not is_ds41:
-        pytest.skip("DeepSeek-V4.1 DSML test only runs against a DS4.1 checkpoint")
+        pytest.skip("DeepSeek-V4.1 DSML test only runs when the active server is serving a DS4.1 checkpoint")
 
     client = server.client()
     sse = client.stream_sse(

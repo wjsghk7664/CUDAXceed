@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Category 2: Anthropic `/v1/messages` & `/v1/messages/count_tokens` (Claude Code Wire Contract).
 
 Validates the full Claude Code SSE state machine, non-zero streaming `input_tokens` (P0-5),

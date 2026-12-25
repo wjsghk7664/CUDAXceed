@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Pytest configuration, capability markers, and dual-server fixtures for CUDAXceed E2E tests.
 
 Lanes:
@@ -219,6 +220,7 @@ class ActiveServer:
     has_drafter: bool
     model_id: str
     family_hint: str
+    model_path: Optional[str] = None
     process: Optional[helpers.ServerProcess] = None
 
     @property
@@ -242,6 +244,50 @@ class ActiveServer:
         if self.process is not None:
             return self.process.dump_diagnostics()
         return f"ExternalServer(url={self.base_url}, model_id={self.model_id})"
+
+
+def _is_moe_dflash_dir(path_str: str) -> bool:
+    p = Path(path_str)
+    return p.is_dir() and (p / "config.json").is_file()
+
+
+def _is_hy4_dfly_path(path_str: str) -> bool:
+    p = Path(path_str)
+    low = p.name.lower()
+    return p.is_file() and ("dfly" in low or "hy4" in low)
+
+
+def select_drafter_for_model(
+    cfg: E2EConfig,
+    *,
+    mode: str,
+    model_path: Optional[str],
+) -> Optional[str]:
+    """Pair a configured drafter strictly with a compatible target model/format."""
+    if mode == "dense" or (model_path and cfg.dense_model and model_path == cfg.dense_model):
+        if (
+            cfg.dflash_path
+            and not _is_moe_dflash_dir(cfg.dflash_path)
+            and not _is_hy4_dfly_path(cfg.dflash_path)
+            and not cfg.dflash_path.lower().endswith(".vxd")
+        ):
+            return cfg.dflash_path
+        return None
+    if model_path and cfg.hy4_model and model_path == cfg.hy4_model:
+        if cfg.dflash_path and _is_hy4_dfly_path(cfg.dflash_path):
+            return cfg.dflash_path
+        return None
+    if model_path and cfg.ds41_model and model_path == cfg.ds41_model:
+        return cfg.mtp_path
+    # MoE unified target: accept MoE DFlash2 directory (config.json) or Native MTP (.vxd/.gguf);
+    # never pass a Dense .gguf DFlash file alongside a dual dense+MoE configuration.
+    if cfg.dflash_path and _is_moe_dflash_dir(cfg.dflash_path):
+        return cfg.dflash_path
+    if cfg.mtp_path:
+        return cfg.mtp_path
+    if cfg.dflash_path and not cfg.dense_model and not _is_hy4_dfly_path(cfg.dflash_path):
+        return cfg.dflash_path
+    return None
 
 
 def _server_env(cfg: E2EConfig) -> Dict[str, str]:
@@ -295,13 +341,15 @@ def server(
     env = _server_env(e2e_cfg)
     check_gpu = None if e2e_cfg.lane == "mock" else e2e_cfg.gpu_device_index
 
+    active_model_path: Optional[str] = None
     if server_mode == "dense":
         assert e2e_cfg.dense_model, "dense mode requires E2E_DENSE_MODEL"
+        active_model_path = e2e_cfg.dense_model
         spec = helpers.build_vx_dense_serve_spec(
             e2e_cfg.vx_bin,
             vxd_bin=e2e_cfg.vxd_bin,
-            model_path=e2e_cfg.dense_model,
-            drafter=e2e_cfg.dflash_path,
+            model_path=active_model_path,
+            drafter=select_drafter_for_model(e2e_cfg, mode="dense", model_path=active_model_path),
             ctx=e2e_cfg.ctx,
             max_slots=e2e_cfg.slots,
             api_key=e2e_cfg.api_key,
@@ -322,13 +370,16 @@ def server(
                 env=env,
             )
         else:
-            model_path = e2e_cfg.moe_model or e2e_cfg.ds41_model or e2e_cfg.hy4_model or e2e_cfg.dense_model
-            assert model_path, "live unified mode requires E2E_MOE_MODEL (or E2E_MODEL / E2E_DENSE_MODEL)"
-            drafter = e2e_cfg.dflash_path or e2e_cfg.mtp_path
+            active_model_path = e2e_cfg.moe_model or e2e_cfg.ds41_model or e2e_cfg.hy4_model or e2e_cfg.dense_model
+            assert active_model_path, (
+                "live unified mode requires E2E_MOE_MODEL, E2E_DS41_MODEL, E2E_HY4_MODEL, "
+                "E2E_MODEL, or E2E_DENSE_MODEL"
+            )
+            drafter = select_drafter_for_model(e2e_cfg, mode="unified", model_path=active_model_path)
             spec = helpers.build_vx_serve_spec(
                 e2e_cfg.vx_bin,
                 backend="gpu",
-                model_path=model_path,
+                model_path=active_model_path,
                 drafter=drafter,
                 ctx=e2e_cfg.ctx,
                 slots=e2e_cfg.slots,
@@ -352,6 +403,7 @@ def server(
             has_drafter=spec.has_drafter,
             model_id=model_id,
             family_hint=spec.family_hint,
+            model_path=active_model_path,
             process=proc,
         )
     finally:
@@ -368,12 +420,13 @@ def vision_server(e2e_cfg: E2EConfig) -> Generator[ActiveServer, None, None]:
 
     env = _server_env(e2e_cfg)
     if e2e_cfg.dense_model:
+        vision_model_path = e2e_cfg.dense_model
         spec = helpers.build_vx_dense_serve_spec(
             e2e_cfg.vx_bin,
             vxd_bin=e2e_cfg.vxd_bin,
-            model_path=e2e_cfg.dense_model,
+            model_path=vision_model_path,
             mmproj=e2e_cfg.mmproj_path,
-            drafter=e2e_cfg.dflash_path,
+            drafter=select_drafter_for_model(e2e_cfg, mode="dense", model_path=vision_model_path),
             ctx=max(e2e_cfg.ctx, 4096),
             max_slots=min(e2e_cfg.slots, 4),
             api_key=e2e_cfg.api_key,
@@ -382,14 +435,14 @@ def vision_server(e2e_cfg: E2EConfig) -> Generator[ActiveServer, None, None]:
         )
         mode = "dense"
     else:
-        model_path = e2e_cfg.moe_model
-        assert model_path, "Vision test requires E2E_DENSE_MODEL or E2E_MOE_MODEL alongside E2E_MMPROJ"
+        vision_model_path = e2e_cfg.moe_model
+        assert vision_model_path, "Vision test requires E2E_DENSE_MODEL or E2E_MOE_MODEL alongside E2E_MMPROJ"
         spec = helpers.build_vx_serve_spec(
             e2e_cfg.vx_bin,
             backend="gpu",
-            model_path=model_path,
+            model_path=vision_model_path,
             mmproj=e2e_cfg.mmproj_path,
-            drafter=e2e_cfg.dflash_path or e2e_cfg.mtp_path,
+            drafter=select_drafter_for_model(e2e_cfg, mode="unified", model_path=vision_model_path),
             ctx=max(e2e_cfg.ctx, 4096),
             slots=min(e2e_cfg.slots, 4),
             api_key=e2e_cfg.api_key,
@@ -412,6 +465,7 @@ def vision_server(e2e_cfg: E2EConfig) -> Generator[ActiveServer, None, None]:
             has_drafter=spec.has_drafter,
             model_id=model_id,
             family_hint=spec.family_hint,
+            model_path=vision_model_path,
             process=proc,
         )
     finally:

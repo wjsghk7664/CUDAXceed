@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Self-contained harness verification using an in-process / subprocess fake HTTP server.
 
 Exercises ALL core utilities in `helpers.py` with ZERO external binaries or GPU required:

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Category 3: Speculative Decoding (`DFlash2` / `Native MTP` / `DFly2.1`) Real-World E2E Tests.
 
 Executes on live GPU lanes (Lane B Linux V100, Lane C Windows RTX 3060) whenever speculative
@@ -20,7 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 
 import helpers
-from conftest import E2EConfig
+from conftest import E2EConfig, select_drafter_for_model
 
 FIVE_AGENT_TOOLS: List[Dict[str, Any]] = [
     {
@@ -94,14 +95,21 @@ def _env_with_cuda(cfg: E2EConfig) -> Dict[str, str]:
 
 
 def _choose_spec_target(cfg: E2EConfig) -> Tuple[str, str, Optional[str]]:
-    """Select `(server_kind, model_path, drafter_path)` from configured live env vars."""
-    if cfg.dense_model and cfg.dflash_path:
-        return ("dense", cfg.dense_model, cfg.dflash_path)
-    if cfg.moe_model and (cfg.dflash_path or cfg.mtp_path):
-        return ("unified", cfg.moe_model, cfg.dflash_path or cfg.mtp_path)
+    """Select `(server_kind, model_path, drafter_path)` with compatible model/drafter pairing."""
+    if cfg.dense_model:
+        dr = select_drafter_for_model(cfg, mode="dense", model_path=cfg.dense_model)
+        if dr:
+            return ("dense", cfg.dense_model, dr)
+    if cfg.moe_model:
+        dr = select_drafter_for_model(cfg, mode="unified", model_path=cfg.moe_model)
+        if dr:
+            return ("unified", cfg.moe_model, dr)
     if cfg.hy4_model:
-        return ("unified", cfg.hy4_model, cfg.dflash_path)
-    pytest.skip("No speculative model + drafter pair configured via E2E_* env vars")
+        dr = select_drafter_for_model(cfg, mode="unified", model_path=cfg.hy4_model)
+        return ("unified", cfg.hy4_model, dr)
+    if cfg.ds41_model and cfg.mtp_path:
+        return ("unified", cfg.ds41_model, cfg.mtp_path)
+    pytest.skip("No compatible speculative model + drafter pair configured via E2E_* env vars")
 
 
 def _launch_spec_server(

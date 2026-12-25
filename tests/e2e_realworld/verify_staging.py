@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Standalone stdlib verifier for the CUDAXceed v1.0.0 E2E staging suite.
 
 Checks:

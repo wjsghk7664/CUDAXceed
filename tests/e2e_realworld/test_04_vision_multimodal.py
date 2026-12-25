@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Category 4: Multimodal Vision E2E Tests (Base64 PNG/JPEG, Multi-Image, Missing `--mmproj`, Corrupt & SSRF).
 
 Negative/security fail-closed tests (`@pytest.mark.mock`) run on BOTH Lane A (CPU mock CI)

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Lane B: Linux Live GPU runner (e.g. epyc-server Tesla V100 sm_70 / multi-GPU).
 # Configure models via env vars:
 #   VX_BIN=/path/to/vx
@@ -33,8 +34,8 @@ if [[ -z "${VX_BIN:-}" || ! -x "${VX_BIN}" ]]; then
   exit 2
 fi
 
-if [[ -z "${E2E_MOE_MODEL:-}" && -z "${E2E_DENSE_MODEL:-}" && -z "${E2E_MODEL:-}" && -z "${E2E_BASE_URL:-}" ]]; then
-  echo "ERROR: Set at least one of E2E_MOE_MODEL, E2E_DENSE_MODEL, E2E_MODEL, or E2E_BASE_URL." >&2
+if [[ -z "${E2E_MOE_MODEL:-}" && -z "${E2E_DENSE_MODEL:-}" && -z "${E2E_DS41_MODEL:-}" && -z "${E2E_HY4_MODEL:-}" && -z "${E2E_MODEL:-}" && -z "${E2E_BASE_URL:-}" ]]; then
+  echo "ERROR: Set at least one of E2E_MOE_MODEL, E2E_DENSE_MODEL, E2E_DS41_MODEL, E2E_HY4_MODEL, E2E_MODEL, or E2E_BASE_URL." >&2
   exit 2
 fi
 

@@ -7864,6 +7864,97 @@ void test_v100_audit_moe_serve_regressions() {
     check(tt.feed_content_check_open_think("nk>", open_allowed, true),
           "think_tracker: newline-preceded '<think>' enters reasoning");
   }
+
+  // 4. R3-4: Router Mode atomic model-ID verification + inflight lease under concurrent A/B requests
+  {
+    const std::string kSimpleTmpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    const auto vd = make_test_vocab(kSimpleTmpl);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(kSimpleTmpl, "", "<|im_end|>");
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    auto be_a = vx::serve::make_mock_backend(mc);
+    auto be_b = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched_a(*be_a, sc);
+    vx::serve::Scheduler sched_b(*be_b, sc);
+    vx::serve::ApiConfig ac_a;
+    ac_a.model_id = "router-model-a";
+    ac_a.temperature = 0.0f;
+    vx::serve::ApiConfig ac_b;
+    ac_b.model_id = "router-model-b";
+    ac_b.temperature = 0.0f;
+    vx::serve::Api api_a(sched_a, tok, &tmpl, nullptr, ac_a);
+    vx::serve::Api api_b(sched_b, tok, &tmpl, nullptr, ac_b);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 8;
+    vx::serve::HttpServer svr(&api_a, hc);
+    vx::serve::HttpModelEntry e_a;
+    e_a.id = "router-model-a";
+    vx::serve::HttpModelEntry e_b;
+    e_b.id = "router-model-b";
+    svr.set_model_catalog({e_a, e_b});
+    svr.set_swap_handler([&](const std::string& body,
+                             const std::function<void(vx::serve::Api*)>& publish) -> vx::serve::HttpReply {
+      const json j = json::parse(body);
+      const std::string want = j.value("model", "");
+      if (want != "router-model-a" && want != "router-model-b") {
+        return {404, "application/json", R"({"error":{"message":"not found","type":"invalid_request_error"}})"};
+      }
+      publish(nullptr);
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      publish(want == "router-model-a" ? &api_a : &api_b);
+      return {200, "application/json", json{{"ok", true}, {"model", want}}.dump()};
+    });
+    svr.start();
+
+    std::atomic<int> mismatches{0};
+    std::atomic<int> bad_status{0};
+    auto worker = [&](const std::string& target_model) {
+      httplib::Client cli("127.0.0.1", svr.port());
+      cli.set_read_timeout(15, 0);
+      const std::string payload = json{
+          {"model", target_model},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"max_tokens", 2},
+          {"stream", false},
+      }.dump();
+      for (int i = 0; i < 8; ++i) {
+        auto r = cli.Post("/v1/chat/completions", payload, "application/json");
+        if (!r || r->status != 200) {
+          ++bad_status;
+          continue;
+        }
+        const json rj = json::parse(r->body);
+        if (rj.value("model", "") != target_model) ++mismatches;
+      }
+    };
+    std::thread ta(worker, "router-model-a");
+    std::thread tb(worker, "router-model-b");
+    ta.join();
+    tb.join();
+    check(bad_status.load() == 0, "router atomic lease: concurrent A/B requests all succeed with HTTP 200");
+    check(mismatches.load() == 0, "router atomic lease: every concurrent A/B response matches requested model_id");
+
+    httplib::Client cli("127.0.0.1", svr.port());
+    auto r404 = cli.Post("/v1/chat/completions",
+                         R"({"model":"router-unknown","messages":[{"role":"user","content":"hi"}],"stream":false})",
+                         "application/json");
+    check(r404 && r404->status == 404, "router atomic lease: unknown model returns 404 without unloading active model");
+
+    svr.stop();
+    sched_a.stop();
+    sched_b.stop();
+  }
 }
 
 }  // namespace

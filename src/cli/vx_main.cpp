@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -2800,6 +2801,10 @@ int main(int argc, char** argv) {
     const auto& bool_opts = is_serve ? kServeBoolOpts : kChatBoolOpts;
 
     bool can_delegate = true;
+    bool saw_mode_opt = false;
+    bool saw_relax_opt = false;
+    bool saw_drafter_opt = false;
+    bool saw_dflash_opt = false;
     std::string candidate_model;
     std::vector<std::string> dense_args;
     dense_args.reserve(static_cast<size_t>(argc) + 4);
@@ -2813,6 +2818,19 @@ int main(int argc, char** argv) {
         if (!((ch >= '0' && ch <= '9') || ch == ',')) return false;
       }
       return true;
+    };
+    auto is_strict_finite_number = [](const std::string& s) -> bool {
+      if (s.empty()) return false;
+      if (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n') return false;
+      char* end = nullptr;
+      const double v = std::strtod(s.c_str(), &end);
+      return end != s.c_str() && end == s.c_str() + s.size() && std::isfinite(v);
+    };
+    auto is_zero_port = [](const std::string& s) -> bool {
+      if (s.empty()) return false;
+      char* end = nullptr;
+      const long v = std::strtol(s.c_str(), &end, 10);
+      return end != s.c_str() && end == s.c_str() + s.size() && v == 0;
     };
 
     for (int i = 2; i < argc; ++i) {
@@ -2870,6 +2888,7 @@ int main(int argc, char** argv) {
             break;
           }
         } else if (!has_eq) {
+          if (key == "no-relax") saw_relax_opt = true;
           dense_args.push_back(a);
         } else {
           can_delegate = false;
@@ -2904,7 +2923,21 @@ int main(int argc, char** argv) {
           can_delegate = false;
           break;
         }
+        saw_mode_opt = true;
         continue;
+      }
+      if (key == "port" && is_zero_port(val)) {
+        // Unified `vx serve` supports ephemeral `--port 0`; Dense rejects port 0.
+        can_delegate = false;
+        break;
+      }
+      if (key == "relax" || key == "relax-prose") {
+        saw_relax_opt = true;
+        if (!is_strict_finite_number(val)) {
+          // Keep Unified path for `--relax auto` or non-numeric relax values.
+          can_delegate = false;
+          break;
+        }
       }
       if (key == "model") {
         candidate_model = val;
@@ -2917,7 +2950,12 @@ int main(int argc, char** argv) {
       } else if (key == "max-context") {
         dense_args.push_back("--ctx");
         dense_args.push_back(val);
+      } else if (key == "drafter") {
+        saw_drafter_opt = true;
+        dense_args.push_back("--drafter");
+        dense_args.push_back(val);
       } else if (key == "dflash") {
+        saw_dflash_opt = true;
         dense_args.push_back("--drafter");
         dense_args.push_back(val);
       } else if (key == "alias") {
@@ -2930,6 +2968,10 @@ int main(int argc, char** argv) {
         dense_args.push_back("--" + key);
         dense_args.push_back(val);
       }
+    }
+
+    if ((saw_mode_opt && saw_relax_opt) || (saw_drafter_opt && saw_dflash_opt)) {
+      can_delegate = false;
     }
 
     if (can_delegate && !candidate_model.empty() &&

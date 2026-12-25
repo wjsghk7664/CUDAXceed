@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Lane C: Windows Live GPU runner (local RTX 3060 12GB WDDM, sm_86).
 # Compatible with Windows PowerShell 5.1+. Keeps all temp/cache directories on D:\ (never C:).
 [CmdletBinding()]
@@ -6,6 +7,8 @@ param(
     [string]$VxdBin = $env:VXD_BIN,
     [string]$MoeModel = $env:E2E_MOE_MODEL,
     [string]$DenseModel = $env:E2E_DENSE_MODEL,
+    [string]$Ds41Model = $env:E2E_DS41_MODEL,
+    [string]$Hy4Model = $env:E2E_HY4_MODEL,
     [string]$DflashPath = $env:E2E_DFLASH_PATH,
     [string]$MtpPath = $env:E2E_MTP_PATH,
     [string]$Mmproj = $env:E2E_MMPROJ,
@@ -41,8 +44,8 @@ if (-not $VxBin -or -not (Test-Path -LiteralPath $VxBin)) {
     exit 2
 }
 
-if (-not $MoeModel -and -not $DenseModel -and -not $env:E2E_BASE_URL) {
-    Write-Error "Provide -DenseModel, -MoeModel, or set `$env:E2E_BASE_URL before running Lane C."
+if (-not $MoeModel -and -not $DenseModel -and -not $Ds41Model -and -not $Hy4Model -and -not $env:E2E_MODEL -and -not $env:E2E_BASE_URL) {
+    Write-Error "Provide -DenseModel, -MoeModel, -Ds41Model, -Hy4Model, or set `$env:E2E_BASE_URL before running Lane C."
     exit 2
 }
 
@@ -61,6 +64,8 @@ $env:VX_BIN = $VxBin
 if ($VxdBin) { $env:VXD_BIN = $VxdBin }
 if ($MoeModel) { $env:E2E_MOE_MODEL = $MoeModel }
 if ($DenseModel) { $env:E2E_DENSE_MODEL = $DenseModel }
+if ($Ds41Model) { $env:E2E_DS41_MODEL = $Ds41Model }
+if ($Hy4Model) { $env:E2E_HY4_MODEL = $Hy4Model }
 if ($DflashPath) { $env:E2E_DFLASH_PATH = $DflashPath }
 if ($MtpPath) { $env:E2E_MTP_PATH = $MtpPath }
 if ($Mmproj) { $env:E2E_MMPROJ = $Mmproj }
@@ -71,7 +76,7 @@ $env:E2E_CTX = "$Ctx"
 $env:E2E_SLOTS = "$Slots"
 
 $markers = @()
-if (-not $DflashPath -and -not $MtpPath -and -not $env:E2E_HY4_MODEL) {
+if (-not $DflashPath -and -not $MtpPath -and -not $Hy4Model) {
     $markers += "not spec_decode"
 }
 if (-not $Mmproj) {
