@@ -239,7 +239,7 @@ def test_spec_grammar_guided_lossless_parity(vx_bin: str, e2e_cfg: E2EConfig) ->
             drafter_path=drafter_path,
             disable_drafter=disable_drafter,
             ctx=max(e2e_cfg.ctx, 4096),
-            mode="exact" if kind == "unified" else None,
+            mode="lossless" if kind == "unified" else None,
         )
         try:
             client = proc.client()
@@ -378,6 +378,7 @@ def test_spec_multiturn_kv_reuse_after_reasoning_strip(vx_bin: str, e2e_cfg: E2E
                     "model": model_id,
                     "messages": messages,
                     "max_tokens": 48,
+                    "enable_thinking": False,
                     "temperature": 0.0,
                     "stream": False,
                 },
@@ -506,6 +507,7 @@ def test_unified_vx_serve_dense_vs_vx_dense_serve_parity(vx_bin: str, e2e_cfg: E
                         {"role": "user", "content": "Write a 1-line Python lambda that squares x."},
                     ],
                     "max_tokens": 64,
+                    "enable_thinking": False,
                     "temperature": 0.0,
                     "seed": 0,
                     "stream": False,
@@ -526,6 +528,7 @@ def test_unified_vx_serve_dense_vs_vx_dense_serve_parity(vx_bin: str, e2e_cfg: E
                         {"role": "user", "content": "Now cube x."},
                     ],
                     "max_tokens": 48,
+                    "enable_thinking": False,
                     "temperature": 0.0,
                     "seed": 0,
                     "stream": False,

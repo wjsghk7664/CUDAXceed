@@ -157,7 +157,7 @@ __device__ __forceinline__ int hy4_dp4a_s8(int a, int b, int c) {
 #endif
 }
 
-__device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
+[[maybe_unused]] __device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
   const uint32_t u = __float_as_uint(f);
   return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
@@ -443,7 +443,11 @@ k_ihc_gates_split4(const float* __restrict__ h4,
 }
 
 template <bool EMIT_Q8P>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+__global__ void __launch_bounds__(768, 1)
+#else
 __global__ void __launch_bounds__(768, 2)
+#endif
 k_ihc_collapse_rmsnorm_from_part(const float* __restrict__ h4,
                                  const float* __restrict__ part_in,
                                  const float* __restrict__ hc_base,
@@ -1995,7 +1999,7 @@ k_linear_q8p_batch_dp4a(const int8_t* __restrict__ A_i8,
   }
 }
 
-__device__ __forceinline__ void hy4_cp_async16_cg_z(void* smem_dst, const void* gmem_src, bool valid) {
+[[maybe_unused]] __device__ __forceinline__ void hy4_cp_async16_cg_z(void* smem_dst, const void* gmem_src, bool valid) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
   const int sz = valid ? 16 : 0;

@@ -5889,12 +5889,12 @@ __device__ __forceinline__ uint2 m5_ld_u2_cv(const uint2* p) {
   asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ uint32_t m5_ld_u32_cv(const uint32_t* p) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t m5_ld_u32_cv(const uint32_t* p) {
   uint32_t v;
   asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ void m5_st_u2_wt(uint2* p, uint2 v) {
+[[maybe_unused]] __device__ __forceinline__ void m5_st_u2_wt(uint2* p, uint2 v) {
   asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" ::"l"(p), "r"(v.x), "r"(v.y) : "memory");
 }
 __device__ __forceinline__ uint16_t m5_ld_u16_cv(const uint16_t* p) {

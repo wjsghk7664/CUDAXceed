@@ -4822,39 +4822,6 @@ k_moe_router_scores_coop4(const __half* __restrict__ x, const float* __restrict_
   }
 }
 
-__global__ void __launch_bounds__(128, 6)
-k_moe_router_scores_m1(const __half* __restrict__ x, const float* __restrict__ w_gate,
-                       float* __restrict__ scores, int D, int n_experts) {
-  const int e = static_cast<int>(blockIdx.x);
-  if (e >= n_experts) return;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int wid = tid >> 5;
-  const int D4 = D >> 2;
-  const float4* w4 = reinterpret_cast<const float4*>(w_gate + static_cast<size_t>(e) * D);
-  const uint2* x4 = reinterpret_cast<const uint2*>(x);
-  float acc = 0.0f;
-#pragma unroll 2
-  for (int d4 = tid; d4 < D4; d4 += 128) {
-    const float4 w = __ldg(w4 + d4);
-    const uint2 raw = __ldg(x4 + d4);
-    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-    acc = fmaf(a.x, w.x, acc);
-    acc = fmaf(a.y, w.y, acc);
-    acc = fmaf(b.x, w.z, acc);
-    acc = fmaf(b.y, w.w, acc);
-  }
-  __shared__ float sm[4];
-  acc = warp_sum(acc);
-  if (lane == 0) sm[wid] = acc;
-  __syncthreads();
-  if (tid == 0) {
-    const float dot = (sm[0] + sm[1]) + (sm[2] + sm[3]);
-    scores[e] = sqrtf(softplus_f(dot));
-  }
-}
-
 template <int TM>
 __global__ void k_moe_router_scores(const __half* __restrict__ x, const float* __restrict__ w_gate,
                                     float* __restrict__ scores, int M_total, int m_base,

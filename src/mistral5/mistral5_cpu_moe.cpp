@@ -596,7 +596,7 @@ inline int32_t hsum8_i32_avx2(__m256i v) noexcept {
   return _mm_cvtsi128_si32(s);
 }
 
-static void nt_memcpy_avx2_impl(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+[[maybe_unused]] static void nt_memcpy_avx2_impl(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
   size_t i = 0;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
   const size_t head = (32u - (addr & 31u)) & 31u;
@@ -3503,8 +3503,7 @@ struct M5CpuMoePool::Impl {
     }
   }
 
-  void dispatch_phase(int phase_kind, int total_items, int n_buckets = 0,
-                      const int* b_beg = nullptr, const int* b_end = nullptr) noexcept {
+  void dispatch_phase(int phase_kind, int total_items) noexcept {
     if (total_items <= 0) return;
     if (total_items == 1 || n_workers <= 1) {
       for (int i = 0; i < total_items; ++i) run_phase_item(phase_kind, i);
@@ -3514,16 +3513,6 @@ struct M5CpuMoePool::Impl {
     work.next_item.store(0, std::memory_order_relaxed);
     work.total_items = total_items;
     work.phase_kind = phase_kind;
-    if (n_buckets > 1 && b_beg && b_end) {
-      const int eff_nb = std::min(n_buckets, kMaxNumaBuckets);
-      work.n_buckets = eff_nb;
-      for (int b = 0; b < eff_nb; ++b) {
-        work.buckets[b].next.store(b_beg[b], std::memory_order_relaxed);
-        work.buckets[b].end = b_end[b];
-      }
-    } else {
-      work.n_buckets = 0;
-    }
     work.active_workers.store(n_workers, std::memory_order_relaxed);
 
     sync.phase_gen.fetch_add(1u, std::memory_order_seq_cst);
@@ -3973,14 +3962,8 @@ void M5CpuMoePool::free_numa_interleaved(uint8_t* ptr, size_t bytes) {
 
 void M5CpuMoePool::nt_memcpy(uint8_t* dst, const uint8_t* src, size_t bytes) noexcept {
   if (!dst || !src || bytes == 0) return;
-#if defined(VX_M5_X86)
-  static const bool kHasAvx2 = []() -> bool {
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx2");
-#else
-    return false;
-#endif
-  }();
+#if defined(VX_M5_X86) && (defined(__GNUC__) || defined(__clang__))
+  static const bool kHasAvx2 = __builtin_cpu_supports("avx2");
   if (kHasAvx2 && bytes >= 4096u) {
     nt_memcpy_avx2_impl(dst, src, bytes);
     return;

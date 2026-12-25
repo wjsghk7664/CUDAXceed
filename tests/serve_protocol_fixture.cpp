@@ -2458,13 +2458,17 @@ void test_pr48_p1_15_anthropic_stream_input_and_cache_tokens() {
   }
 
   {
+    // P0-3: Streaming over-context MUST return synchronous HTTP 400 invalid_request_error
+    // BEFORE opening an SSE stream (never HTTP 200 SSE)!
     json req_huge = base_req;
     req_huge["stream"] = true;
     req_huge["messages"] = json::array({json{{"role", "user"}, {"content", std::string(1024, 'a')}}});
-    json ms, md;
-    bool saw_err = false;
-    run_stream(req_huge, ms, md, saw_err);
-    check(saw_err && ms.is_null(), "P1-15: admission error emits error event without spurious message_start");
+    auto ar_huge = vx::serve::anthropic_messages(api, req_huge.dump(), "qwen4-35b-a3b");
+    check(ar_huge.stream == nullptr && ar_huge.reply.status == 400,
+          "P1-15: streaming over-context returns HTTP 400 before SSE headers");
+    const json eh = json::parse(ar_huge.reply.body);
+    check(eh["type"] == "error" && eh["error"]["type"] == "invalid_request_error",
+          "P1-15: streaming over-context returns Anthropic invalid_request_error envelope");
   }
 
   sched.stop();
@@ -4142,7 +4146,7 @@ void test_mistral5_tekken_and_serve_protocol() {
             {"stop", json::array({"}"})},
             {"temperature", 0},
         }.dump());
-        check(res_stop.reply.status == 400, "mistral5 strict tool_choice + stop sequence rejected with 400");
+        check(res_stop.reply.status == 200, "P1-8: mistral5 strict tool_choice + stop sequence accepted cleanly (no hard 400)");
       }
 
       // Multi-token plain ASCII "[TOOL_CALLS]..." (WITHOUT single control token ID) must NOT be parsed as tool_calls
@@ -4414,8 +4418,8 @@ void test_mistral5_tekken_and_serve_protocol() {
             {"temperature", 0},
             {"enable_thinking", false},
         }.dump());
-        check(res_a.reply.status == 400,
-              "selecting strict function A with stop sequence is still rejected with 400");
+        check(res_a.reply.status == 200,
+              "P1-8: selecting strict function A with stop sequence accepted cleanly (no hard 400)");
       }
 
       // Prefilled [THINK] + strict tool_choice="required": multi-token ASCII "[/THINK][TOOL_CALLS]..." must NOT exit reasoning
@@ -7203,14 +7207,19 @@ void test_v040_usability_suite() {
     check(r_un501 && r_un501->status == 501,
           "P1-6(serve): POST /v1/models/unload returns 501 when swap_fn is absent");
 
-    // P1-8: unknown model on /v1/responses (non-stream + stream) -> 404 without unloading active model
-    auto r_unk1 = cli.Post("/v1/responses", R"({"model":"wrong-model","input":"hi"})", "application/json");
-    auto r_unk2 = cli.Post("/v1/responses", R"({"model":"wrong-model","input":"hi","stream":true})", "application/json");
-    check(r_unk1 && r_unk1->status == 404 && r_unk2 && r_unk2->status == 404,
-          "P1-8(serve): /v1/responses rejects unknown model with 404 (stream & non-stream)");
+    // P1-4: single-model mode /v1/responses accepts any model alias string (matching /v1/chat/completions)
+    // and records the actual runtime model_id; Router Mode (non-empty catalog) rejects unknown models with 404.
+    auto tok_alias = tok.encode("AliasOK", true);
+    tok_alias.push_back(tok.data().eos);
+    backend.set_script(tok_alias);
+    auto r_alias1 = cli.Post("/v1/responses", R"({"model":"codex-default-alias","input":"hi","temperature":0})", "application/json");
+    auto r_alias2 = cli.Post("/v1/responses", R"({"model":"codex-default-alias","input":"hi","temperature":0,"stream":true})", "application/json");
+    check(r_alias1 && r_alias1->status == 200 && json::parse(r_alias1->body)["model"] == "actual-runtime-model" &&
+              r_alias2 && r_alias2->status == 200,
+          "P1-4(serve): /v1/responses accepts single-model alias and reports actual runtime model_id");
     auto r_ok_health = cli.Get("/health");
     check(r_ok_health && r_ok_health->status == 200,
-          "P1-8(serve): live model remains healthy after unknown /v1/responses model request");
+          "P1-4(serve): live model remains healthy after aliased /v1/responses request");
 
     // P1-8: omitted model returns actual runtime model_id in non-stream and stream
     auto tok_hi = tok.encode("Hello", true);

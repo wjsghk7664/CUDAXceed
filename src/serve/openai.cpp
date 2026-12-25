@@ -3596,7 +3596,15 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         kw["reasoning_effort"] = e;
       }
     }
-    if (!kw.contains("enable_thinking") && !c.thinking_default) kw["enable_thinking"] = false;
+    const bool has_structured_rf =
+        j.contains("response_format") && j["response_format"].is_object() &&
+        j["response_format"].contains("type") && j["response_format"]["type"].is_string() &&
+        (j["response_format"]["type"].get<std::string>() == "json_object" ||
+         j["response_format"]["type"].get<std::string>() == "json_schema");
+    if (!kw.contains("enable_thinking") && !kw.contains("reasoning_effort") &&
+        (!c.thinking_default || has_structured_rf)) {
+      kw["enable_thinking"] = false;
+    }
     if (hy4_dialect) {
       if (kw.contains("reasoning_effort") && kw["reasoning_effort"].is_string()) {
         const std::string re = kw["reasoning_effort"].get<std::string>();

@@ -391,7 +391,7 @@ def test_json_object_and_strict_json_schema(server: ActiveServer) -> None:
             "model": server.model_id,
             "messages": [{"role": "user", "content": "Return a JSON object with key status."}],
             "response_format": {"type": "json_object"},
-            "max_tokens": 64,
+            "max_tokens": 512 if server.is_mock else 64,
             "temperature": 0.0,
             "stream": False,
         },
@@ -418,7 +418,7 @@ def test_json_object_and_strict_json_schema(server: ActiveServer) -> None:
                 "schema": USER_PROFILE_SCHEMA,
             },
         },
-        "max_tokens": 96,
+        "max_tokens": 512 if server.is_mock else 96,
         "temperature": 0.0,
     }
 
@@ -446,7 +446,7 @@ def test_single_and_parallel_tool_calls(server: ActiveServer) -> None:
         "messages": [{"role": "user", "content": "What is the weather in Seoul in celsius?"}],
         "tools": [WEATHER_TOOL],
         "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
-        "max_tokens": 96,
+        "max_tokens": 512 if server.is_mock else 256,
         "temperature": 0.0,
     }
     r_ns = client.post_json("/v1/chat/completions", {**single_req, "stream": False})
@@ -566,6 +566,7 @@ def test_developer_role_and_max_completion_tokens(server: ActiveServer) -> None:
                 {"role": "user", "content": "Say hello."},
             ],
             "max_completion_tokens": 16,
+            "enable_thinking": False,
             "temperature": 0.0,
             "stream": False,
         },

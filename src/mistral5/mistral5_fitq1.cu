@@ -6722,7 +6722,7 @@ __device__ __forceinline__ void moe_tile_dp4a_ks4_code(
   const int half = lane & 1;
   const int row = tr * 16 + lr;
   const int tc_n = K >> 4;
-  const int tq_n = tc_n >> 2;  // 4-tile batches (2x in-flight HBM bytes + 2x fewer __syncwarp!)
+  [[maybe_unused]] const int tq_n = tc_n >> 2;  // 4-tile batches (2x in-flight HBM bytes + 2x fewer __syncwarp!)
   const uint32_t* row_tiles = active_tr ? (descs[g].streams + static_cast<int64_t>(tr) * tc_n * T::W) : nullptr;
   Fitq1StepPlan<CODE> p0, p1;
   p0.init(lr * 4 + half * 2 + 0);
@@ -6802,7 +6802,7 @@ __device__ __forceinline__ void moe_tile_dp4a_ks4_code(
     return;
   }
 
-  const int tp_n = tc_n >> 1;
+  [[maybe_unused]] const int tp_n = tc_n >> 1;
   for (int ec = c0; ec < c1; ec += 4) {
     const int nc = min(4, c1 - ec);
     int32_t acc[4] = {0, 0, 0, 0};
@@ -7157,7 +7157,7 @@ __device__ __forceinline__ void moe_tile_dp4a_ks8_code(
   const int half = lane & 1;
   const int row = tr * 16 + lr;
   const int tc_n = K >> 4;
-  const int tq_n = tc_n >> 2;  // 4-tile batches (2x in-flight HBM bytes + 2x fewer __syncwarp!)
+  [[maybe_unused]] const int tq_n = tc_n >> 2;  // 4-tile batches (2x in-flight HBM bytes + 2x fewer __syncwarp!)
   const uint32_t* row_tiles = descs[g].streams + static_cast<int64_t>(tr) * tc_n * T::W;
   Fitq1StepPlan<CODE> p0, p1;
   p0.init(lr * 4 + half * 2 + 0);
@@ -7232,7 +7232,7 @@ __device__ __forceinline__ void moe_tile_dp4a_ks8_code(
     return;
   }
 
-  const int tp_n = tc_n >> 1;
+  [[maybe_unused]] const int tp_n = tc_n >> 1;
   for (int ec = c0; ec < c1; ec += 4) {
     const int nc = min(4, c1 - ec);
     int32_t acc[4] = {0, 0, 0, 0};

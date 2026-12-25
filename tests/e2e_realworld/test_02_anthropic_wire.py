@@ -498,7 +498,12 @@ def test_messages_count_tokens(server: ActiveServer) -> None:
     assert sse.status == 200
     summary = helpers.parse_and_validate_anthropic_stream(sse)
     assert summary.message_start is not None
-    actual_in = int(summary.message_start["message"]["usage"]["input_tokens"])
+    u_start = summary.message_start["message"]["usage"]
+    actual_in = (
+        int(u_start.get("input_tokens", 0))
+        + int(u_start.get("cache_read_input_tokens", 0))
+        + int(u_start.get("cache_creation_input_tokens", 0))
+    )
     assert actual_in > 0
     # Allow minor BOS/template framing variance of <= 4 tokens between count_tokens & live prompt
     assert abs(counted - actual_in) <= 4, (

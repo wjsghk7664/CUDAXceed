@@ -1231,6 +1231,13 @@ void HttpServer::start() {
   m.svr.set_write_timeout(m.c.write_timeout_s > 0 ? m.c.write_timeout_s : 600);
   const size_t max_payload_mib = static_cast<size_t>(m.c.payload_max_mib > 0 ? m.c.payload_max_mib : 64);
   m.svr.set_payload_max_length(max_payload_mib << 20);
+#if !defined(_WIN32)
+  // Prefer SO_REUSEADDR (not httplib's default SO_REUSEPORT-only on Linux) so immediate restarts
+  // across TIME_WAIT succeed cleanly while preventing accidental duplicate listeners on the same port.
+  m.svr.set_socket_options([](socket_t sock) {
+    httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+  });
+#endif
   m.routes();
   // Strip optional IPv6 brackets (e.g. "[::1]" -> "::1") before getaddrinfo inside bind_to_port
   std::string bind_host = m.c.host;

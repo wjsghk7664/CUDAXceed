@@ -941,7 +941,8 @@ struct GgufEngineImpl {
         }
       }
     }
-    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : 4096;
+    const int ctx_promo_lim = std::max(kPrefillChunkSize, ((cfg.max_context + 63) / 64) * 64);
+    const int promo_cap = (env_max_batch_cap > 0) ? env_max_batch_cap : std::min(4096, ctx_promo_lim);
     if (promo_cap > kPrefillChunkSize && plan.host_pinned_dma_bytes == 0 && plan.host_avx2_ram_bytes == 0) {
       const uint64_t plan_reserved = plan.drafter_vram_bytes + plan.opts.vision_vram_bytes;
       const uint64_t extra_reserved = (cfg.reserved_vram_after_engine > plan_reserved)
@@ -952,10 +953,15 @@ struct GgufEngineImpl {
                                      : 0ull;
       const uint64_t spare_vram = (raw_spare > extra_reserved) ? (raw_spare - extra_reserved) : 0ull;
       uint64_t swa_kv_row_bytes = 0;
-      if (!use_paged_kv) {
-        for (int l = stage.l_begin; l < stage.l_end; ++l) {
-          const auto& ls = spec.layers[l];
-          if (!ls.is_sliding) continue;
+      uint64_t promo_max_q = static_cast<uint64_t>(spec.n_embd);
+      uint64_t promo_max_kv = static_cast<uint64_t>(spec.n_embd);
+      uint64_t promo_max_ff = static_cast<uint64_t>(spec.n_embd);
+      for (int l = stage.l_begin; l < stage.l_end; ++l) {
+        const auto& ls = spec.layers[l];
+        promo_max_q = std::max<uint64_t>(promo_max_q, static_cast<uint64_t>(ls.q_dim()));
+        promo_max_kv = std::max<uint64_t>(promo_max_kv, static_cast<uint64_t>(ls.kv_dim()));
+        promo_max_ff = std::max<uint64_t>(promo_max_ff, static_cast<uint64_t>(ls.n_ff));
+        if (!use_paged_kv && ls.is_sliding) {
           swa_kv_row_bytes +=
               kv_fp4 ? (static_cast<uint64_t>(ls.kv_dim() >> 1) * 2ull + static_cast<uint64_t>(ls.kv_dim() >> 5) * 4ull)
                      : (kv_int8 ? (static_cast<uint64_t>(ls.kv_dim()) * 2ull + static_cast<uint64_t>(ls.n_head_kv) * 4ull)
@@ -966,13 +972,20 @@ struct GgufEngineImpl {
           (has_engram_adapter && engram_concat_dim > 0)
               ? (static_cast<uint64_t>(engram_concat_dim) * sizeof(float) + sizeof(uint8_t))
               : 0ull;
+      const uint64_t tap_row_bytes =
+          (plan.drafter_vram_bytes > 0 || cfg.reserved_vram_after_engine > 0)
+              ? (8ull * static_cast<uint64_t>(spec.n_embd) * sizeof(uint16_t))
+              : 0ull;
+      const uint64_t act_row_bytes =
+          (4ull * static_cast<uint64_t>(spec.n_embd) + 2ull * promo_max_q + 2ull * promo_max_kv + 2ull * promo_max_ff) *
+              sizeof(float) +
+          std::max<uint64_t>(promo_max_ff, promo_max_q) * 3ull + tap_row_bytes;
       auto fits_promo = [&](int cand, uint64_t base_guard) {
+        const uint64_t extra_toks = (cand > kPrefillChunkSize) ? static_cast<uint64_t>(cand - kPrefillChunkSize) : 0ull;
         const uint64_t extra_swa =
-            (cand > kPrefillChunkSize)
-                ? (static_cast<uint64_t>(cand - kPrefillChunkSize) *
-                   (swa_kv_row_bytes * static_cast<uint64_t>(max_slots) + engram_act_row_bytes))
-                : 0ull;
-        return spare_vram > (base_guard + extra_swa);
+            extra_toks * (swa_kv_row_bytes * static_cast<uint64_t>(max_slots) + engram_act_row_bytes);
+        const uint64_t extra_act = extra_toks * act_row_bytes + (384ull << 20);
+        return spare_vram > (std::max(base_guard, extra_act) + extra_swa);
       };
       if (fits_promo(std::min(4096, promo_cap), 1700ull * 1024 * 1024)) {
         max_batch = std::min(4096, promo_cap);

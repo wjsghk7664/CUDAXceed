@@ -1183,7 +1183,7 @@ std::string format_gemma4_tool_response_block(std::string_view tool_name, std::s
   }
   if (!emitted_map) {
     out += "value:<|\"|>";
-    out.append(content);
+    out += render_gemma4_text(content);
     out += "<|\"|>";
   }
   out += "}<tool_response|>";
@@ -1749,9 +1749,10 @@ std::string format_chat_messages(model::Family family,
       sys_text.append(line);
     };
     if (opts.tool_choice == ToolChoiceMode::Required) {
-      append_sys_line("You must call at least one of the declared tools.");
+      append_sys_line("You must call at least one of the declared tools. Respond ONLY with a valid JSON object of the form {\"name\": \"<tool_name>\", \"arguments\": {<parameters>}}.");
     } else if (opts.tool_choice == ToolChoiceMode::Named && !opts.forced_tool_name.empty()) {
-      append_sys_line("You must invoke the function " + opts.forced_tool_name + ".");
+      append_sys_line("You must invoke the function " + opts.forced_tool_name +
+                      ". Respond ONLY with a valid JSON object matching its parameters schema.");
     }
     if (!opts.parallel_tool_calls) {
       append_sys_line("Call at most one tool in this turn.");
@@ -1868,17 +1869,17 @@ std::string format_chat_messages(model::Family family,
     for (const auto& m : eff_messages) {
       if (m.role == "system" || m.role == "developer") {
         out += "<|turn>system\n";
-        out += m.content;
+        out += render_gemma4_text(m.content);
         out += "<turn|>\n";
       } else if (m.role == "assistant" || m.role == "model") {
         out += "<|turn>model\n<|channel>thought\n";
         out += m.reasoning_content;
         out += "<channel|>";
-        out += m.content;
+        out += render_gemma4_text(m.content);
         out += "<turn|>\n";
       } else {
         out += "<|turn>user\n";
-        out += m.content;
+        out += render_gemma4_text(m.content);
         out += "<turn|>\n";
       }
     }
@@ -2132,6 +2133,15 @@ std::string build_constrained_tool_schema(const std::vector<ToolDef>& tools,
   }
   auto tool_params_json = [](const ToolDef& t) -> std::string {
     if (t.parameters.is_object() && !t.parameters.obj.empty()) {
+      if (t.parameters.find("properties") != nullptr &&
+          t.parameters.find("additionalProperties") == nullptr) {
+        JsonValue pcopy = t.parameters;
+        JsonValue f;
+        f.kind = JsonValue::Kind::Bool;
+        f.b = false;
+        pcopy.obj.emplace_back("additionalProperties", std::move(f));
+        return pcopy.dump();
+      }
       return t.parameters.dump();
     }
     return R"({"type":"object","properties":{},"additionalProperties":false})";
@@ -5559,6 +5569,18 @@ bool OpenAIServer::handle_anthropic_count_tokens(uintptr_t sock_handle, const st
   CanonicalChatRequest creq;
   std::string err;
   if (!parse_anthropic_messages_request(body, creq, err, /*require_max_tokens=*/false)) {
+    return send_http_response_impl(sock_handle, 400, "Bad Request", "application/json; charset=utf-8",
+                                   format_anthropic_error("invalid_request_error", err), false, keep_alive);
+  }
+  std::shared_lock<std::shared_mutex> rlk;
+  int load_status = 200;
+  if (!acquire_model_runtime(creq.model, rlk, err, load_status)) {
+    const char* st_txt = (load_status == 404) ? "Not Found" : (load_status == 500 ? "Internal Server Error" : "Service Unavailable");
+    const char* a_type = (load_status == 404) ? "not_found_error" : (load_status == 500 ? "api_error" : "overloaded_error");
+    return send_http_response_impl(sock_handle, load_status, st_txt, "application/json; charset=utf-8",
+                                   format_anthropic_error(a_type, err), false, keep_alive);
+  }
+  PreparedCanonicalPrompt prep;
   if (!prepare_canonical_prompt(*active_rt_, creq, prep, err)) {
     return send_http_response_impl(sock_handle, 400, "Bad Request", "application/json; charset=utf-8",
                                    format_anthropic_error("invalid_request_error", err), false, keep_alive);

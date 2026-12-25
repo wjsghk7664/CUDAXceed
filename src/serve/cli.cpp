@@ -962,6 +962,52 @@ std::unique_ptr<Backend> make_backend(const Args& a, ModelCtx& m, const GpuHooks
 #endif
   mc.n_vocab = mock_vocab;
   mc.eos = end_tokens(*m.tok, mock_vocab);
+  {
+    auto is_clean_utf8_mock_piece = [](std::string_view sv) -> bool {
+      if (sv.empty()) return false;
+      const auto* p = reinterpret_cast<const unsigned char*>(sv.data());
+      const size_t n = sv.size();
+      for (size_t i = 0; i < n;) {
+        const unsigned char c = p[i];
+        if (c < 0x20) {
+          if (c != '\n' && c != '\t') return false;
+          ++i;
+        } else if (c == 0x7F) {
+          return false;
+        } else if (c < 0x80) {
+          ++i;
+        } else if ((c & 0xE0) == 0xC0) {
+          if (i + 1 >= n || (p[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
+          i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+          if (i + 2 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80) return false;
+          const uint32_t cp = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+          if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+          i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+          if (i + 3 >= n || (p[i + 1] & 0xC0) != 0x80 || (p[i + 2] & 0xC0) != 0x80 || (p[i + 3] & 0xC0) != 0x80)
+            return false;
+          const uint32_t cp = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) |
+                              ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+          if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+          i += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    const int32_t scan_lim = std::min<int32_t>(mock_vocab, 150000);
+    for (int32_t tid = 0; tid < scan_lim; ++tid) {
+      const std::string piece = m.tok->token_bytes(tid);
+      if (!is_clean_utf8_mock_piece(piece) ||
+          piece == "<|im_start|>" || piece == "<|endoftext|>" ||
+          piece == "</think>" || piece == "<think>" ||
+          piece == "</tool_call>" || piece == "<tool_call>") {
+        mc.avoid_tokens.push_back(tid);
+      }
+    }
+  }
   mc.max_slots = a.geti("slots", 16);
   mc.max_context = a.geti("ctx", 32768);
   mc.max_rows = a.geti("rows", 16);

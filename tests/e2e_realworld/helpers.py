@@ -912,6 +912,18 @@ def is_port_free(host: str, port: int) -> bool:
 
 
 def pick_free_port(host: str = "127.0.0.1") -> int:
+    # Prefer ports outside Linux (32768-60999) and Windows (49152-65535) ephemeral pools
+    # so outbound host connections cannot grab a freshly released test port during teardown.
+    import random
+    for _ in range(64):
+        cand = random.randint(18000, 29999)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((host, cand))
+                return cand
+            except OSError:
+                continue
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind((host, 0))
         return int(s.getsockname()[1])
@@ -1035,7 +1047,13 @@ class ServerProcess:
         t_err.start()
         self._threads = [t_out, t_err]
 
-        self.wait_ready(timeout_s=self.spec.startup_timeout_s)
+        try:
+            env_to = os.environ.get("E2E_STARTUP_TIMEOUT_S")
+            timeout_s = float(env_to) if env_to else self.spec.startup_timeout_s
+            self.wait_ready(timeout_s=timeout_s)
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def wait_ready(self, timeout_s: float = 120.0) -> None:
@@ -1136,6 +1154,7 @@ def build_vx_serve_spec(
     extra_args: Optional[Sequence[str]] = None,
     env: Optional[Dict[str, str]] = None,
     startup_timeout_s: float = 120.0,
+    stop_timeout_s: float = 10.0,
     family_hint: str = "",
 ) -> ServerLaunchSpec:
     chosen_port = pick_free_port(host) if port is None else port
@@ -1174,6 +1193,7 @@ def build_vx_serve_spec(
         api_key=api_key,
         env=env,
         startup_timeout_s=startup_timeout_s,
+        stop_timeout_s=stop_timeout_s,
         max_context=ctx,
         is_mock=(backend == "mock"),
         has_vision=bool(mmproj),
@@ -1203,6 +1223,7 @@ def build_vx_dense_serve_spec(
     extra_args: Optional[Sequence[str]] = None,
     env: Optional[Dict[str, str]] = None,
     startup_timeout_s: float = 180.0,
+    stop_timeout_s: float = 10.0,
     family_hint: str = "",
 ) -> ServerLaunchSpec:
     chosen_port = pick_free_port(host) if port is None else port
@@ -1235,6 +1256,7 @@ def build_vx_dense_serve_spec(
         api_key=api_key,
         env=env,
         startup_timeout_s=startup_timeout_s,
+        stop_timeout_s=stop_timeout_s,
         max_context=ctx,
         is_mock=False,
         has_vision=bool(mmproj),

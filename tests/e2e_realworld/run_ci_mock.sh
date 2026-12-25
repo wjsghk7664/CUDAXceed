@@ -25,7 +25,7 @@ if [[ -z "${VX_BIN:-}" || ! -x "${VX_BIN}" ]]; then
 fi
 
 export E2E_LANE="mock"
-export E2E_CTX="${E2E_CTX:-2048}"
+export E2E_CTX="${E2E_CTX:-4096}"
 export E2E_SLOTS="${E2E_SLOTS:-8}"
 export VX_BIN
 export PYTHONUTF8=1

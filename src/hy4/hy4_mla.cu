@@ -779,7 +779,7 @@ k_absorbed_mla_splitk(const __half* __restrict__ q_abs,
   }
 }
 
-__device__ __forceinline__ void mla_cp_async16_cg_z(void* smem_dst, const void* gmem_src, bool valid) {
+[[maybe_unused]] __device__ __forceinline__ void mla_cp_async16_cg_z(void* smem_dst, const void* gmem_src, bool valid) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
   const int sz = valid ? 16 : 0;

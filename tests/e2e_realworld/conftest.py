@@ -255,7 +255,13 @@ def _server_env(cfg: E2EConfig) -> Dict[str, str]:
     return env
 
 
-@pytest.fixture(scope="session")
+def _server_scope(fixture_name: str, config: pytest.Config) -> str:
+    """Use session scope for lightweight CPU mock; module scope on live GPU so exclusive GPU tests never collide in VRAM."""
+    lane = str(config.getoption("--lane"))
+    return "session" if lane == "mock" else "module"
+
+
+@pytest.fixture(scope=_server_scope)
 def server(
     server_mode: str,
     e2e_cfg: E2EConfig,
@@ -352,7 +358,7 @@ def server(
         proc.stop(check_vram_device=check_gpu)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="function")
 def vision_server(e2e_cfg: E2EConfig) -> Generator[ActiveServer, None, None]:
     """Dedicated live server started WITH `--mmproj` for multimodal vision tests."""
     if not e2e_cfg.mmproj_path:

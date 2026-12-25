@@ -2432,12 +2432,25 @@ uint64_t estimate_dflash_vram_bytes(const vx::gguf::ModelFiles& mf, int max_cont
                         : (max_context + spec_win + 8);
     kv_b += static_cast<uint64_t>(cap) * static_cast<uint64_t>(slots) * 2ull * s.kv_dim() * sizeof(__half);
   }
+  const uint64_t ic = (slots > 1) ? static_cast<uint64_t>(std::max(engine::kMaxBatchTokens, 256))
+                                  : static_cast<uint64_t>(kIngestChunk);
+  const uint64_t mw = (slots > 1) ? static_cast<uint64_t>(engine::kMaxBatchTokens)
+                                  : static_cast<uint64_t>(engine::kMaxSpecWindow);
+  const uint64_t act_cap = std::max(ic, mw);
+  const uint64_t act_b =
+      (ic * static_cast<uint64_t>(s.concat_tap_dim()) +
+       2ull * ic * static_cast<uint64_t>(s.n_embd) +
+       3ull * mw * static_cast<uint64_t>(s.n_embd) +
+       2ull * mw * static_cast<uint64_t>(s.q_dim()) +
+       2ull * act_cap * static_cast<uint64_t>(s.kv_dim()) +
+       2ull * mw * static_cast<uint64_t>(s.n_ff)) * sizeof(float) +
+      mw * static_cast<uint64_t>(kern::gpu::kFitqLmArgmaxMaxChunks) * (sizeof(float) + sizeof(int32_t));
+  const uint64_t logits_min_b = 32ull * 1024 * 1024;
   const uint64_t tap_b = static_cast<uint64_t>(engine::kPrefillChunkSize) * s.concat_tap_dim() * sizeof(uint16_t);
   const int max_k = std::max({s.concat_tap_dim(), s.n_embd, s.q_dim(), s.n_ff});
   const uint64_t unpack_b = 128ull * static_cast<uint64_t>(max_k) * sizeof(__half);
-  const uint64_t batch_extra_b = (slots > 1) ? (96ull * 1024 * 1024) : 0ull;
-  const uint64_t scratch_b = 96ull * 1024 * 1024 + unpack_b + batch_extra_b;
-  return weight_b + kv_b + tap_b + scratch_b;
+  const uint64_t safety_b = (slots > 1) ? (192ull * 1024 * 1024) : (160ull * 1024 * 1024);
+  return weight_b + kv_b + tap_b + act_b + logits_min_b + unpack_b + safety_b;
 }
 
 struct DFlashDrafter::Impl {
@@ -2823,22 +2836,6 @@ struct DFlashDrafter::Impl {
     const size_t mw = static_cast<size_t>(max_draft_q);
     const size_t act_cap = std::max(ic, mw);
 
-    df_logit_row_cap = engine::kMaxSpecWindow;
-    if (max_slots > 1) {
-      size_t free_b = 0, total_b = 0;
-      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        const int cands[4] = {engine::kMaxBatchTokens, 128, 64, engine::kMaxSpecWindow};
-        for (int c : cands) {
-          const size_t need = static_cast<size_t>(c) * static_cast<size_t>(n_vocab) * sizeof(float);
-          if (free_b > need + (384ull << 20)) {
-            df_logit_row_cap = c;
-            break;
-          }
-        }
-      }
-    }
-    const size_t lc = static_cast<size_t>(df_logit_row_cap);
-
     AXD_DF_CK(cudaMalloc(&d_tap_f32, ic * spec.concat_tap_dim() * sizeof(float)));
     AXD_DF_CK(cudaMalloc(&d_fc_out, ic * spec.n_embd * sizeof(float)));
     AXD_DF_CK(cudaMalloc(&d_ctx_feat, ic * spec.n_embd * sizeof(float)));
@@ -2855,6 +2852,21 @@ struct DFlashDrafter::Impl {
     AXD_DF_CK(cudaMalloc(&d_proj_tmp, mw * spec.n_embd * sizeof(float)));
     AXD_DF_CK(cudaMalloc(&d_gate_buf, mw * spec.n_ff * sizeof(float)));
     AXD_DF_CK(cudaMalloc(&d_up_buf, mw * spec.n_ff * sizeof(float)));
+    df_logit_row_cap = engine::kMaxSpecWindow;
+    if (max_slots > 1) {
+      size_t free_b = 0, total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        const int cands[4] = {engine::kMaxBatchTokens, 128, 64, engine::kMaxSpecWindow};
+        for (int c : cands) {
+          const size_t need = static_cast<size_t>(c) * static_cast<size_t>(n_vocab) * sizeof(float);
+          if (free_b > need + (384ull << 20)) {
+            df_logit_row_cap = c;
+            break;
+          }
+        }
+      }
+    }
+    const size_t lc = static_cast<size_t>(df_logit_row_cap);
     AXD_DF_CK(cudaMalloc(&d_logits, lc * n_vocab * sizeof(float)));
     AXD_DF_CK(cudaMalloc(&d_argmax, mw * sizeof(int32_t)));
     AXD_DF_CK(cudaMalloc(&d_lm_part_val, mw * static_cast<size_t>(kern::gpu::kFitqLmArgmaxMaxChunks) * sizeof(float)));
