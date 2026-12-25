@@ -35,8 +35,8 @@ class M5ScopedNumaPin {
   M5ScopedNumaPin(const M5ScopedNumaPin&) = delete;
   M5ScopedNumaPin& operator=(const M5ScopedNumaPin&) = delete;
  private:
+  uint64_t saved_mask_[16] = {};
   bool active_ = false;
-  alignas(8) uint8_t saved_mask_[128] = {};
 };
 
 class M5CpuMoePool {

@@ -723,7 +723,7 @@ void Hy4EngramHostRuntime::dequant_q8_0_row_96(const uint8_t* src_102b, float* d
     uint16_t d_u16 = 0;
     std::memcpy(&d_u16, blk, sizeof(d_u16));
 #if VXHY4_ENGRAM_AVX2
-    const float d = _cvtsh_ss(d_u16);
+    const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d_u16))));
 #else
     const float d = fp16_to_f32_scalar(d_u16);
 #endif
