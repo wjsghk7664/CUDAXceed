@@ -195,17 +195,22 @@ struct SplitNameInfo {
   std::string base_stem;
   int shard_no = 1;
   int shard_total = 1;
+  int digit_width = 5;
 };
 
 SplitNameInfo parse_split_gguf_name(const std::string& filename) {
-  static const std::regex kSplitRe(R"(^(.+)-(\d{5})-of-(\d{5})\.gguf$)", std::regex::icase);
+  static const std::regex kSplitRe(R"(^(.+)-(\d{4,6})-of-(\d{4,6})\.gguf$)", std::regex::icase);
   std::smatch m;
   if (std::regex_match(filename, m, kSplitRe)) {
+    if (m[2].length() != m[3].length()) return {};
+    const int total = std::atoi(m[3].str().c_str());
+    if (total <= 0) return {};
     SplitNameInfo info;
     info.is_split = true;
     info.base_stem = m[1].str();
     info.shard_no = std::atoi(m[2].str().c_str());
-    info.shard_total = std::atoi(m[3].str().c_str());
+    info.shard_total = total;
+    info.digit_width = static_cast<int>(m[2].length());
     return info;
   }
   return {};
@@ -584,10 +589,9 @@ std::vector<ScannedEntry> scan_entries_from_paths(const std::vector<fs::path>& p
     std::map<int, fs::path> shard_paths;
     bool inconsistent = false;
   };
-  // Key split groups by `(parent_dir, base_stem, shard_total)` so coexisting V1 (e.g. 2 shards),
-  // V2 (e.g. 3 shards), and quant subdirectories (e.g. `Q4_K_M/model-00001-of-00003.gguf`) remain
-  // independent valid groups instead of colliding!
-  std::map<std::tuple<std::string, std::string, int>, SplitGroup> split_groups;
+  // Key split groups by `(parent_dir, base_stem, shard_total, digit_width)` so coexisting V1 (e.g. 2 shards),
+  // V2 (e.g. 3 shards), different shard digit widths (4/5/6), and quant subdirectories remain independent!
+  std::map<std::tuple<std::string, std::string, int, int>, SplitGroup> split_groups;
   std::vector<fs::path> single_files;
 
   for (const auto& p : paths) {
@@ -607,7 +611,7 @@ std::vector<ScannedEntry> scan_entries_from_paths(const std::vector<fs::path>& p
     const uint64_t fsz = fs::file_size(p, ec);
     if (si.is_split) {
       const std::string pdir = vx::platform::path_to_utf8(p.parent_path());
-      auto& g = split_groups[{pdir, si.base_stem, si.shard_total}];
+      auto& g = split_groups[{pdir, si.base_stem, si.shard_total, si.digit_width}];
       if (si.shard_no < 1 || si.shard_no > si.shard_total || si.shard_total < 1) {
         g.inconsistent = true;
       } else {
@@ -650,8 +654,9 @@ std::vector<ScannedEntry> scan_entries_from_paths(const std::vector<fs::path>& p
   }
 
   for (const auto& [key, g] : split_groups) {
-    const auto& [pdir, stem, shard_total] = key;
+    const auto& [pdir, stem, shard_total, digit_width] = key;
     (void)pdir;
+    (void)digit_width;
     // Reject incomplete or duplicate-shard split GGUF groups (must have exact 1-per-index shards `1..shard_total`!).
     if (g.inconsistent || shard_total < 1 || g.shard1_path.empty()) continue;
     if (static_cast<int>(g.shard_paths.size()) != shard_total ||
@@ -1435,7 +1440,8 @@ DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
     for (const auto& s : siblings) {
       if (s.role != GgufRole::MainModel) continue;
       const bool same = si.is_split
-                            ? (s.is_split && s.base_name == si.base_stem && s.num_shards == si.shard_total)
+                            ? (s.is_split && s.base_name == si.base_stem && s.num_shards == si.shard_total &&
+                               std::find(s.shard_paths.begin(), s.shard_paths.end(), input_path) != s.shard_paths.end())
                             : (!s.is_split && s.path == input_path);
       if (same) {
         b.model_path = s.path;
@@ -2014,34 +2020,40 @@ bool remove_cached_bundle(std::string_view query,
 std::vector<std::string> expand_and_validate_split_selection(
     const std::vector<std::string>& all_repo_files,
     const std::vector<std::string>& initial_selected) {
-  std::set<std::pair<std::string, int>> wanted_groups;
+  auto format_shard_pair = [](int idx, int total, int width) -> std::string {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%0*d-of-%0*d", width, idx, width, total);
+    return std::string(buf);
+  };
+  using SplitKey = std::tuple<std::string, int, int>;  // (base_stem, shard_total, digit_width)
+  std::set<SplitKey> wanted_groups;
   std::set<std::string> result_set(initial_selected.begin(), initial_selected.end());
   for (const auto& fn : initial_selected) {
     const SplitNameInfo si = parse_split_gguf_name(fn);
-    if (si.is_split) wanted_groups.insert({si.base_stem, si.shard_total});
+    if (si.is_split) wanted_groups.insert({si.base_stem, si.shard_total, si.digit_width});
   }
   if (!wanted_groups.empty()) {
-    std::map<std::pair<std::string, int>, std::set<int>> groups;
+    std::map<SplitKey, std::set<int>> groups;
     for (const auto& fn : all_repo_files) {
       const SplitNameInfo si = parse_split_gguf_name(fn);
-      const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+      const SplitKey gk{si.base_stem, si.shard_total, si.digit_width};
       if (!si.is_split || wanted_groups.count(gk) == 0) continue;
       result_set.insert(fn);
       if (!groups[gk].insert(si.shard_no).second) {
-        vx::fail("vx dense pull: split GGUF '{}' has duplicate shard index {:05d}-of-{:05d} in repository",
-                 si.base_stem, si.shard_no, si.shard_total);
+        vx::fail("vx dense pull: split GGUF '{}' has duplicate shard index {} in repository",
+                 si.base_stem, format_shard_pair(si.shard_no, si.shard_total, si.digit_width));
       }
     }
     for (const auto& gk : wanted_groups) {
-      const auto& [stem, shard_total] = gk;
+      const auto& [stem, shard_total, digit_width] = gk;
       const auto it = groups.find(gk);
       if (it == groups.end() || shard_total <= 0) {
         vx::fail("vx dense pull: split GGUF group '{}' ({} shards) has no valid shards", stem, shard_total);
       }
       for (int s = 1; s <= shard_total; ++s) {
         if (it->second.count(s) == 0) {
-          vx::fail("vx dense pull: split GGUF '{}' is incomplete in repository (missing shard {:05d}-of-{:05d})",
-                   stem, s, shard_total);
+          vx::fail("vx dense pull: split GGUF '{}' is incomplete in repository (missing shard {})",
+                   stem, format_shard_pair(s, shard_total, digit_width));
         }
       }
     }
@@ -2472,9 +2484,10 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
           const SplitNameInfo rsi = parse_split_gguf_name(rf.local_name);
           const SplitNameInfo leaf_rsi = parse_split_gguf_name(std::string(remote_leaf_name(rf.local_name)));
           matches_filter =
-              (rsi.is_split && to_lower_ascii(rsi.base_stem) == fstem_low && rsi.shard_total == fsi.shard_total) ||
+              (rsi.is_split && to_lower_ascii(rsi.base_stem) == fstem_low &&
+               rsi.shard_total == fsi.shard_total && rsi.digit_width == fsi.digit_width) ||
               (leaf_rsi.is_split && to_lower_ascii(leaf_rsi.base_stem) == fstem_low &&
-               leaf_rsi.shard_total == fsi.shard_total);
+               leaf_rsi.shard_total == fsi.shard_total && leaf_rsi.digit_width == fsi.digit_width);
         } else {
           matches_filter = (low.find(fl) != std::string::npos);
         }
@@ -2522,14 +2535,14 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
     }
 
     if (!filter_matched_names.empty()) {
-      std::set<std::pair<std::string, int>> matched_groups;
+      std::set<std::tuple<std::string, int, int>> matched_groups;
       for (const auto& fn : filter_matched_names) {
         const SplitNameInfo si = parse_split_gguf_name(fn);
-        if (si.is_split) matched_groups.insert({si.base_stem, si.shard_total});
+        if (si.is_split) matched_groups.insert({si.base_stem, si.shard_total, si.digit_width});
       }
       for (const auto& fn : expanded_names) {
         const SplitNameInfo si = parse_split_gguf_name(fn);
-        if (si.is_split && matched_groups.count({si.base_stem, si.shard_total}) > 0) {
+        if (si.is_split && matched_groups.count({si.base_stem, si.shard_total, si.digit_width}) > 0) {
           filter_matched_names.insert(fn);
         }
       }
@@ -2762,21 +2775,21 @@ PullResult pull_hf_model(std::string_view spec_raw, const PullOptions& opts) {
     // vs downloads so a concurrent pull replacing files while we waited for the lock can NEVER be
     // stamped with stale provenance!
     std::unordered_map<std::string, bool> file_valid;
-    std::set<std::pair<std::string, int>> split_groups_needing_update;
-    std::set<std::pair<std::string, int>> split_groups_missing_sha;
+    std::set<std::tuple<std::string, int, int>> split_groups_needing_update;
+    std::set<std::tuple<std::string, int, int>> split_groups_missing_sha;
     for (const auto& rf : selected) {
       const bool ok = !opts.force_redownload && is_live_file_valid(rf, /*announce=*/true);
       file_valid[rf.local_name] = ok;
       const SplitNameInfo si = parse_split_gguf_name(rf.local_name);
       if (si.is_split) {
-        const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+        const std::tuple<std::string, int, int> gk{si.base_stem, si.shard_total, si.digit_width};
         if (!ok) split_groups_needing_update.insert(gk);
         if (expected_sha_for(rf).empty()) split_groups_missing_sha.insert(gk);
       }
     }
     for (const auto& rf : selected) {
       const SplitNameInfo si = parse_split_gguf_name(rf.local_name);
-      const std::pair<std::string, int> gk{si.base_stem, si.shard_total};
+      const std::tuple<std::string, int, int> gk{si.base_stem, si.shard_total, si.digit_width};
       if (si.is_split && split_groups_needing_update.count(gk) > 0 && split_groups_missing_sha.count(gk) > 0) {
         file_valid[rf.local_name] = false;
       }

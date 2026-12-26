@@ -1569,14 +1569,41 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   }
   const int eff_C = static_cast<int>(dec_sids.size());
   const int max_b_per_slot = std::max(1, total_row_budget / eff_C);
-  const bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
+  bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
+  const int df_block_cap = (run_dflash && dflash_drafter_) ? dflash_drafter_->block_size() : 1;
 
   if (target_.uses_paged_kv()) {
-    int need_new_blks = 0;
-    for (int sid : dec_sids) {
-      const int cur_len = target_.slot_seq_len(sid);
-      const int step_adv = run_dflash ? std::max(1, max_b_per_slot) : 1;
-      need_new_blks += std::max(0, paged_blocks_for_len(cur_len + step_adv) - paged_blocks_for_len(cur_len));
+    auto compute_step_need_blocks = [&](bool with_dflash) -> int {
+      int total_need = 0;
+      for (int sid : dec_sids) {
+        const auto& s = slots_[static_cast<size_t>(sid)];
+        const int cur_len = target_.slot_seq_len(sid);
+        const int rem_gen = s.req.max_new_tokens - s.generated_count;
+        const bool c1_ddtree_elig =
+            (eff_C == 1 && with_dflash && dflash_drafter_ && dflash_drafter_->supports_sparse_proposal() &&
+             s.slot_id == 0 && !s.req.want_logprobs && !req_has_logit_modifiers(s.req.cfg));
+        const PagedDecodeSlotBudget sb{cur_len, max_ctx, rem_gen, s.req.cfg.window_size, c1_ddtree_elig};
+        const int step_adv = compute_paged_decode_step_advance(
+            with_dflash, sb, df_block_cap, engine::kMaxSpecWindow, max_b_per_slot);
+        total_need += compute_paged_decode_new_blocks(cur_len, step_adv, engine::kKvBlockSize);
+      }
+      return total_need;
+    };
+
+    int need_new_blks = compute_step_need_blocks(run_dflash);
+    if (run_dflash && need_new_blks > 0) {
+      const engine::PagedKvStats ps = target_.paged_kv_stats();
+      if (ps.blocks_total > 0) {
+        const int avail = ps.blocks_free + ps.blocks_cached;
+        if (avail < need_new_blks) {
+          const int need_decode1 = compute_step_need_blocks(/*with_dflash=*/false);
+          if (avail >= need_decode1) {
+            // Gracefully step down speculation for this step instead of falsely preempting a healthy request.
+            run_dflash = false;
+            need_new_blks = need_decode1;
+          }
+        }
+      }
     }
     if (!ensure_paged_kv_headroom_or_preempt(need_new_blks, dec_sids)) {
       return true;

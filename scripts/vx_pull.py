@@ -394,7 +394,54 @@ PRESETS: Dict[str, Tuple[str, str]] = {
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-SPLIT_GGUF_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+SPLIT_GGUF_RE = re.compile(r"^(.+)-(\d{4,6})-of-(\d{4,6})\.gguf$", re.IGNORECASE)
+
+
+def parse_split_gguf_path(rel_path: str) -> Optional[Tuple[str, int, int, int]]:
+    """Parse `<stem>-<idx>-of-<total>.gguf` with 4-6 matching digits (matching `src/gguf/gguf.cpp`).
+    Returns `(stem_lower, shard_idx, shard_total, digit_width)` or `None`.
+    """
+    m = SPLIT_GGUF_RE.match(rel_path)
+    if not m:
+        return None
+    idx_s, total_s = m.group(2), m.group(3)
+    if len(idx_s) != len(total_s):
+        return None
+    idx, total = int(idx_s), int(total_s)
+    if total <= 0:
+        return None
+    return (m.group(1).lower(), idx, total, len(idx_s))
+
+
+def validate_split_gguf_groups_complete(entries: List[Dict]) -> None:
+    """Fail-closed check ensuring every selected split GGUF group has exact shards `1..total`."""
+    groups: Dict[Tuple[str, int, int], Set[int]] = {}
+    for entry in entries:
+        sp = parse_split_gguf_path(entry["path"])
+        if not sp:
+            continue
+        stem_low, idx, total, width = sp
+        if idx < 1 or idx > total:
+            raise NonRetryablePullError(
+                f"invalid split GGUF shard index in '{entry['path']}' (shard {idx} of {total})"
+            )
+        gk = (stem_low, total, width)
+        seen = groups.setdefault(gk, set())
+        if idx in seen:
+            raise NonRetryablePullError(
+                f"duplicate split GGUF shard {idx:0{width}d}-of-{total:0{width}d} for '{stem_low}'"
+            )
+        seen.add(idx)
+
+    for (stem_low, total, width), seen in sorted(groups.items()):
+        missing = [s for s in range(1, total + 1) if s not in seen]
+        if missing:
+            sample = ", ".join(f"{s:0{width}d}-of-{total:0{width}d}" for s in missing[:8])
+            if len(missing) > 8:
+                sample += f", ... (+{len(missing) - 8} more)"
+            raise NonRetryablePullError(
+                f"incomplete split GGUF group '{stem_low}' ({total} shards expected, missing: {sample})"
+            )
 MODEL_EXTS = (
     ".gguf",
     ".fitq",
@@ -778,11 +825,12 @@ def filter_selected_files(
 ) -> List[Dict]:
     """Filter files by `--file <glob>` and/or `--quant <tag>` while preserving split shards & companions."""
     if not file_globs and not quant_tag:
+        validate_split_gguf_groups_complete(selected)
         return selected
 
     q_low = quant_tag.lower() if quant_tag else None
     matched_paths: Set[str] = set()
-    matched_split_keys: Set[Tuple[str, int]] = set()
+    matched_split_keys: Set[Tuple[str, int, int]] = set()
 
     for entry in selected:
         rel = entry["path"]
@@ -818,16 +866,16 @@ def filter_selected_files(
 
         if hit:
             matched_paths.add(rel)
-            m = SPLIT_GGUF_RE.match(rel)
-            if m:
-                matched_split_keys.add((m.group(1).lower(), int(m.group(3))))
+            sp = parse_split_gguf_path(rel)
+            if sp:
+                matched_split_keys.add((sp[0], sp[2], sp[3]))
 
     # Expand split GGUF groups completely so multi-part shards are never half-pulled.
     if matched_split_keys:
         for entry in selected:
             rel = entry["path"]
-            m = SPLIT_GGUF_RE.match(rel)
-            if m and (m.group(1).lower(), int(m.group(3))) in matched_split_keys:
+            sp = parse_split_gguf_path(rel)
+            if sp and (sp[0], sp[2], sp[3]) in matched_split_keys:
                 matched_paths.add(rel)
 
     if not matched_paths:
@@ -848,6 +896,7 @@ def filter_selected_files(
         rel = entry["path"]
         if rel in matched_paths or _is_companion_metadata(rel) or (q_low and _is_mmproj_or_vision(rel)):
             out.append(entry)
+    validate_split_gguf_groups_complete(out)
     return out
 
 

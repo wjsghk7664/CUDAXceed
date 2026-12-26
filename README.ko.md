@@ -328,7 +328,7 @@ SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가
 
 | 문서 | 내용 |
 | :--- | :--- |
-| **[docs/RELEASE_NOTES_v1.0.1.ko.md](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 패치 릴리즈 노트: 커뮤니티 GGUF 고속 GEMV, 에이전트 서빙 하드닝, Linux/Windows 4-팩 릴리즈 및 커뮤니티 PR |
+| **[docs/RELEASE_NOTES_v1.0.1.ko.md](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 패치 릴리즈 노트: 단일 올인원 7-아키텍처 Linux CUDA 타볼(`499.99 MiB`), Windows 4-팩 zip, 커뮤니티 GGUF 고속 GEMV, 에이전트 서빙 하드닝 및 커뮤니티 PR 5건 |
 | **[docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | `v1.0.0` GA 릴리즈 노트, 통합 요약, `FITQ 2.0` (`v1.1`) 로드맵, 10개 포크 메이저 버전 맵 |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 12개 실물 리그(13개 마스터 요약 프로필) 멀티-아키텍처 실측 벤치마크 전체 표 및 비교 |
 | **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 2축 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 체계, 10종 포크 프로필, 결정론적 SSOT 내보내기 |

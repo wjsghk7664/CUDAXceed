@@ -328,7 +328,7 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 
 | Document | Contents |
 | :--- | :--- |
-| **[docs/RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` patch release notes: community GGUF fast-GEMVs, agentic server hardening, 4-pack Linux/Windows releases & merged community PRs |
+| **[docs/RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` patch release notes: single all-in-one 7-arch Linux CUDA tarball (`499.99 MiB`), Windows 4-pack zips, community GGUF fast-GEMVs, agentic server hardening & 5 merged community PRs |
 | **[docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | Full `v1.0.0` GA release notes, convergence summary, `FITQ 2.0` (`v1.1`) roadmap, and 10-fork version bump map |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | Complete 12-rig (13 master summary profiles) verified multi-architecture benchmark tables & comparisons |
 | **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | Two-axis `CX_ARCH_PACKS × CX_MODEL_SCOPE` system, all 10 fork profiles, and deterministic SSOT export |

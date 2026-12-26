@@ -19,9 +19,12 @@
 //         for 100% lossless speculative Byte-Trie constrained decoding.
 //   - Multi-family Chat Templates (Muse-Glimmer 1.5 with official `<atem:function_calls>` tools & multi-segment
 //     `to=self`/`to=commentary`/`to=<tool>`/`to=user`, Gemma 4, Gemma 2/3, Qwen ChatML, Llama 3).
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -143,7 +146,8 @@ bool should_use_muse_thinking_auto(const std::vector<ChatMessage>& messages,
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatFormatOptions& opts,
-                                 MuseInitialChannel* out_muse_channel = nullptr);
+                                 MuseInitialChannel* out_muse_channel = nullptr,
+                                 bool* out_gemma4_in_thought = nullptr);
 
 // Convenience overload preserving the 4-argument call signature.
 std::string format_chat_messages(model::Family family,
@@ -422,6 +426,98 @@ struct ModelCatalogInfo {
   bool loaded = false;
 };
 
+// Bounded per-request byte queue decoupling GPU scheduler token callbacks from blocking socket ::send().
+// Producer (GPU worker thread) NEVER blocks on network I/O: push() briefly locks and fails fast
+// (cancelling ONLY this request) if queued bytes exceed `max_queued_bytes` or the client disconnected.
+class BoundedStreamQueue {
+ public:
+  static constexpr size_t kDefaultMaxQueuedBytes = 4u * 1024u * 1024u;
+
+  enum class PopStatus : uint8_t { Chunk = 0, Timeout = 1, Closed = 2, Cancelled = 3 };
+
+  explicit BoundedStreamQueue(size_t max_queued_bytes = kDefaultMaxQueuedBytes)
+      : max_queued_bytes_(max_queued_bytes > 0 ? max_queued_bytes : kDefaultMaxQueuedBytes) {}
+
+  bool push(std::string chunk) {
+    if (chunk.empty()) return !cancelled_.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (closed_ || cancelled_.load(std::memory_order_relaxed)) return false;
+    if (queued_bytes_ + chunk.size() > max_queued_bytes_) {
+      overflowed_.store(true, std::memory_order_release);
+      cancelled_.store(true, std::memory_order_release);
+      cv_.notify_all();
+      return false;
+    }
+    queued_bytes_ += chunk.size();
+    chunks_.push_back(std::move(chunk));
+    cv_.notify_one();
+    return true;
+  }
+
+  void close() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      closed_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void cancel() {
+    cancelled_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      chunks_.clear();
+      queued_bytes_ = 0;
+    }
+    cv_.notify_all();
+  }
+
+  bool is_cancelled() const noexcept { return cancelled_.load(std::memory_order_acquire); }
+  bool overflowed() const noexcept { return overflowed_.load(std::memory_order_acquire); }
+  size_t queued_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return queued_bytes_;
+  }
+
+  PopStatus pop_wait_for(int timeout_ms, std::string& out) {
+    std::unique_lock<std::mutex> lk(mu_);
+    auto pred = [&]() {
+      return !chunks_.empty() || closed_ || cancelled_.load(std::memory_order_acquire);
+    };
+    if (!pred()) {
+      cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, timeout_ms)), pred);
+    }
+    if (cancelled_.load(std::memory_order_acquire)) return PopStatus::Cancelled;
+    if (!chunks_.empty()) {
+      out = std::move(chunks_.front());
+      chunks_.pop_front();
+      queued_bytes_ -= out.size();
+      return PopStatus::Chunk;
+    }
+    if (closed_) return PopStatus::Closed;
+    return PopStatus::Timeout;
+  }
+
+  bool try_pop(std::string& out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cancelled_.load(std::memory_order_acquire) || chunks_.empty()) return false;
+    out = std::move(chunks_.front());
+    chunks_.pop_front();
+    queued_bytes_ -= out.size();
+    return true;
+  }
+
+ private:
+  size_t max_queued_bytes_ = kDefaultMaxQueuedBytes;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string> chunks_;
+  size_t queued_bytes_ = 0;
+  bool closed_ = false;
+  std::atomic<bool> cancelled_{false};
+  std::atomic<bool> overflowed_{false};
+};
+
 #if defined(AXD_HAVE_CUDA)
 
 class ResponseStateStore;
@@ -523,7 +619,7 @@ class OpenAIServer {
   OpenAIServer(const OpenAIServer&) = delete;
   OpenAIServer& operator=(const OpenAIServer&) = delete;
 
-  // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
+    // Early TCP bind so `/health` immediately serves `503 {"status":"loading"}` while weights load.
   bool bind_listening_socket();
   void set_loading_state(bool loading, std::string pending_model = {}, std::string load_error = {});
   // Runs initial startup loading serialized under `swap_mu_` so Router Mode requests never overlap GPU load.
@@ -622,7 +718,8 @@ class OpenAIServer {
                           const PreparedCanonicalPrompt* preprepared = nullptr,
                           const std::function<void(int prompt_tokens, int reused_prefix_tokens)>& on_admit = {},
                           const std::function<bool()>& on_idle_tick = {},
-                          std::string* err_code_out = nullptr);
+                          std::string* err_code_out = nullptr,
+                          BoundedStreamQueue* stream_q = nullptr);
 
   ServerConfig cfg_;
   mutable std::shared_mutex runtime_mu_;

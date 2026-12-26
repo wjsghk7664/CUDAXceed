@@ -31,6 +31,7 @@
 #include "arch/arch_hooks.h"
 #include "arch/execution_tier.h"
 #include "arch/rank_route.h"
+#include "cli/multicall.h"
 #include "core/env_registry.h"
 #include "core/version.h"
 #include "multi/peer_link_policy.h"
@@ -2732,11 +2733,43 @@ int cmd_arch_matrix(const Args& a) {
   return 0;
 }
 
+std::string multicall_applet_name(const char* argv0) {
+  if (!argv0 || !*argv0) return {};
+  std::string_view sv(argv0);
+  const size_t slash = sv.find_last_of("/\\");
+  if (slash != std::string_view::npos) sv = sv.substr(slash + 1);
+  std::string out(sv);
+  for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (out.size() > 4 && out.compare(out.size() - 4, 4, ".exe") == 0) {
+    out.resize(out.size() - 4);
+  }
+  return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
+  const std::string applet = (argc > 0 && argv && argv[0]) ? multicall_applet_name(argv[0]) : std::string();
+  if (applet == "vx-serve") return vx::cli::vx_serve_main(argc, argv);
+  if (applet == "vx-spec") return vx::cli::vx_spec_main(argc, argv);
+  if (applet == "vx-tier") {
+#if defined(VX_HAVE_CUDA)
+    return vx::cli::vx_tier_main(argc, argv);
+#else
+    std::fprintf(stderr, "vx-tier: requires a CUDA build (-DVX_CUDA=ON)\n");
+    return 1;
+#endif
+  }
+  if (applet == "vx-prefill") {
+#if defined(VX_HAVE_CUDA)
+    return vx::cli::vx_pf_main(argc, argv);
+#else
+    std::fprintf(stderr, "vx-prefill: requires a CUDA build (-DVX_CUDA=ON)\n");
+    return 1;
+#endif
+  }
   if (argc < 2) {
     usage();
     return 1;
@@ -2968,9 +3001,45 @@ int main(int argc, char** argv) {
       } else if (key == "max-context") {
         dense_args.push_back("--ctx");
         dense_args.push_back(val);
-      } else if (key == "kv") {
+      } else if (key == "kv" || key == "kv-mode") {
+        std::string lo;
+        lo.reserve(val.size());
+        for (unsigned char ch : val) {
+          if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            lo.push_back(static_cast<char>(std::tolower(ch)));
+          }
+        }
+        std::string norm_kv;
+        if (vx::kv_mode_is_auto(val)) {
+          norm_kv = "auto";
+        } else if (lo == "fp8" || lo == "nvfp4-raw" || lo == "nvfp4_raw" ||
+                   lo == "nvfp4-fwht" || lo == "nvfp4_fwht") {
+          norm_kv = lo;
+        } else if (const auto parsed = vx::parse_kv_mode(val); parsed.has_value()) {
+          switch (*parsed) {
+            case vx::KvMode::F16:
+              norm_kv = "f16";
+              break;
+            case vx::KvMode::Int8:
+            case vx::KvMode::K16V8:
+              norm_kv = "i8";
+              break;
+            case vx::KvMode::Q4:
+            case vx::KvMode::K8V4:
+              norm_kv = "q4";
+              break;
+            case vx::KvMode::F32:
+            case vx::KvMode::K32V16:
+              // Unified-only KV modes: stay on Unified path so behavior never regresses.
+              break;
+          }
+        }
+        if (norm_kv.empty()) {
+          can_delegate = false;
+          break;
+        }
         dense_args.push_back("--kv-mode");
-        dense_args.push_back(val);
+        dense_args.push_back(norm_kv);
       } else if (key == "stages") {
         if (val != "auto" && val != "AUTO") {
           dense_args.push_back("--devices");

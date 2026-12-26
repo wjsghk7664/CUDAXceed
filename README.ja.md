@@ -328,7 +328,7 @@ SHA-256 検証済み・投機ドラフター同梱の厳選チェックポイン
 
 | ドキュメント | 内容 |
 | :--- | :--- |
-| **[docs/RELEASE_NOTES_v1.0.1.ja.md](docs/RELEASE_NOTES_v1.0.1.ja.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** | `v1.0.1` パッチリリースノート：コミュニティ GGUF 高速 GEMV、エージェントサービング強化、Linux/Windows 4 パック配布・コミュニティ PR |
+| **[docs/RELEASE_NOTES_v1.0.1.ja.md](docs/RELEASE_NOTES_v1.0.1.ja.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** | `v1.0.1` パッチリリースノート：単一オールインワン 7-SM Linux CUDA tarball（`499.99 MiB`）、Windows 4 パック zip、コミュニティ GGUF 高速 GEMV、エージェントサービング強化・コミュニティ PR 5 件 |
 | **[docs/RELEASE_NOTES_v1.0.0.ja.md](docs/RELEASE_NOTES_v1.0.0.ja.md)** · **[English](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** | `v1.0.0` GA フルリリースノート、収束サマリー、`FITQ 2.0`（`v1.1`）ロードマップ、10 フォークメジャー更新マップ |
 | **[docs/BENCHMARKS.ja.md](docs/BENCHMARKS.ja.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** | 全 12 リグ（13 マスターサマリープロファイル）検証済みマルチアーキテクチャ実測表・比較 |
 | **[docs/ARCH_FORK_GUIDE.ja.md](docs/ARCH_FORK_GUIDE.ja.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** | 2 軸 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 構成、全 10 フォークプロファイル、決定論的 SSOT エクスポート |

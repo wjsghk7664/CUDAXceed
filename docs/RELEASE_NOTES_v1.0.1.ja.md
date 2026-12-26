@@ -1,38 +1,40 @@
-# CUDAXceed v1.0.1 リリースノート — コミュニティ GGUF カーネル、エージェントサービング強化・4 パック事前ビルド配布
+# CUDAXceed v1.0.1 リリースノート — オールインワン 7 アーキテクチャ Linux CUDA 配布版、コミュニティ GGUF カーネル & エージェントサービング強化
 
 <p align="center">
   <a href="RELEASE_NOTES_v1.0.1.md">English</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ko.md">한국어</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
 </p>
 
-**CUDAXceed v1.0.1** は、`CUDAXceed` および全 **10 特化派生リポジトリ**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed`、および軽量 `*-Dense` フォーク 5 種）全体で足並みをそろえた初のエコシステムパッチリリースです。`v1.0.0` を基盤として、コミュニティ GGUF 量子化向けベクトル化高速 GEMV カーネル（全 6 アーキテクチャで `0 B` スピル）、本番コーディングエージェントおよび HTTP サーバー堅牢化、Linux・Windows 4 パック（各 `<2 GiB`）事前ビルド配布パイプライン、Windows UTF-8 / WDDM TDR / ホスト RAM 安全機構、そしてマージ済みコミュニティ PR 4 件を収録しています。
+**CUDAXceed v1.0.1** は、`CUDAXceed` および全 **10 特化派生リポジトリ**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed`、および軽量 `*-Dense` フォーク 5 種）全体で足並みをそろえた初のエコシステムパッチリリースです。`v1.0.0` を基盤として、マルチコール `vx` + fatbin 圧縮による単一オールインワン 7 アーキテクチャ Linux CUDA 12.9 tarball（`499.99 MiB << 2 GiB`）、コミュニティ GGUF 量子化向けベクトル化高速 GEMV カーネル（全 6 アーキテクチャで `0 B` スピル）、本番コーディングエージェントおよび HTTP サーバー堅牢化、Windows UTF-8 / WDDM TDR / ホスト RAM 安全機構、そして 4 名のコントリビュータによるマージ済みコミュニティ PR 5 件を収録しています。
 
 ---
 
 ## 1. リリースハイライト
 
-### 1.1 サーバー・コーディングエージェント・WebUI の堅牢化
+### 1.1 単一オールインワン 7 アーキテクチャ Linux CUDA tarball（`499.99 MiB << 2 GiB`）& リリース DX
 
-- **マルチプロトコル・エージェント API 強化**：MoE（`src/serve/{openai,anthropic,http_server,cli,chat_template,gpu_backend,webui_html}.*`）および Dense（`src/dense/server/{openai_server,protocol_adapters,webui_html}.*`）双方のサーバーで OpenAI `/v1/chat/completions`・`/v1/responses`、Anthropic `/v1/messages`、Ollama `/api/chat`・`/api/generate` 互換性を強化し、コンテキスト長超過時に構造化された `context_length_exceeded` エラーコードを返却します。
-- **厳格な Qwen4 Jinja `reasoning_effort` 正規化（`src/serve/openai.cpp`）**：テンプレートが `'off'` を要求する場合に `"none" -> "off"` へ自動変換し、`'medium'` 分岐を持たない厳格テンプレートでは `"medium" -> "high"` へ正規化、さらに `reasoning_effort` と明示的な `enable_thinking` の競合を解消して Jinja `Conflicting thinking settings` 例外を防止します。
-- **非ループバック Fail-Closed バインド・認証ガード（`src/serve/{cli,http_server}.cpp`、`src/dense/cli/axd_main.cpp`）**：`--host 0.0.0.0` などの非ループバック公開時は既定で `--api-key <key>` または `VX_API_KEY` を必須とし、隔離されたローカルコンテナ向けに明示的な `--allow-unauthenticated` オプションを用意しました。クライアント検出用の軽量 `GET`/`HEAD` `/api/version` プローブは引き続き利用可能です。
-- **正常シャットダウン・UTF-8 安全切り詰め・スケジューラ安定性**：アクティブな HTTP Keep-Alive ソケットが存在しても `SIGINT`/`SIGTERM` で正常終了（`rc=0`）するよう修正し、トークン上限到達時の UTF-8 途中切断による `U+FFFD` 出力を排除（`0 \ufffd`）、WebUI と `src/dense/spec/batch_scheduler.{h,cpp}` も堅牢化しました（`tests/serve_protocol_fixture.cpp`：**`3,235` 件の検証**）。
+- **マルチコール `vx` バイナリ + 相対シンボリックリンク（Unix 既定 `VX_MULTICALL=ON`、`src/cli/multicall.h`、`vx_main.cpp`、`vx_{serve,spec,tier,pf}_main.cpp`、`CMakeLists.txt`）**：`vx-serve`、`vx-spec`、`vx-tier`、`vx-prefill` を `argv[0]` のベース名でディスパッチする単一 `bin/vx`（7 SM 収録 `545.55 MiB`）へ統合し、4 つの姉妹コマンドを 2 バイトの相対シンボリックリンク `-> vx` として配置することで 5× CUDA fatbin 重複を排除しました。Windows は独立 `.exe` ターゲット（`VX_MULTICALL=OFF`）を維持しつつ MSVC `/W4 /WX` 下でマルチコールディスパッチ（`VX_MULTICALL_EMBED=1`）をコンパイル検証し、軽量 `CX_MODEL_SCOPE=dense` フォークへの影響はありません。
+- **CUDA Fatbin 圧縮（`VX_CUDA_FATBIN_COMPRESS=ON`）**：`CMakeLists.txt` および Dense フォーク用 CMake テンプレート（`scripts/export_fork.py`）で CUDA `>= 12.9` 向けに `--compress-mode=size`（旧 CUDA 向けに `-Xfatbin=-compress-all`）を有効化し、単一 7 アーキテクチャ Linux tarball を **`499.99 MiB`**（`524,275,482` B）、Windows `sm_86` `vx.exe` を **`101.03 MiB`** へ軽量化しました。
+- **オールインワン 7 アーキテクチャ Linux パッケージング & 4 シャード並列 CI（`.github/workflows/release.yml`、`scripts/ci_cuda_shard.py`、`scripts/install.sh`）**：
+  - Linux 4 パック分割を単一のオールインワン 7 アーキテクチャ tarball **`cudaxceed-<tag>-linux-x86_64-cuda12.9.tar.gz`**（`sm_70, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a`、`glibc <= 2.35`、静的 `libstdc++`）へ一本化し、世代混在の異種マルチ GPU 構成（例：`V100 + RTX 3090`、`RTX 3090 + RTX 5090`、`RTX 4090 + RTX 5090`）をそのまま動作可能にしました。
+  - 決定論的 4 シャード `.cu.o` 並列コンパイル（`scripts/ci_cuda_shard.py`、実機検証で CUDA 再ビルド `0` 回）を単一のリンク／CTest／パッケージングジョブへ集約し、4-vCPU GitHub Actions ランナーで 360 分上限内に余裕をもって完了します。
+  - Windows CI は 4 パック + ホスト `.zip` マトリクス（`--compress-mode=size` 適用、各 `<2 GiB`）および更新済み `scripts/package_windows_release.ps1` を維持します。
+  - `scripts/install.sh` を `readlink` + `ln -snf` による相対シンボリックリンク保持へ更新し、全 11 リポジトリのすべての `grep` 呼び出しに `--` ガードを追加しました。
+- **一元バージョン・`vx pull`・バンドル自動検出・CLI 統一**：
+  - `src/core/version.h`（`VX_VERSION_STR = "1.0.1"`、`print_version_banner`）を導入し、`CMakeLists.txt`、`scripts/export_fork.py`、全 10 件の `fork/profiles/*.cmake` を `1.0.1` へ更新しました。
+  - `scripts/vx_pull.py`、`scripts/install.ps1`、`Dockerfile`、`src/dense/cli/bundle_hub.cpp` で桁幅一致の 4/5/6 桁分割 GGUF 正規表現と fail-closed `1..N` 完全性検証を統一。バンドル自動検出（`src/serve/bundle_discovery.cpp`）、`--config` マージ前の CLI エイリアス正規化（`src/serve/cli.cpp`）、Dense 委譲前の `--kv` / `--kv-mode`（`int4`、`i4`、`kv_fp16`、`kv_int8`、`kv_q4`、`f32`、`k32`）正規化（`src/cli/vx_main.cpp`、`src/dense/cli/axd_main.cpp`）、および全 4 Dense CLI コマンド（`run`、`serve`、`chat`、`bench-serve`）で GGUF オープン前に `is_dflash_safetensors_dir()` を判定する共通 `prepare_cli_drafter()` / `init_dflash_drafter_or_fallback()` を実装しました。
+  - 4 言語 147 チェックポイント `karwin7664/*` Hugging Face カタログ & `scripts/sync_hf_catalog.py`（`a6e40e4`）、および単一オフロード V100 での `Mistral 5` 長文プリフィル・デコード高速化（`34196a9`）を収録しました。
 
-### 1.2 CLI・`vx pull`・自動検出・4 パック事前ビルド配布 DX
+### 1.2 サーバー・コーディングエージェント・WebUI の堅牢化
 
-- **一元バージョン定義と診断バナー（`src/core/version.h`）**：`VX_VERSION_STR = "1.0.1"`（`print_version_banner`）を `CMakeLists.txt`、`scripts/export_fork.py`、全 10 件の `fork/profiles/*.cmake` へ統一しました。
-- **Linux & Windows 4 パック事前ビルドワークフロー（各 `<2 GiB`）**：`.github/workflows/release.yml`（全 10 フォークへ自動出力）を拡張し、Linux（`glibc <= 2.35`、静的 `libstdc++`）および Windows x64（`MSVC /WX`）双方で CUDA 12.9 アーキテクチャパック 4 種（`sm_70..75`、`sm_80..86`、`sm_89..90a`、`sm_120a`）とホスト専用アーカイブをビルド・検証します。各アーカイブ `<2 GiB` 上限チェックおよび統合 `SHA256SUMS.txt` 生成に加え、`scripts/package_windows_release.ps1` も更新しました。
-- **インストーラ・`vx pull`・バンドル自動検出・CLI 統一**：`scripts/vx_pull.py`、`scripts/install.sh`、`scripts/install.ps1`、`Dockerfile` を刷新し、バンドル／ドラフター自動検出（`src/serve/bundle_discovery.cpp`、`src/dense/cli/bundle_hub.cpp`）および Dense/MoE CLI フラグの一貫性（`--kv-mode` の `--kv` エイリアス、`--stages`、`--exact-fp32`、`--allow-unauthenticated` — `src/cli/{vx_main,vx_dense_only_main}.cpp`、`src/dense/cli/axd_main.cpp`、`src/dense/plan/dense_planner.{h,cpp}`、`src/spec/tree.{h,cpp}`、`src/mistral5/mistral5_backend.cpp`）を整備しました。
-- **4 言語 147 モデルカタログ & 単一 V100 オフロード高速化**：147 件の `karwin7664/*` Hugging Face チェックポイント 4 言語カタログと `scripts/sync_hf_catalog.py` 双方向同期（`a6e40e4`）、および単一オフロード V100 での `Mistral 5` 長文プリフィル・デコード高速化（`34196a9`）を収録しました。
+- **マルチプロトコル・エージェント API & ノンブロッキング SSE キュー**：MoE（`src/serve/`）および Dense（`src/dense/server/`）双方で OpenAI `/v1/chat/completions`・`/v1/responses`、Anthropic `/v1/messages`、Ollama `/api/chat`・`/api/generate` を強化し、構造化された `context_length_exceeded` エラーコードを返却します。Dense の全 5 SSE 経路をリクエスト別 `BoundedStreamQueue`（`src/dense/server/openai_server.{h,cpp}`、HTTP ワーカーが復元済み `kSendTimeoutMs = 30000` で `::send()` を実行）へ分離して停滞クライアントによる GPU スケジューラスレッド阻害を解消し、`src/serve/{sched.{h,cpp},openai.cpp}` でスケジューラスレッドからミューテックス保護 `SchedStats` へ `kv_total_pages`/`kv_free_pages` を公開してロック安全な `Api::health()` を実現しました。
+- **厳格な Qwen4 Jinja `reasoning_effort` & Gemma 4 `continue_final` 修正**：厳格な Qwen4 Jinja テンプレート向けに `"none" -> "off"`・`"medium" -> "high"` 正規化と `enable_thinking` 競合解消を自動化し（`src/serve/openai.cpp`）、Gemma 4 の `continue_final == true`（`src/dense/server/openai_server.{h,cpp}`）で `Gemma4OutputStreamParser` が `reasoning_content` へ誤分類せず本文状態で開始するよう修正しました。
+- **Fail-Closed 認証・正常シャットダウン・UTF-8 切り詰め・バッチスケジューラ**：非ループバックバインド（`--host 0.0.0.0`）は既定で `--api-key <key>` または `VX_API_KEY` を必須化（隔離ローカルコンテナ向け `--allow-unauthenticated` 明示オプション；`GET`/`HEAD` `/api/version` は引き続き開放）。アクティブな HTTP Keep-Alive ソケット維持下での正常 `SIGINT`/`SIGTERM` 終了（`rc=0`）、トークン上限での UTF-8 切断による `U+FFFD` 排除（`0 \ufffd`）、KV プール上限付近での誤った `503 kv_pool_exhausted` を防ぐ `src/dense/spec/batch_scheduler.{h,cpp}` のスロット別 DFlash `step_adv` クランプを実装し、`tests/serve_protocol_fixture.cpp` を **`3,262` 件の検証**へ拡充しました。
 
 ### 1.3 コミュニティ GGUF カーネル・ローダー・Windows・マルチ GPU 安定性
 
-- **コミュニティ GGUF ベクトル化高速 GEMV カーネル（全 6 アーキテクチャ `0 B` スピル）**：`Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`IQ4_XS`、`IQ4_NL`、`Q4_0` 向けベクトル化高速 GEMV カーネル（`src/dense/kern/gpu_ggml_dequant_sm86.cuh`、`src/arch/blackwell/gpu_ggml_dequant_sm120.cuh`）を追加し、`sm_70/75/80/86/89/120a` 全 6 アーキテクチャで `0 B` スピルを達成、**`196/196` Fast-GEMV スイープ**および **`30/30` Suite 7a**（`src/dense/cli/axd_kcheck.cu`）を合格しました。
-- **GGUF ローダー・Gemma 3 SWA・コミュニティドラフター／SafeTensors 読み込み**：Gemma 3 のスカラー `attention.sliding_window_pattern` 周期対応（`src/dense/model/dense_model.cpp`）、マルチシャード GGUF ファイル名解決と欠損シャード診断強化（`src/gguf/gguf.cpp`）、およびコミュニティ DFlash GGUF・生 Hugging Face SafeTensors ディレクトリ読み込み（`src/dense/spec/dflash_drafter.{h,cu}`、`src/dense/cli/axd_main.cpp`）を拡張しました。
-- **マルチ GPU `TP` / `PP` および異種 BAR1 P2P 安全性**：TP 非適合構成を判定してパイプライン並列（`PP`）へ自動フォールバックする `can_use_gguf_tp()`（`src/dense/engine/tp2_engine.cu`）を追加し、`src/multi/multi_engine.cpp` 全体で `vx::multi::probe_live_pair_link()` による異種 BAR1 P2P 安全検証を徹底しました。
-- **Windows UTF-8・WDDM TDR・ホスト RAM 事前チェック保護**：
-  - UTF-8 安全ファイル I/O（`src/platform/{platform.h,platform_common.cpp,platform_windows.cpp}` の `vx::platform::fopen_utf8`、Windows 上では `_wfopen_s` を使用）、VT100 Unicode コンソール対応、および Windows `VirtualUnlock` ワーキングセットキャッシュ解放を追加しました。
-  - Windows 2 秒 TDR 制限内での安定動作のため、`src/dense/engine/hybrid_engine.cu` の大規模プリフィルチャンク（`M >= 512`）実行中に 8 層ごとに WDDM コマンドキューフラッシュ（`cudaStreamQuery`）を実行します。
-  - `DeepSeek-V4.1`（`src/ds41/ds41_engram.cpp`）、`Hy4.1-flash`（`src/hy4/hy4_engram.cpp`）、および Dense プランナー（`src/dense/plan/dense_planner.cpp` の `enforce_host_ram_preflight`）で統合 `vx::platform::ram_probe()` ホスト RAM 事前チェックを有効化しました。
+- **コミュニティ GGUF ベクトル化高速 GEMV カーネル（全 6 アーキテクチャ `0 B` スピル）**：`Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`IQ4_XS`、`IQ4_NL`、`Q4_0` 向けベクトル化高速 GEMV カーネル（`src/dense/kern/gpu_ggml_dequant_sm86.cuh`、`src/arch/blackwell/gpu_ggml_dequant_sm120.cuh`）を追加し、`sm_70/75/80/86/89/120a` 全 6 アーキテクチャで `0 B` スピルを達成、**`196/196` Fast-GEMV スイープ**および **`30/30` Suite 7a**（`src/dense/cli/axd_kcheck.cu`）に合格しました。
+- **GGUF ローダー・Gemma 3 SWA・マルチ GPU `TP`/`PP` 安全性**：Gemma 3 スカラー `attention.sliding_window_pattern` 周期対応（`src/dense/model/dense_model.cpp`）、マルチシャード GGUF 解決・欠損診断強化（`src/gguf/gguf.cpp`）、自動 `PP` フォールバック付き `can_use_gguf_tp()`（`src/dense/engine/tp2_engine.cu`）、および `src/multi/multi_engine.cpp` 全体での `vx::multi::probe_live_pair_link()` 異種 BAR1 P2P 安全検証を適用しました。
+- **Windows UTF-8・WDDM TDR・ホスト RAM 事前チェック保護**：`vx::platform::fopen_utf8`（`src/platform/{platform.h,platform_common.cpp,platform_windows.cpp}`、Windows 上は `_wfopen_s`）、VT100 Unicode コンソール + `VirtualUnlock` キャッシュ解放、Windows 2 秒 TDR 対策の WDDM キューフラッシュ（`src/dense/engine/hybrid_engine.cu` にて `M >= 512` 時に 8 層ごと `cudaStreamQuery`）、および `DeepSeek-V4.1`（`src/ds41/ds41_engram.cpp`）・`Hy4.1-flash`（`src/hy4/hy4_engram.cpp`）・Dense プランナー（`enforce_host_ram_preflight`）での統一 `vx::platform::ram_probe()` ホスト RAM 事前チェックを実装しました。
 
 ### 1.4 次期 `v1.1` 量子化ロードマップ
 
@@ -43,29 +45,30 @@
 
 ## 2. 統合されたコミュニティ Pull Request
 
-`CUDAXceed v1.0.1` および全 10 フォークへ統合されたコミュニティコントリビュータの皆様に感謝いたします：
+`CUDAXceed v1.0.1` および全 10 フォークへ統合された 5 件の PR を提供してくださった 4 名のコミュニティコントリビュータの皆様に感謝いたします：
 
 - **`@bsc00111130-droid`**（**`CUDAXceed#13`**、マージ `8f21922` / コミット `a08f9c2`）：`src/kern/registry.{h,cpp}` にて FITQ/VTQ exact S1 リファレンスフォールバックが特化 `dense2`/`hc3` カーネルを覆い隠す問題を修正し、`tests/plan_fixture.cpp` に **`77` 件のカーネル選択不変条件**を追加しました。
 - **`@ALLOC20`**（**`VoltaXceed-Dense#13`**、マージ `e440905b`、`VoltaXceed-Dense#12` を解決）：`sm_70` TP=2 DFlash-2 起動クラッシュを修正し（rank-0 にフル LM ヘッド + DFlash-2、rank-1 に `VisionEncoder` を配置して VRAM 均衡化）、`sm_70` Tensor-Core GQA `k_flash_spec_m8n8k4_d128_sm70`（`168` レジスタ、`0 B` スピル）、`k_flash_prefill_m8n8k4_d128_sm70` のページング KV 対応、128-bit P2P AllReduce（`k_tpn_cta_torq_fused_norm_rot128`、`sm_70`/`sm_86`/`sm_120a` 全域 `0 B` スピル）、およびハイブリッドホストプリフィルを追加しました。
-- **`@SINANJJ-tech`**（**`CUDAXceed#12`**、マージ `d5f5515`）：GitHub Release アセット上限に適合させるため事前ビルド CUDA リリース tarball を 4 アーキテクチャパック（各 `<2 GiB`）へ分割し、`v1.0.1` では Linux・Windows 両環境へ拡張しました。
+- **`@SINANJJ-tech`**（**`CUDAXceed#12`**、マージ `d5f5515`）：GitHub Release の `<2 GiB` アセット制限に適合する 4 アーキテクチャパック分割を先駆けて実装（Windows `.zip` マトリクスに継承され、Linux 側では `v1.0.1` にて `499.99 MiB` の単一オールインワン 7 アーキテクチャマルチコール tarball へさらに集約）。
 - **`@USSUERNAME`**（**`CUDAXceed#10`** マージ `b357f1b` / `65e5faf` & **`CUDAXceed#11`** マージ `29f0705` / `e2fc31a`）：初期ベクトル化 `Q4_K` 高速 GEMV 経路とコミュニティ DFlash GGUF 互換性、およびトークン上限境界での不完全 UTF-8 バイト切断による `U+FFFD` 出力の解消に貢献しました。
 
 ---
 
 ## 3. デュアルプラットフォーム実測検証マトリクス
 
-以下の数値はすべて `v1.0.1` タグ付け前に実機ハードウェアで直接計測した一次検証結果です（推定値なし）：
+以下の数値はすべて実機ハードウェアで直接計測した一次検証結果です（推定値なし）：
 
 | 検証項目 | プラットフォーム・ハードウェア・条件 | 検証結果 |
 | :--- | :--- | :--- |
-| **Linux 6 アーキテクチャ CUDA 12.9 ビルド & CTest** | GCC 13.3 + CUDA 12.9（`70;75;80;86;89;120a`、`-DVX_WERROR=ON`） | **247/247 ターゲット**、エラー `0`、警告 `0`、**30/30 CTest**（サービングプロトコル `3,235` 件、S1 選択不変条件 `77` 件） |
-| **実機 V100 カーネル自己診断** | Tesla V100（`sm_70`）、Linux CUDA 12.9 | `vx gpu-kcheck --synthetic` **`0 failure(s)`** · `vx dense kcheck` **`0 failure(s)`**（`30/30` Suite 7a + `196/196` Fast-GEMV + ネイティブ FITQ 1.0 + Volta `m8n8k4`） |
+| **Linux ホスト単体ビルド & CTest** | GCC 13.3、`-DVX_CUDA=OFF -DVX_WERROR=ON`、`-static-libstdc++ -static-libgcc` | **157/157 ターゲット**、警告/エラー `0`、**31/31 CTest PASS**（`vx-multicall-links`、`vx-mtp-fetch-offline`、`vx-pull-offline`、サービングプロトコル `3,262` 件） |
+| **Linux 7 アーキテクチャ統合 CUDA 12.9 ビルド & パッケージング** | GCC 13.3 + CUDA 12.9（`70;75;80;86;89;90a;120a`、`-DVX_WERROR=ON`、`--compress-mode=size`、`VX_MULTICALL=ON`） | **242/242 ターゲット**、警告/エラー `0`、**31/31 CTest PASS**、`ptxas -v` **`0 B` スピル**（`k_flash_spec_m8n8k4_d128_sm70` & `k_tpn_cta_torq_fused_norm_rot128`）、`bin/vx` = **`545.55 MiB`**（`572,047,312` B）+ 相対シンボリックリンク 4 個 `-> vx`、`cuobjdump` 全 7 SM 確認、`ldd` `0 libstdc++.so`、tarball **`499.99 MiB`**（`524,275,482` B `<< 2 GiB`）、`install.sh` シンボリックリンク導入 PASS |
+| **実機 V100 カーネル自己診断** | Tesla V100（`sm_70`）、Linux 7 アーキテクチャ CUDA 12.9 バイナリ | `vx gpu-kcheck --synthetic` **`0 failure(s)`** · `vx dense kcheck` **`0 failure(s)`**（`30/30` Suite 7a + `196/196` Fast-GEMV + ネイティブ FITQ 1.0 + Volta `m8n8k4`） |
 | **実機デュアル V100 TP=2（`Qwen3-8B`）** | 2× Tesla V100-SXM2-16GB（`sm_70`）、`Qwen3-8B-Q8_0.gguf`、`T=0.0` ロスレス | PCIe `PIX`：**`78.31 tok/s`** · NVLink `NV2`：**`114.24 tok/s`**（ビット完全一致、厳密ロスレス） |
 | **実機デュアル V100 TP=2 + DFlash-2 + Vision-27L** | 2× Tesla V100-SXM2-16GB（`sm_70`）、NVLink `NV2`、`gemma4-31b-win16g-dflash.gguf`、`T=0.0` ロスレス | **`64.47 tok/s`**（`E[τ]=2.14`、ロスレス；`VisionEncoder` rank-1 配置、`free_after=5916.8 MiB`） |
 | **実機 V100 MoE & Dense HTTP/SSE ソーク** | Tesla V100（`sm_70`）、`VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw` & Dense サーバー | `reasoning_effort="none"`・`"medium"` HTTP `200`、正常 `SIGINT` 終了（`rc=0`）、Dense HTTP/SSE ソーク **`11/11` PASS** |
-| **Windows MSVC + CUDA 12.9 ビルド & CTest** | MSVC 19.44 `/W4 /WX` + CUDA 12.9（`sm_86`、RTX 3060 12 GB WDDM） | **236/236 ターゲット**、エラー `0`、MSVC 警告 `0`、**30/30 CTest** |
+| **Windows MSVC + CUDA 12.9 ビルド & CTest** | MSVC 19.44 `/W4 /WX` + CUDA 12.9（`sm_86`、`--compress-mode=size`、RTX 3060 12 GB WDDM） | **242/242 ステップ**、エラー `0`、MSVC 警告 `0`、圧縮 `vx.exe` = **`101.03 MiB`**、**30/30 CTest PASS**（サービングプロトコル `3,262` 件、`axd-host-tests` `0` 失敗、`vx-pull-offline` PASS）、単体実行 + Windows マルチコール `argv[0]` ディスパッチ PASS |
 | **実機 Windows RTX 3060 機能検証** | Windows 11、RTX 3060 12 GB（`sm_86` WDDM） | `vx dense kcheck` **`0 failure(s)`**（`30/30` Suite 7a + `196/196` Fast-GEMV）、`vx gpu-kcheck --synthetic` **`0 failure(s)`**、韓国語 UTF-8 パス `fopen_utf8` **PASS**（`0 \ufffd`）、非ループバック fail-closed **PASS**、PowerShell AST **`0` エラー** |
-| **リリース前 PR レビューゲート** | Codex PR レビューゲート v2.1（`gpt-6.3-astra`） | 凍結済み `v1.0.1` diff に対するタグ前最終マージゲートとして実施予定 |
+| **リリース前 PR レビューゲート** | Codex PR レビューゲート v2.1（`gpt-6.3-astra`） | Round 1（`max`, `-s read-only`）完了（検証済み P1 **9/9** 件クローズ）；Round 2（`resume`）をフォーク同期直後にタグ前最終マージゲートとして実施予定 |
 
 ---
 
@@ -75,13 +78,13 @@
 
 | リポジトリ | スコープ | 対象 SM（`CX_ARCH_PACKS`） | バイナリ / エイリアス | バージョン更新 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`VoltaXceed`** | MoE + Dense | `sm_70`（`volta;portable`） | `vx`（+ スイート） | `v1.0.0` → **`v1.0.1`** |
+| **`VoltaXceed`** | MoE + Dense | `sm_70`（`volta;portable`） | `vx`（+ シンボリックリンク/スイート） | `v1.0.0` → **`v1.0.1`** |
 | **`VoltaXceed-Dense`** | 軽量 Dense/VLM | `sm_70`（`volta;portable`） | `vxd` + `vx` | `v1.0.0` → **`v1.0.1`** |
-| **`TuringXceed`** | MoE + Dense | `sm_75`（`turing;portable`） | `vx`（+ スイート） | `v1.0.0` → **`v1.0.1`** |
+| **`TuringXceed`** | MoE + Dense | `sm_75`（`turing;portable`） | `vx`（+ シンボリックリンク/スイート） | `v1.0.0` → **`v1.0.1`** |
 | **`TuringXceed-Dense`** | 軽量 Dense/VLM | `sm_75`（`turing;portable`） | `txd` + `vx` | `v1.0.0` → **`v1.0.1`** |
-| **`AmpereXceed`** | MoE + Dense | `sm_80;sm_86`（`ampere;portable`） | `vx`（+ スイート） | `v1.0.0` → **`v1.0.1`** |
+| **`AmpereXceed`** | MoE + Dense | `sm_80;sm_86`（`ampere;portable`） | `vx`（+ シンボリックリンク/スイート） | `v1.0.0` → **`v1.0.1`** |
 | **`AmpereXceed-Dense`** | 軽量 Dense/VLM | `sm_86;sm_80`（`ampere;portable`） | `axd` + `vx` | `v1.0.0` → **`v1.0.1`** |
-| **`AdaXceed`** | MoE + Dense | `sm_89`（`ada;ampere;portable`） | `vx`（+ スイート） | `v1.0.0` → **`v1.0.1`** |
+| **`AdaXceed`** | MoE + Dense | `sm_89`（`ada;ampere;portable`） | `vx`（+ シンボリックリンク/スイート） | `v1.0.0` → **`v1.0.1`** |
 | **`AdaXceed-Dense`** | 軽量 Dense/VLM | `sm_89`（`ada;ampere;portable`） | `adx` + `vx` | `v1.0.0` → **`v1.0.1`** |
-| **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a`（`blackwell;ampere;portable`） | `vx`（+ スイート） | `v1.0.0` → **`v1.0.1`** |
+| **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a`（`blackwell;ampere;portable`） | `vx`（+ シンボリックリンク/スイート） | `v1.0.0` → **`v1.0.1`** |
 | **`BlackwellXceed-Dense`** | 軽量 Dense/VLM | `sm_120a/121a`（`blackwell;ampere;portable`） | `bxd` + `vx` | `v1.0.0` → **`v1.0.1`** |

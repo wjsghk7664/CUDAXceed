@@ -13,6 +13,7 @@
 //   - Immediate client disconnect cancellation (checked while queued, before every prefill chunk, and every decode step).
 //   - Exact GPU-side `logprobs` / `top_logprobs` (`0..20`), Grammar-Guided JSON Schema per slot, and serialized
 //     `POST /v1/embeddings` execution with live `/slots` & `/metrics` telemetry snapshots.
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -27,6 +28,50 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace axd::spec {
+
+// Pure host-testable per-slot KV advance & block-demand calculators for `step_batched_decode()`.
+// Guarantees paged-KV headroom checks never overestimate speculative block demand by raw
+// `total_row_budget / eff_C` (e.g. 256 rows = 16 blocks for a single slot with `max_tokens=8`).
+struct PagedDecodeSlotBudget {
+  int cur_len = 0;
+  int max_ctx = 0;
+  int rem_gen = 1;
+  int req_window_size = 1;
+  bool c1_ddtree_eligible = false;
+};
+
+inline int compute_paged_decode_step_advance(bool run_dflash,
+                                             const PagedDecodeSlotBudget& sb,
+                                             int df_block_cap,
+                                             int max_spec_window,
+                                             int max_b_per_slot) noexcept {
+  if (!run_dflash) return 1;
+  const int gen_cap = std::max(1, sb.c1_ddtree_eligible ? (sb.rem_gen + 1) : sb.rem_gen);
+  const int rem_ctx = sb.max_ctx - sb.cur_len - 1;
+  const int ctx_cap = std::max(1, rem_ctx);
+  const int win_cap = std::max(1, sb.req_window_size);
+  const int spec_cap = std::max(1, max_spec_window);
+  const int slot_cap = std::max(1, max_b_per_slot);
+  int adv = std::min({win_cap, spec_cap, slot_cap, gen_cap, ctx_cap});
+  if (!sb.c1_ddtree_eligible && df_block_cap > 0) {
+    adv = std::min(adv, df_block_cap);
+  }
+  return std::max(1, adv);
+}
+
+inline int compute_paged_decode_new_blocks(int cur_len, int step_adv, int kv_block_size = 16) noexcept {
+  if (step_adv <= 0 || kv_block_size <= 0) return 0;
+  const int cur_blks = (cur_len > 0) ? ((cur_len + kv_block_size - 1) / kv_block_size) : 0;
+  const int next_len = std::max(0, cur_len) + step_adv;
+  const int next_blks = (next_len > 0) ? ((next_len + kv_block_size - 1) / kv_block_size) : 0;
+  return std::max(0, next_blks - cur_blks);
+}
+
+}  // namespace axd::spec
+
+#if defined(AXD_HAVE_CUDA)
 
 #include "engine/hybrid_engine.h"
 #include "spec/batch_cohort_policy.h"
@@ -332,3 +377,5 @@ class ContinuousBatchScheduler {
 };
 
 }  // namespace axd::spec
+
+#endif  // AXD_HAVE_CUDA

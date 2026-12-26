@@ -1603,7 +1603,8 @@ std::vector<int32_t> collect_model_extra_eos(const model::DenseModelSpec& spec, 
 std::string format_chat_messages(model::Family family,
                                  const std::vector<ChatMessage>& messages,
                                  const ChatFormatOptions& opts,
-                                 MuseInitialChannel* out_muse_channel) {
+                                 MuseInitialChannel* out_muse_channel,
+                                 bool* out_gemma4_in_thought) {
   std::string out;
   bool enable_thinking = opts.enable_thinking;
   const std::string_view reasoning_effort = opts.reasoning_effort;
@@ -1613,6 +1614,9 @@ std::string format_chat_messages(model::Family family,
       !messages.empty() &&
       (messages.back().role == "assistant" || messages.back().role == "model") &&
       messages.back().tool_calls.empty();
+  if (out_gemma4_in_thought) {
+    *out_gemma4_in_thought = (tpl == model::ChatTemplateKind::Gemma4) && enable_thinking && !continue_final;
+  }
 
   if (tpl == model::ChatTemplateKind::MuseGlimmer) {
     size_t idx = 0;
@@ -3483,7 +3487,7 @@ constexpr int kMaxConcurrentClients = 128;
 constexpr size_t kDefaultMaxHttpBodyBytes = 64u << 20;
 constexpr int kKeepAliveTimeoutMs = 15000;
 constexpr int kActiveRecvTimeoutMs = 30000;
-constexpr int kSendTimeoutMs = 600000;
+constexpr int kSendTimeoutMs = 30000;
 constexpr int kKeepAliveMaxReqs = 100;
 
 #if defined(_WIN32)
@@ -3764,9 +3768,9 @@ bool send_all(NativeSock s, std::string_view data) {
   return true;
 }
 
-bool send_sse_chunk(NativeSock s, std::string_view payload, bool chunked) {
-  if (payload.empty()) return true;
-  if (!chunked) return send_all(s, payload);
+std::string format_sse_wire_chunk(std::string_view payload, bool chunked) {
+  if (payload.empty()) return {};
+  if (!chunked) return std::string(payload);
   char hex_hdr[32];
   std::snprintf(hex_hdr, sizeof(hex_hdr), "%zx\r\n", payload.size());
   std::string framed;
@@ -3774,12 +3778,89 @@ bool send_sse_chunk(NativeSock s, std::string_view payload, bool chunked) {
   framed += hex_hdr;
   framed.append(payload);
   framed += "\r\n";
-  return send_all(s, framed);
+  return framed;
+}
+
+bool send_sse_chunk(NativeSock s, std::string_view payload, bool chunked) {
+  if (payload.empty()) return true;
+  if (!chunked) return send_all(s, payload);
+  return send_all(s, format_sse_wire_chunk(payload, true));
 }
 
 bool finish_sse_chunked(NativeSock s, bool chunked) {
   if (!chunked) return true;
   return send_all(s, "0\r\n\r\n");
+}
+
+bool flush_stream_queue_now(NativeSock csock,
+                            BoundedStreamQueue& stream_q,
+                            std::atomic<bool>& disconnected) {
+  if (disconnected.load(std::memory_order_acquire) || stream_q.is_cancelled()) {
+    disconnected.store(true, std::memory_order_release);
+    return false;
+  }
+  std::string wire;
+  while (stream_q.try_pop(wire)) {
+    if (!send_all(csock, wire)) {
+      stream_q.cancel();
+      disconnected.store(true, std::memory_order_release);
+      return false;
+    }
+  }
+  return !stream_q.is_cancelled();
+}
+
+bool drain_stream_queue_until_done(NativeSock csock,
+                                   BoundedStreamQueue& stream_q,
+                                   const std::vector<std::shared_ptr<spec::BatchJobHandle>>& handles,
+                                   std::atomic<bool>& disconnected,
+                                   const std::atomic<bool>& stop_requested,
+                                   const std::function<bool()>& on_idle_tick = {}) {
+  auto all_done = [&]() -> bool {
+    for (const auto& h : handles) {
+      if (h && !h->is_done()) return false;
+    }
+    return true;
+  };
+  auto last_idle_tick = std::chrono::steady_clock::now();
+  std::string wire;
+  while (!disconnected.load(std::memory_order_acquire)) {
+    const auto st = stream_q.pop_wait_for(50, wire);
+    if (st == BoundedStreamQueue::PopStatus::Chunk) {
+      if (!send_all(csock, wire)) {
+        stream_q.cancel();
+        disconnected.store(true, std::memory_order_release);
+        return false;
+      }
+      last_idle_tick = std::chrono::steady_clock::now();
+      continue;
+    }
+    if (st == BoundedStreamQueue::PopStatus::Cancelled) {
+      disconnected.store(true, std::memory_order_release);
+      return false;
+    }
+    if (stop_requested.load(std::memory_order_acquire) || is_socket_disconnected(csock)) {
+      stream_q.cancel();
+      disconnected.store(true, std::memory_order_release);
+      return false;
+    }
+    if (all_done()) {
+      return flush_stream_queue_now(csock, stream_q, disconnected);
+    }
+    if (on_idle_tick) {
+      const auto now = std::chrono::steady_clock::now();
+      if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_idle_tick).count() >= 1000) {
+        last_idle_tick = now;
+        if (!on_idle_tick()) {
+          stream_q.cancel();
+          disconnected.store(true, std::memory_order_release);
+          return false;
+        }
+        if (!flush_stream_queue_now(csock, stream_q, disconnected)) return false;
+      }
+    }
+  }
+  return false;
 }
 
 std::string base64_encode_bytes(const uint8_t* data, size_t len) {
@@ -5480,6 +5561,7 @@ struct OpenAIServer::PreparedCanonicalPrompt {
   bool constrained_tool_grammar = false;
   std::string grammar_schema;
   MuseInitialChannel muse_init_chan = MuseInitialChannel::User;
+  bool gemma4_init_in_thought = false;
   std::vector<int32_t> prompt_ids;
   std::vector<std::shared_ptr<const vision::VisionEncodeResult>> req_img_results;
   std::vector<engine::MultimodalEmbedSpan> mm_spans;
@@ -5568,10 +5650,12 @@ bool OpenAIServer::prepare_canonical_prompt(ActiveRuntime& rt,
     if (cfg_.reasoning_replay == "none" || cfg_.reasoning_replay == "last-turn") {
       std::vector<ChatMessage> filtered_msgs = creq.messages;
       apply_replay(filtered_msgs);
-      const std::string formatted = format_chat_messages(target.spec().family, filtered_msgs, out.fmt_opts, &out.muse_init_chan);
+      const std::string formatted = format_chat_messages(
+          target.spec().family, filtered_msgs, out.fmt_opts, &out.muse_init_chan, &out.gemma4_init_in_thought);
       raw_prompt_ids = tok.encode(formatted);
     } else {
-      const std::string formatted = format_chat_messages(target.spec().family, creq.messages, out.fmt_opts, &out.muse_init_chan);
+      const std::string formatted = format_chat_messages(
+          target.spec().family, creq.messages, out.fmt_opts, &out.muse_init_chan, &out.gemma4_init_in_thought);
       raw_prompt_ids = tok.encode(formatted);
     }
   }
@@ -5627,7 +5711,8 @@ bool OpenAIServer::run_canonical_chat(
     const PreparedCanonicalPrompt* preprepared,
     const std::function<void(int prompt_tokens, int reused_prefix_tokens)>& on_admit,
     const std::function<bool()>& on_idle_tick,
-    std::string* err_code_out) {
+    std::string* err_code_out,
+    BoundedStreamQueue* stream_q) {
   out_res = CanonicalChatResult{};
   err_out.clear();
   if (err_code_out) err_code_out->clear();
@@ -5709,10 +5794,17 @@ bool OpenAIServer::run_canonical_chat(
   breq.on_admit = on_admit;
 
   std::atomic<bool> disconnected{false};
-  breq.is_cancelled = [this, csock, &disconnected]() -> bool {
-    if (disconnected.load() || stop_requested_.load()) return true;
+  breq.is_cancelled = [this, csock, stream_q, &disconnected]() -> bool {
+    if (disconnected.load(std::memory_order_acquire) || stop_requested_.load(std::memory_order_acquire)) return true;
+    if (stream_q) {
+      if (stream_q->is_cancelled()) {
+        disconnected.store(true, std::memory_order_release);
+        return true;
+      }
+      return false;
+    }
     if (is_socket_disconnected(csock)) {
-      disconnected.store(true);
+      disconnected.store(true, std::memory_order_release);
       return true;
     }
     return false;
@@ -5739,7 +5831,7 @@ bool OpenAIServer::run_canonical_chat(
     gemma4_parser = std::make_unique<Gemma4OutputStreamParser>(
         &tok, rt.gemma4_ctrl,
         /*parse_channels=*/(!grammar || enable_thinking || tools_active),
-        /*initial_in_thought=*/enable_thinking,
+        /*initial_in_thought=*/prep.gemma4_init_in_thought,
         fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name,
         fmt_opts.parallel_tool_calls);
   } else if (!is_muse && !is_gemma4 && !creq.raw_prompt && !buffer_forced_tool &&
@@ -5837,6 +5929,15 @@ bool OpenAIServer::run_canonical_chat(
 
   auto wait_job = [&](const std::shared_ptr<spec::BatchJobHandle>& handle) -> spec::BatchJobResult {
     spec::BatchJobResult jr;
+    if (stream_q) {
+      std::vector<std::shared_ptr<spec::BatchJobHandle>> one_h{handle};
+      (void)drain_stream_queue_until_done(csock, *stream_q, one_h, disconnected, stop_requested_, on_idle_tick);
+      jr = handle->wait();
+      if (!disconnected.load(std::memory_order_acquire)) {
+        (void)flush_stream_queue_now(csock, *stream_q, disconnected);
+      }
+      return jr;
+    }
     if (on_idle_tick) {
       while (!handle->wait_for(1000, jr)) {
         if (disconnected.load() || stop_requested_.load() || is_socket_disconnected(csock)) {
@@ -5849,6 +5950,42 @@ bool OpenAIServer::run_canonical_chat(
       jr = handle->wait();
     }
     return jr;
+  };
+
+  auto flush_active_parsers = [&](bool drop_incomplete_utf8, bool flush_raw_content) {
+    if (muse_parser) {
+      MuseParsedChunk tail;
+      muse_parser->finish(tail, drop_incomplete_utf8);
+      (void)dispatch_muse_chunk_inline(
+          tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
+    } else if (gemma4_parser) {
+      MuseParsedChunk tail;
+      gemma4_parser->finish(tail, drop_incomplete_utf8);
+      (void)dispatch_muse_chunk_inline(
+          tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
+    } else if (tag_parser) {
+      const std::string ctail = content_dec.flush(drop_incomplete_utf8);
+      if (!ctail.empty()) {
+        MuseParsedChunk ch1;
+        tag_parser->push_text(ctail, ch1);
+        (void)dispatch_muse_chunk_inline(
+            ch1, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/false);
+      }
+      MuseParsedChunk tail;
+      tag_parser->finish(tail);
+      (void)dispatch_muse_chunk_inline(
+          tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
+    } else if (flush_raw_content) {
+      const std::string ctail = content_dec.flush(drop_incomplete_utf8);
+      if (!ctail.empty()) {
+        std::string safe;
+        (void)stop_filter.push(ctail, safe);
+        if (!safe.empty()) {
+          if (buffer_forced_tool) out_res.content.append(safe);
+          else (void)emit_pair(safe, "");
+        }
+      }
+    }
   };
 
   spec::BatchJobResult job_res = wait_job(rt.scheduler->submit(std::move(breq)));
@@ -5867,25 +6004,10 @@ bool OpenAIServer::run_canonical_chat(
   // Enforce Anthropic `thinking.budget_tokens`: if Phase 1 stopped on think budget, inject close-think
   // delimiter and continue final answer seamlessly with KV prefix reuse!
   if (think_budget_exceeded && !job_res.cancelled && !disconnected.load()) {
-    // Flush phase-1 thinking tail before closing thinking block.
-    if (muse_parser) {
-      MuseParsedChunk tail;
-      muse_parser->finish(tail, /*drop_incomplete_utf8=*/true);
-      (void)dispatch_muse_chunk_inline(tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, true);
-    } else if (gemma4_parser) {
-      MuseParsedChunk tail;
-      gemma4_parser->finish(tail, /*drop_incomplete_utf8=*/true);
-      (void)dispatch_muse_chunk_inline(tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, true);
-    } else if (tag_parser) {
-      const std::string ctail = content_dec.flush(/*drop_incomplete_utf8=*/true);
-      if (!ctail.empty()) {
-        MuseParsedChunk ch1;
-        tag_parser->push_text(ctail, ch1);
-        (void)dispatch_muse_chunk_inline(ch1, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, false);
-      }
-      MuseParsedChunk tail;
-      tag_parser->finish(tail);
-      (void)dispatch_muse_chunk_inline(tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, true);
+    flush_active_parsers(/*drop_incomplete_utf8=*/true, /*flush_raw_content=*/false);
+    if (stream_q && !flush_stream_queue_now(csock, *stream_q, disconnected)) {
+      err_out = "client disconnected";
+      return false;
     }
 
     std::vector<int32_t> close_toks;
@@ -5932,10 +6054,17 @@ bool OpenAIServer::run_canonical_chat(
       breq2.prompt_tokens = std::move(cont_prompt);
       breq2.max_new_tokens = rem_max;
       breq2.cfg.seed = phase2_template.cfg.seed + 1ull;
-      breq2.is_cancelled = [this, csock, &disconnected]() -> bool {
-        if (disconnected.load() || stop_requested_.load()) return true;
+      breq2.is_cancelled = [this, csock, stream_q, &disconnected]() -> bool {
+        if (disconnected.load(std::memory_order_acquire) || stop_requested_.load(std::memory_order_acquire)) return true;
+        if (stream_q) {
+          if (stream_q->is_cancelled()) {
+            disconnected.store(true, std::memory_order_release);
+            return true;
+          }
+          return false;
+        }
         if (is_socket_disconnected(csock)) {
-          disconnected.store(true);
+          disconnected.store(true, std::memory_order_release);
           return true;
         }
         return false;
@@ -5965,43 +6094,15 @@ bool OpenAIServer::run_canonical_chat(
   }
 
   const bool truncated = (!job_res.spec.hit_stop_token && !job_res.cancelled);
-  if (muse_parser) {
-    MuseParsedChunk tail;
-    muse_parser->finish(tail, truncated);
-    (void)dispatch_muse_chunk_inline(
-        tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
-  } else if (gemma4_parser) {
-    MuseParsedChunk tail;
-    gemma4_parser->finish(tail, truncated);
-    (void)dispatch_muse_chunk_inline(
-        tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
-  } else if (tag_parser) {
-    const std::string ctail = content_dec.flush(truncated);
-    if (!ctail.empty()) {
-      MuseParsedChunk ch1;
-      tag_parser->push_text(ctail, ch1);
-      (void)dispatch_muse_chunk_inline(
-          ch1, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/false);
-    }
-    MuseParsedChunk tail;
-    tag_parser->finish(tail);
-    (void)dispatch_muse_chunk_inline(
-        tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
-  } else {
-    const std::string ctail = content_dec.flush(truncated);
-    if (!ctail.empty()) {
-      std::string safe;
-      (void)stop_filter.push(ctail, safe);
-      if (!safe.empty()) {
-        if (buffer_forced_tool) out_res.content.append(safe);
-        else (void)emit_pair(safe, "");
-      }
-    }
-  }
+  flush_active_parsers(/*drop_incomplete_utf8=*/truncated, /*flush_raw_content=*/true);
   const std::string held = stop_filter.flush();
   if (!held.empty()) {
     if (buffer_forced_tool) out_res.content.append(held);
     else (void)emit_pair(held, "");
+  }
+  if (stream_q && !flush_stream_queue_now(csock, *stream_q, disconnected)) {
+    err_out = "client disconnected";
+    return false;
   }
 
   if (!is_muse && tools_active && out_res.tool_calls.empty()) {
@@ -6012,6 +6113,10 @@ bool OpenAIServer::run_canonical_chat(
       out_res.tool_calls = std::move(parsed);
       for (const auto& tc : out_res.tool_calls) {
         if (!emit_tool(tc)) break;
+      }
+      if (stream_q && !flush_stream_queue_now(csock, *stream_q, disconnected)) {
+        err_out = "client disconnected";
+        return false;
       }
     }
   }
@@ -6101,6 +6206,8 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
   // interleaved Text -> Tool -> Text in exact block order, emit signature_delta before closing
   // thinking blocks, and emit `event: error` on mid-stream failures!
   const bool sse_chunked = keep_alive;
+  BoundedStreamQueue stream_q;
+  std::atomic<bool> stream_disc{false};
   std::mutex sse_mu;
   bool headers_sent = false;
   int admitted_prompt_len = pre_prompt_len;
@@ -6111,6 +6218,9 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
   std::string cur_thinking_acc;
   size_t emitted_inline_tools = 0;
 
+  auto queue_sse_locked = [&](std::string_view payload) -> bool {
+    return stream_q.push(format_sse_wire_chunk(payload, sse_chunked));
+  };
   auto ensure_hdr_locked = [&]() -> bool {
     if (headers_sent) return true;
     headers_sent = true;
@@ -6121,7 +6231,7 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
         "X-Accel-Buffering: no\r\n";
     hdr += sse_chunked ? "Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n" : "Connection: close\r\n";
     hdr += cors_headers_block() + "\r\n";
-    if (!send_all(csock, hdr)) return false;
+    if (!stream_q.push(std::move(hdr))) return false;
     const AnthropicUsageSplit init_u = split_anthropic_usage(admitted_prompt_len, admitted_reused_len, 0);
     vx::JsonWriter ms;
     ms.begin_object().key("type").value("message_start").key("message").begin_object()
@@ -6135,7 +6245,7 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
         .key("cache_read_input_tokens").value(init_u.cache_read_input_tokens)
         .end_object()
         .end_object().end_object();
-    return send_sse_chunk(csock, format_anthropic_sse_event("message_start", ms.str()), sse_chunked);
+    return queue_sse_locked(format_anthropic_sse_event("message_start", ms.str()));
   };
   auto close_open_block_locked = [&]() -> bool {
     if (block_idx < 0 || (!in_think_block && !in_text_block)) return true;
@@ -6146,7 +6256,7 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
       sd.begin_object().key("type").value("content_block_delta").key("index").value(block_idx)
           .key("delta").begin_object().key("type").value("signature_delta").key("signature").value(sig).end_object()
           .end_object();
-      if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_delta", sd.str()), sse_chunked)) {
+      if (!queue_sse_locked(format_anthropic_sse_event("content_block_delta", sd.str()))) {
         in_think_block = false;
         return false;
       }
@@ -6155,7 +6265,7 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
     bs.begin_object().key("type").value("content_block_stop").key("index").value(block_idx).end_object();
     in_think_block = false;
     in_text_block = false;
-    return send_sse_chunk(csock, format_anthropic_sse_event("content_block_stop", bs.str()), sse_chunked);
+    return queue_sse_locked(format_anthropic_sse_event("content_block_stop", bs.str()));
   };
   auto emit_tool_block_locked = [&](const ToolCall& tc, size_t tool_ordinal) -> bool {
     if (!ensure_hdr_locked() || !close_open_block_locked()) return false;
@@ -6165,15 +6275,15 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
         .key("content_block").begin_object().key("type").value("tool_use")
         .key("id").value(tc.id.empty() ? ("toolu_" + std::to_string(tool_ordinal + 1)) : tc.id)
         .key("name").value(tc.name).key("input").begin_object().end_object().end_object().end_object();
-    if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_start", st.str()), sse_chunked)) return false;
+    if (!queue_sse_locked(format_anthropic_sse_event("content_block_start", st.str()))) return false;
     vx::JsonWriter dl;
     dl.begin_object().key("type").value("content_block_delta").key("index").value(block_idx)
         .key("delta").begin_object().key("type").value("input_json_delta")
         .key("partial_json").value(tc.arguments.empty() ? "{}" : tc.arguments).end_object().end_object();
-    if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_delta", dl.str()), sse_chunked)) return false;
+    if (!queue_sse_locked(format_anthropic_sse_event("content_block_delta", dl.str()))) return false;
     vx::JsonWriter sp;
     sp.begin_object().key("type").value("content_block_stop").key("index").value(block_idx).end_object();
-    return send_sse_chunk(csock, format_anthropic_sse_event("content_block_stop", sp.str()), sse_chunked);
+    return queue_sse_locked(format_anthropic_sse_event("content_block_stop", sp.str()));
   };
 
   CanonicalChatResult cres;
@@ -6194,14 +6304,14 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
                 .key("content_block").begin_object().key("type").value("thinking").key("thinking").value("")
                 .key("signature").value("").end_object()
                 .end_object();
-            if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_start", st.str()), sse_chunked)) return false;
+            if (!queue_sse_locked(format_anthropic_sse_event("content_block_start", st.str()))) return false;
           }
           cur_thinking_acc.append(r_d);
           vx::JsonWriter dl;
           dl.begin_object().key("type").value("content_block_delta").key("index").value(block_idx)
               .key("delta").begin_object().key("type").value("thinking_delta").key("thinking").value(r_d).end_object()
               .end_object();
-          if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_delta", dl.str()), sse_chunked)) return false;
+          if (!queue_sse_locked(format_anthropic_sse_event("content_block_delta", dl.str()))) return false;
         }
         if (!c_d.empty()) {
           if (!in_text_block) {
@@ -6212,13 +6322,13 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
             st.begin_object().key("type").value("content_block_start").key("index").value(block_idx)
                 .key("content_block").begin_object().key("type").value("text").key("text").value("").end_object()
                 .end_object();
-            if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_start", st.str()), sse_chunked)) return false;
+            if (!queue_sse_locked(format_anthropic_sse_event("content_block_start", st.str()))) return false;
           }
           vx::JsonWriter dl;
           dl.begin_object().key("type").value("content_block_delta").key("index").value(block_idx)
               .key("delta").begin_object().key("type").value("text_delta").key("text").value(c_d).end_object()
               .end_object();
-          if (!send_sse_chunk(csock, format_anthropic_sse_event("content_block_delta", dl.str()), sse_chunked)) return false;
+          if (!queue_sse_locked(format_anthropic_sse_event("content_block_delta", dl.str()))) return false;
         }
         return true;
       },
@@ -6239,20 +6349,22 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
       [&]() -> bool {
         std::lock_guard<std::mutex> slk(sse_mu);
         if (!ensure_hdr_locked()) return false;
-        return send_sse_chunk(csock, format_anthropic_sse_event("ping", R"({"type":"ping"})"), sse_chunked);
-      });
+        return queue_sse_locked(format_anthropic_sse_event("ping", R"({"type":"ping"})"));
+      },
+      nullptr, &stream_q);
 
   if (!ok) {
     std::lock_guard<std::mutex> slk(sse_mu);
     if (!headers_sent) {
       return send_anth_err(chat_status, err);
     }
-    if (err != "client disconnected") {
+    if (err != "client disconnected" && !stream_q.is_cancelled()) {
       const char* a_type = (chat_status == 503) ? "overloaded_error"
                          : (chat_status == 400) ? "invalid_request_error"
                                                 : "api_error";
       (void)close_open_block_locked();
-      (void)send_sse_chunk(csock, format_anthropic_sse_event("error", format_anthropic_error(a_type, err)), sse_chunked);
+      (void)queue_sse_locked(format_anthropic_sse_event("error", format_anthropic_error(a_type, err)));
+      (void)flush_stream_queue_now(csock, stream_q, stream_disc);
       (void)finish_sse_chunked(csock, sse_chunked);
     }
     return false;
@@ -6264,6 +6376,7 @@ bool OpenAIServer::handle_anthropic_messages(uintptr_t sock_handle, const std::s
       if (!emit_tool_block_locked(cres.tool_calls[i], i)) return false;
     }
   }
+  if (!flush_stream_queue_now(csock, stream_q, stream_disc)) return false;
   const bool emit_stop_seq = !cres.matched_stop.empty() && cres.tool_calls.empty();
   const char* sr = !cres.tool_calls.empty() ? "tool_use"
                  : (emit_stop_seq ? "stop_sequence"
@@ -6407,9 +6520,14 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
 
   // OpenAI Responses API SSE streaming (uses ResponsesSseFormatter so tool call item_ids match final JSON 1:1)
   const bool sse_chunked = keep_alive;
+  BoundedStreamQueue stream_q;
+  std::atomic<bool> stream_disc{false};
   std::mutex sse_mu;
   bool headers_sent = false;
   ResponsesSseFormatter fmt(resp_id, model_id, created_at, creq.previous_response_id, creq.metadata_json);
+  auto queue_sse_locked = [&](std::string_view payload) -> bool {
+    return stream_q.push(format_sse_wire_chunk(payload, sse_chunked));
+  };
   auto ensure_hdr_locked = [&]() -> bool {
     if (headers_sent) return true;
     headers_sent = true;
@@ -6420,9 +6538,9 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
         "X-Accel-Buffering: no\r\n";
     hdr += sse_chunked ? "Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n" : "Connection: close\r\n";
     hdr += cors_headers_block() + "\r\n";
-    if (!send_all(csock, hdr)) return false;
+    if (!stream_q.push(std::move(hdr))) return false;
     const std::string created = fmt.emit_created();
-    return created.empty() || send_sse_chunk(csock, created, sse_chunked);
+    return created.empty() || queue_sse_locked(created);
   };
 
   CanonicalChatResult cres;
@@ -6435,11 +6553,11 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
         if (!ensure_hdr_locked()) return false;
         if (!r_d.empty()) {
           const std::string ev = fmt.emit_reasoning_delta(r_d);
-          if (!ev.empty() && !send_sse_chunk(csock, ev, sse_chunked)) return false;
+          if (!ev.empty() && !queue_sse_locked(ev)) return false;
         }
         if (!c_d.empty()) {
           const std::string ev = fmt.emit_text_delta(c_d);
-          if (!ev.empty() && !send_sse_chunk(csock, ev, sse_chunked)) return false;
+          if (!ev.empty() && !queue_sse_locked(ev)) return false;
         }
         return true;
       },
@@ -6448,7 +6566,7 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
         std::lock_guard<std::mutex> slk(sse_mu);
         if (!ensure_hdr_locked()) return false;
         const std::string ev = fmt.emit_tool_call(tc);
-        return ev.empty() || send_sse_chunk(csock, ev, sse_chunked);
+        return ev.empty() || queue_sse_locked(ev);
       },
       &chat_status, &prep,
       [&](int, int) {
@@ -6458,14 +6576,14 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
       [&]() -> bool {
         std::lock_guard<std::mutex> slk(sse_mu);
         if (!ensure_hdr_locked()) return false;
-        return send_sse_chunk(csock, ": ping\n\n", sse_chunked);
+        return queue_sse_locked(": ping\n\n");
       },
-      &err_code);
+      &err_code, &stream_q);
 
   if (!ok) {
     std::lock_guard<std::mutex> slk(sse_mu);
     if (!headers_sent) return send_canonical_err(chat_status, err, err_code);
-    if (err != "client disconnected") {
+    if (err != "client disconnected" && !stream_q.is_cancelled()) {
       vx::JsonWriter ej;
       ej.begin_object()
           .key("type").value("error")
@@ -6474,13 +6592,15 @@ bool OpenAIServer::handle_openai_responses_create(uintptr_t sock_handle, const s
           .key("message").value(err)
           .end_object()
           .end_object();
-      (void)send_sse_chunk(csock, format_openai_responses_sse_event("error", ej.str()), sse_chunked);
+      (void)queue_sse_locked(format_openai_responses_sse_event("error", ej.str()));
+      (void)flush_stream_queue_now(csock, stream_q, stream_disc);
       (void)finish_sse_chunked(csock, sse_chunked);
     }
     return false;
   }
   std::lock_guard<std::mutex> slk(sse_mu);
   if (!ensure_hdr_locked()) return false;
+  if (!flush_stream_queue_now(csock, stream_q, stream_disc)) return false;
   // Tool calls have already been emitted inline at the exact point they occurred (`Text A -> Tool -> Text B`)!
   // Close open reasoning/text items (with `"incomplete"` when truncated), persist Responses API state BEFORE
   // emitting terminal `response.completed` / `response.incomplete` SSE event so immediate follow-up
@@ -6595,6 +6715,8 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
   }
 
   const bool chunked = keep_alive;
+  BoundedStreamQueue stream_q;
+  std::atomic<bool> stream_disc{false};
   bool hdr_sent = false;
   auto ensure_hdr = [&]() -> bool {
     if (hdr_sent) return true;
@@ -6605,7 +6727,7 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
         "Cache-Control: no-cache\r\n";
     hdr += chunked ? "Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n" : "Connection: close\r\n";
     hdr += cors_headers_block() + "\r\n";
-    return send_all(csock, hdr);
+    return stream_q.push(std::move(hdr));
   };
   CanonicalChatResult cres;
   int chat_status = 500;
@@ -6615,14 +6737,14 @@ bool OpenAIServer::handle_ollama_chat(uintptr_t sock_handle, const std::string& 
       [&](std::string_view c_d, std::string_view r_d) -> bool {
         if (!ensure_hdr()) return false;
         const std::string line = format_ollama_chat_stream_chunk(model_id, c_d, r_d, false) + "\n";
-        return send_sse_chunk(csock, line, chunked);
+        return stream_q.push(format_sse_wire_chunk(line, chunked));
       },
-      cres, err, {}, &chat_status, nullptr, {}, {}, &err_code);
+      cres, err, {}, &chat_status, nullptr, {}, {}, &err_code, &stream_q);
   if (!ok) {
     if (!hdr_sent) return send_oll_err(chat_status, err, err_code);
     return false;
   }
-  if (!ensure_hdr()) return false;
+  if (!ensure_hdr() || !flush_stream_queue_now(csock, stream_q, stream_disc)) return false;
   // Ollama streaming parity: emit tool_calls in a `done: false` chunk BEFORE the terminal `done: true` chunk!
   if (!cres.tool_calls.empty()) {
     const std::string tc_line = format_ollama_chat_tool_calls_chunk(model_id, cres.tool_calls) + "\n";
@@ -6676,6 +6798,8 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
   }
 
   const bool chunked = keep_alive;
+  BoundedStreamQueue stream_q;
+  std::atomic<bool> stream_disc{false};
   bool hdr_sent = false;
   auto ensure_hdr = [&]() -> bool {
     if (hdr_sent) return true;
@@ -6686,7 +6810,7 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
         "Cache-Control: no-cache\r\n";
     hdr += chunked ? "Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n" : "Connection: close\r\n";
     hdr += cors_headers_block() + "\r\n";
-    return send_all(csock, hdr);
+    return stream_q.push(std::move(hdr));
   };
   CanonicalChatResult cres;
   int chat_status = 500;
@@ -6696,14 +6820,14 @@ bool OpenAIServer::handle_ollama_generate(uintptr_t sock_handle, const std::stri
       [&](std::string_view c_d, std::string_view r_d) -> bool {
         if (!ensure_hdr()) return false;
         const std::string line = format_ollama_generate_stream_chunk(model_id, c_d, r_d, false) + "\n";
-        return send_sse_chunk(csock, line, chunked);
+        return stream_q.push(format_sse_wire_chunk(line, chunked));
       },
-      cres, err, {}, &chat_status, nullptr, {}, {}, &err_code);
+      cres, err, {}, &chat_status, nullptr, {}, {}, &err_code, &stream_q);
   if (!ok) {
     if (!hdr_sent) return send_gen_err(chat_status, err, err_code);
     return false;
   }
-  if (!ensure_hdr()) return false;
+  if (!ensure_hdr() || !flush_stream_queue_now(csock, stream_q, stream_disc)) return false;
   const std::string done_line = format_ollama_generate_stream_chunk(model_id, "", "", true, &cres) + "\n";
   if (!send_sse_chunk(csock, done_line, chunked)) return false;
   return finish_sse_chunked(csock, chunked) && chunked;
@@ -7463,8 +7587,9 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     }
   }
   MuseInitialChannel muse_init_chan = MuseInitialChannel::User;
+  bool gemma4_init_in_thought = false;
   const std::string formatted_prompt =
-      format_chat_messages(target.spec().family, messages, fmt_opts, &muse_init_chan);
+      format_chat_messages(target.spec().family, messages, fmt_opts, &muse_init_chan, &gemma4_init_in_thought);
   const std::vector<int32_t> raw_prompt_ids = tok.encode(formatted_prompt);
   if (raw_prompt_ids.empty()) {
     return send_json_error_impl(sock_handle, 400, "Bad Request", "Encoded prompt is empty", keep_alive);
@@ -7530,12 +7655,13 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
   }
 
   const bool sse_chunked = stream && keep_alive;
+  BoundedStreamQueue stream_q;
   std::mutex sse_mu;
   bool sse_headers_sent = false;
   std::atomic<bool> client_disconnected{false};
 
   auto ensure_sse_headers_locked = [&]() -> bool {
-    if (client_disconnected.load()) return false;
+    if (client_disconnected.load(std::memory_order_acquire) || stream_q.is_cancelled()) return false;
     if (sse_headers_sent) return true;
     sse_headers_sent = true;
     std::string hdr =
@@ -7548,8 +7674,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       hdr += "Connection: close\r\n";
     }
     hdr += "X-Accel-Buffering: no\r\n" + cors_headers_block() + "\r\n";
-    if (!send_all(csock, hdr)) {
-      client_disconnected.store(true);
+    if (!stream_q.push(std::move(hdr))) {
+      client_disconnected.store(true, std::memory_order_release);
       return false;
     }
     for (int ci = 0; ci < n_choices; ++ci) {
@@ -7570,8 +7696,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       jw.end_object();
       jw.end_array();
       jw.end_object();
-      if (!send_sse_chunk(csock, "data: " + jw.str() + "\n\n", sse_chunked)) {
-        client_disconnected.store(true);
+      if (!stream_q.push(format_sse_wire_chunk("data: " + jw.str() + "\n\n", sse_chunked))) {
+        client_disconnected.store(true, std::memory_order_release);
         return false;
       }
     }
@@ -7606,8 +7732,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     jw.end_object();
     jw.end_array();
     jw.end_object();
-    if (!send_sse_chunk(csock, "data: " + jw.str() + "\n\n", sse_chunked)) {
-      client_disconnected.store(true);
+    if (!stream_q.push(format_sse_wire_chunk("data: " + jw.str() + "\n\n", sse_chunked))) {
+      client_disconnected.store(true, std::memory_order_release);
       return false;
     }
     return true;
@@ -7671,8 +7797,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         jw.end_object();
         jw.end_array();
         jw.end_object();
-        if (!send_sse_chunk(csock, "data: " + jw.str() + "\n\n", sse_chunked)) {
-          client_disconnected.store(true);
+        if (!stream_q.push(format_sse_wire_chunk("data: " + jw.str() + "\n\n", sse_chunked))) {
+          client_disconnected.store(true, std::memory_order_release);
           return false;
         }
       }
@@ -7704,7 +7830,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       cs->gemma4_parser = std::make_unique<Gemma4OutputStreamParser>(
           &tok, rt.gemma4_ctrl,
           /*parse_channels=*/(!grammar || enable_thinking || tools_active),
-          /*initial_in_thought=*/enable_thinking,
+          /*initial_in_thought=*/gemma4_init_in_thought,
           fmt_opts.tools, tools_active, fmt_opts.tool_choice, fmt_opts.forced_tool_name,
           fmt_opts.parallel_tool_calls);
     } else if (!is_muse && !is_gemma4 && !buffer_non_muse_forced_tool &&
@@ -7734,10 +7860,19 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     breq.want_logprobs = want_logprobs;
     breq.top_logprobs = top_logprobs;
     breq.allow_prefix_cache = mm_spans.empty();
-    breq.is_cancelled = [this, csock, &client_disconnected]() -> bool {
-      if (client_disconnected.load() || stop_requested_.load()) return true;
+    breq.is_cancelled = [this, csock, stream, &stream_q, &client_disconnected]() -> bool {
+      if (client_disconnected.load(std::memory_order_acquire) || stop_requested_.load(std::memory_order_acquire)) {
+        return true;
+      }
+      if (stream) {
+        if (stream_q.is_cancelled()) {
+          client_disconnected.store(true, std::memory_order_release);
+          return true;
+        }
+        return false;
+      }
       if (is_socket_disconnected(csock)) {
-        client_disconnected.store(true);
+        client_disconnected.store(true, std::memory_order_release);
         return true;
       }
       return false;
@@ -7805,10 +7940,17 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     handles.push_back(rt.scheduler->submit(std::move(breq)));
   }
 
+  if (stream) {
+    (void)drain_stream_queue_until_done(csock, stream_q, handles, client_disconnected, stop_requested_);
+  }
+
   std::vector<spec::BatchJobResult> results;
   results.reserve(static_cast<size_t>(n_choices));
   for (int ci = 0; ci < n_choices; ++ci) {
     results.push_back(handles[static_cast<size_t>(ci)]->wait());
+  }
+  if (stream && !client_disconnected.load(std::memory_order_acquire)) {
+    (void)flush_stream_queue_now(csock, stream_q, client_disconnected);
   }
 
   for (int ci = 0; ci < n_choices; ++ci) {
@@ -7920,6 +8062,8 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         (!cs.acc_tool_calls.empty() && natural_stop) ? "tool_calls" : (natural_stop ? "stop" : "length");
   }
 
+  if (stream && !flush_stream_queue_now(csock, stream_q, client_disconnected)) return false;
+
   const auto& res0 = results[0].spec;
   if (forced_tool && n_choices == 1 && (res0.hit_stop_token || choices[0]->stop_filter.hit_stop()) &&
       choices[0]->acc_tool_calls.empty()) {
@@ -7979,6 +8123,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
     {
       std::lock_guard<std::mutex> slk(sse_mu);
       if (!ensure_sse_headers_locked()) return false;
+      if (!flush_stream_queue_now(csock, stream_q, client_disconnected)) return false;
       vx::JsonWriter jw;
       jw.begin_object();
       jw.key("id").value(cmpl_id);
@@ -8213,6 +8358,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
 
   const bool sse_chunked = stream && keep_alive;
+  BoundedStreamQueue stream_q;
   std::mutex sse_mu;
   bool sse_headers_sent = false;
   std::atomic<bool> client_disconnected{false};
@@ -8220,7 +8366,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   auto send_text_sse = [&](int choice_idx, std::string_view text, std::string_view finish_r,
                            const spec::TokenLogprobInfo* lp = nullptr, int text_offset = 0) -> bool {
     std::lock_guard<std::mutex> slk(sse_mu);
-    if (client_disconnected.load()) return false;
+    if (client_disconnected.load(std::memory_order_acquire) || stream_q.is_cancelled()) return false;
     if (!sse_headers_sent) {
       sse_headers_sent = true;
       std::string hdr =
@@ -8233,8 +8379,8 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
         hdr += "Connection: close\r\n";
       }
       hdr += "X-Accel-Buffering: no\r\n" + cors_headers_block() + "\r\n";
-      if (!send_all(csock, hdr)) {
-        client_disconnected.store(true);
+      if (!stream_q.push(std::move(hdr))) {
+        client_disconnected.store(true, std::memory_order_release);
         return false;
       }
     }
@@ -8269,8 +8415,8 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     jw.end_object();
     jw.end_array();
     jw.end_object();
-    if (!send_sse_chunk(csock, "data: " + jw.str() + "\n\n", sse_chunked)) {
-      client_disconnected.store(true);
+    if (!stream_q.push(format_sse_wire_chunk("data: " + jw.str() + "\n\n", sse_chunked))) {
+      client_disconnected.store(true, std::memory_order_release);
       return false;
     }
     return true;
@@ -8318,10 +8464,19 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
       breq.want_logprobs = want_logprobs;
       breq.top_logprobs = top_logprobs;
       breq.allow_prefix_cache = true;
-      breq.is_cancelled = [this, csock, &client_disconnected]() -> bool {
-        if (client_disconnected.load() || stop_requested_.load()) return true;
+      breq.is_cancelled = [this, csock, stream, &stream_q, &client_disconnected]() -> bool {
+        if (client_disconnected.load(std::memory_order_acquire) || stop_requested_.load(std::memory_order_acquire)) {
+          return true;
+        }
+        if (stream) {
+          if (stream_q.is_cancelled()) {
+            client_disconnected.store(true, std::memory_order_release);
+            return true;
+          }
+          return false;
+        }
         if (is_socket_disconnected(csock)) {
-          client_disconnected.store(true);
+          client_disconnected.store(true, std::memory_order_release);
           return true;
         }
         return false;
@@ -8346,10 +8501,17 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     }
   }
 
+  if (stream) {
+    (void)drain_stream_queue_until_done(csock, stream_q, handles, client_disconnected, stop_requested_);
+  }
+
   std::vector<spec::BatchJobResult> results;
   results.reserve(static_cast<size_t>(total_choices));
   for (int i = 0; i < total_choices; ++i) {
     results.push_back(handles[static_cast<size_t>(i)]->wait());
+  }
+  if (stream && !client_disconnected.load(std::memory_order_acquire)) {
+    (void)flush_stream_queue_now(csock, stream_q, client_disconnected);
   }
   for (int i = 0; i < total_choices; ++i) {
     if (!results[static_cast<size_t>(i)].error.empty()) {
@@ -8399,6 +8561,7 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
     for (int i = 0; i < total_choices; ++i) {
       if (!send_text_sse(i, "", finish_reasons[static_cast<size_t>(i)])) return false;
     }
+    if (!flush_stream_queue_now(csock, stream_q, client_disconnected)) return false;
     if (include_usage_chunk) {
       vx::JsonWriter ujw;
       ujw.begin_object();

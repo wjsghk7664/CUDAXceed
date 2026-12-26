@@ -252,6 +252,74 @@ std::vector<std::string> split_lines(std::string_view s) {
   return out;
 }
 
+std::string normalize_kv_mode_alias_value(std::string_view raw) {
+  std::string kvm = to_lower_copy(raw);
+  if (kvm == "int8" || kvm == "q8" || kvm == "fp8") return "i8";
+  if (kvm == "fp16") return "f16";
+  if (kvm == "fp4" || kvm == "nvfp4" || kvm == "nvfp4-raw" || kvm == "nvfp4_raw" ||
+      kvm == "nvfp4-fwht" || kvm == "nvfp4_fwht") {
+    return "q4";
+  }
+  return kvm;
+}
+
+std::string canonicalize_serve_option_key(std::string_view k) {
+  if (k == "cors-origin") return "cors-allow-origin";
+  if (k == "alias") return "model-id";
+  if (k == "tensor-split") return "gpu-share";
+  if (k == "dflash") return "drafter";
+  if (k == "gpu-mode") return "parallel";
+  if (k == "reasoning-budget-tokens") return "max-think-tokens";
+  if (k == "kv-mode") return "kv";
+  if (k == "devices") return "stages";
+  if (k == "max-slots") return "slots";
+  if (k == "temp") return "temperature";
+  if (k == "chat-template") return "template";
+  if (k == "max-context") return "ctx";
+  return std::string(k);
+}
+
+void canonicalize_serve_option_map(std::map<std::string, std::string>& opts,
+                                   std::set<std::string>* explicit_keys = nullptr) {
+  auto merge_alias = [&](const char* alias_k, const char* canon_k, bool check_conflict, bool is_kv_mode = false) {
+    auto it = opts.find(alias_k);
+    if (it == opts.end()) return;
+    std::string val = is_kv_mode ? normalize_kv_mode_alias_value(it->second) : it->second;
+    auto cit = opts.find(canon_k);
+    if (cit != opts.end()) {
+      const bool differs = is_kv_mode ? (normalize_kv_mode_alias_value(cit->second) != val) : (cit->second != val);
+      if (check_conflict && differs) {
+        fail("conflicting options --{} and --{} (use only one)", canon_k, alias_k);
+      }
+      if (is_kv_mode) cit->second = std::move(val);
+    } else {
+      opts[canon_k] = std::move(val);
+    }
+    opts.erase(it);
+  };
+
+  merge_alias("cors-origin", "cors-allow-origin", true);
+  merge_alias("alias", "model-id", true);
+  merge_alias("tensor-split", "gpu-share", false);
+  merge_alias("dflash", "drafter", true);
+  merge_alias("gpu-mode", "parallel", false);
+  merge_alias("reasoning-budget-tokens", "max-think-tokens", true);
+  merge_alias("kv-mode", "kv", true, /*is_kv_mode=*/true);
+  merge_alias("devices", "stages", true);
+  merge_alias("max-slots", "slots", true);
+  merge_alias("temp", "temperature", true);
+  merge_alias("chat-template", "template", true);
+  merge_alias("max-context", "ctx", true);
+
+  if (explicit_keys) {
+    std::set<std::string> canon_explicit;
+    for (const auto& k : *explicit_keys) {
+      canon_explicit.insert(canonicalize_serve_option_key(k));
+    }
+    *explicit_keys = std::move(canon_explicit);
+  }
+}
+
 Args parse(int argc, char** argv, int from) {
   Args a;
   std::set<std::string> explicit_keys;
@@ -342,6 +410,10 @@ Args parse(int argc, char** argv, int from) {
     }
   }
 
+  // Canonicalize CLI aliases and detect genuine CLI-only self-conflicts BEFORE loading --config,
+  // so `--config` defaults ALWAYS yield cleanly to any explicit CLI flag or alias.
+  canonicalize_serve_option_map(a.opt, &explicit_keys);
+
   // Load optional `--config <file.toml|.json>` defaults (CLI flags always take precedence).
   std::string cfg_file = a.get("config", "");
   if (cfg_file.empty()) {
@@ -355,16 +427,8 @@ Args parse(int argc, char** argv, int from) {
     if (!load_serve_config_file(utf8_path(cfg_file), cfg_kv, cfg_err)) {
       fail("--config '{}': {}", cfg_file, cfg_err);
     }
-    for (const auto& [raw_k, raw_v] : cfg_kv) {
-      std::string k = raw_k;
-      if (k == "cors-origin") k = "cors-allow-origin";
-      else if (k == "alias") k = "model-id";
-      else if (k == "tensor-split") k = "gpu-share";
-      else if (k == "kv-mode") k = "kv";
-      else if (k == "devices") k = "stages";
-      else if (k == "max-slots") k = "slots";
-      else if (k == "temp") k = "temperature";
-      else if (k == "chat-template") k = "template";
+    canonicalize_serve_option_map(cfg_kv);
+    for (const auto& [k, raw_v] : cfg_kv) {
       if (explicit_keys.count(k) || a.opt.count(k)) continue;
       if (k == "model" && !a.pos.empty()) continue;
       if (kFlags.count(k)) {
@@ -381,93 +445,10 @@ Args parse(int argc, char** argv, int from) {
       }
     }
   }
-
-  if (a.opt.count("cors-origin")) {
-    if (a.opt.count("cors-allow-origin") && a.opt["cors-allow-origin"] != a.opt["cors-origin"]) {
-      fail("conflicting options --cors-origin and --cors-allow-origin (use only one)");
-    }
-    a.opt["cors-allow-origin"] = a.opt["cors-origin"];
-    a.opt.erase("cors-origin");
-  }
-  if (a.opt.count("alias")) {
-    if (a.opt.count("model-id") && a.opt["model-id"] != a.opt["alias"]) {
-      fail("conflicting options --alias and --model-id (use only one)");
-    }
-    a.opt["model-id"] = a.opt["alias"];
-    a.opt.erase("alias");
-  }
-  if (a.opt.count("tensor-split")) {
-    if (!a.opt.count("gpu-share")) a.opt["gpu-share"] = a.opt["tensor-split"];
-    a.opt.erase("tensor-split");
-  }
-  if (a.opt.count("dflash")) {
-    if (a.opt.count("drafter") && a.opt["drafter"] != a.opt["dflash"]) {
-      fail("conflicting options --drafter and --dflash (use only one)");
-    }
-    a.opt["drafter"] = a.opt["dflash"];
-    a.opt.erase("dflash");
-  }
-  if (a.opt.count("gpu-mode") && !a.opt.count("parallel")) {
-    a.opt["parallel"] = a.opt["gpu-mode"];
-  }
-  if (a.opt.count("reasoning-budget-tokens")) {
-    if (a.opt.count("max-think-tokens") && a.opt["max-think-tokens"] != a.opt["reasoning-budget-tokens"]) {
-      fail("conflicting options --max-think-tokens and --reasoning-budget-tokens (use only one)");
-    }
-    a.opt["max-think-tokens"] = a.opt["reasoning-budget-tokens"];
-    a.opt.erase("reasoning-budget-tokens");
-  }
-  // Cross-CLI flag alias parity (`vx` <-> `vx dense`).
-  if (a.opt.count("kv-mode")) {
-    std::string kvm = to_lower_copy(a.opt["kv-mode"]);
-    if (kvm == "int8" || kvm == "q8" || kvm == "fp8") kvm = "i8";
-    else if (kvm == "fp16") kvm = "f16";
-    else if (kvm == "fp4" || kvm == "nvfp4" || kvm == "nvfp4-raw" || kvm == "nvfp4_raw" ||
-             kvm == "nvfp4-fwht" || kvm == "nvfp4_fwht") {
-      kvm = "q4";
-    }
-    if (a.opt.count("kv") && to_lower_copy(a.opt["kv"]) != kvm) {
-      fail("conflicting options --kv and --kv-mode (use only one)");
-    }
-    a.opt["kv"] = std::move(kvm);
-    a.opt.erase("kv-mode");
-  }
-  if (a.opt.count("devices")) {
-    if (a.opt.count("stages") && a.opt["stages"] != a.opt["devices"]) {
-      fail("conflicting options --stages and --devices (use only one)");
-    }
-    a.opt["stages"] = a.opt["devices"];
-    a.opt.erase("devices");
-  }
-  if (a.opt.count("max-slots")) {
-    if (a.opt.count("slots") && a.opt["slots"] != a.opt["max-slots"]) {
-      fail("conflicting options --slots and --max-slots (use only one)");
-    }
-    a.opt["slots"] = a.opt["max-slots"];
-    a.opt.erase("max-slots");
-  }
-  if (a.opt.count("temp")) {
-    if (a.opt.count("temperature") && a.opt["temperature"] != a.opt["temp"]) {
-      fail("conflicting options --temperature and --temp (use only one)");
-    }
-    a.opt["temperature"] = a.opt["temp"];
-    a.opt.erase("temp");
-  }
-  if (a.opt.count("chat-template")) {
-    if (a.opt.count("template") && a.opt["template"] != a.opt["chat-template"]) {
-      fail("conflicting options --template and --chat-template (use only one)");
-    }
-    a.opt["template"] = a.opt["chat-template"];
-    a.opt.erase("chat-template");
-  }
   // Normalize `--ctx auto` / `--max-context auto` -> `ctx-auto = "1"` so auto-budget runs cleanly across all backends.
-  for (const char* ck : {"ctx", "max-context"}) {
-    if (a.opt.count(ck) && to_lower_copy(a.opt[ck]) == "auto") {
-      a.opt.erase("ctx");
-      a.opt.erase("max-context");
-      a.opt["ctx-auto"] = "1";
-      break;
-    }
+  if (a.opt.count("ctx") && to_lower_copy(a.opt["ctx"]) == "auto") {
+    a.opt.erase("ctx");
+    a.opt["ctx-auto"] = "1";
   }
   plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;

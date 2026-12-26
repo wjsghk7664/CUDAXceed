@@ -405,23 +405,28 @@ void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4) {
   for (char& c : low) {
     if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
   }
-  if (low == "auto" || low == "int8" || low == "i8" || low == "q8" || low == "fp8" || low == "k16v8") {
+  if (low == "auto" || low == "int8" || low == "i8" || low == "q8" || low == "fp8" || low == "k16v8" ||
+      low == "kv_int8" || low == "kv-int8" || low == "kv_i8" || low == "kv-i8" ||
+      low == "kv_k16v8" || low == "kv-k16v8") {
     kv_fp4 = false;
     kv_q8 = true;
     return;
   }
-  if (low == "fp16" || low == "f16") {
+  if (low == "fp16" || low == "f16" || low == "kv_fp16" || low == "kv-fp16" ||
+      low == "kv_f16" || low == "kv-f16") {
     kv_fp4 = false;
     kv_q8 = false;
     return;
   }
-  if (low == "q4" || low == "fp4" || low == "k8v4" || low == "nvfp4" || low == "nvfp4-raw" ||
-      low == "nvfp4_raw" || low == "nvfp4-fwht" || low == "nvfp4_fwht") {
+  if (low == "q4" || low == "fp4" || low == "int4" || low == "i4" || low == "k8v4" ||
+      low == "nvfp4" || low == "nvfp4-raw" || low == "nvfp4_raw" || low == "nvfp4-fwht" || low == "nvfp4_fwht" ||
+      low == "kv_q4" || low == "kv-q4" || low == "kv_fp4" || low == "kv-fp4" ||
+      low == "kv_int4" || low == "kv-int4" || low == "kv_k8v4" || low == "kv-k8v4") {
     kv_fp4 = true;
     kv_q8 = true;
     return;
   }
-  vx::fail("invalid or unsupported --kv-mode '{}' (expected auto, fp16/f16, int8/i8/q8/fp8, or fp4/q4/nvfp4)",
+  vx::fail("invalid or unsupported --kv-mode '{}' (expected auto, fp16/f16, int8/i8/q8/fp8, or fp4/q4/int4/nvfp4)",
            mode_str);
 }
 
@@ -1634,19 +1639,91 @@ int cmd_vision_check(int argc, char** argv) {
   return 0;
 }
 
-std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
+struct PreparedCliDrafter {
+  bool requested = false;       // drafter_arg is a path (not empty / "suffix" / "none")
+  bool is_dflash = false;       // true for both GGUF DFlash and HF SafeTensors DFlash
+  bool is_safetensors = false;  // true when loaded from HF SafeTensors dir/file
+  std::filesystem::path safetensors_path;
+  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
+  std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;  // non-DFlash companion AR drafter (when enabled)
+  uint64_t vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
+
+  bool has_dflash_source() const { return is_dflash && (is_safetensors || draft_mf != nullptr); }
+
+  uint64_t estimate_vram(int ctx, int slots) const {
+    if (!has_dflash_source()) return vram_reserve;
+    const uint64_t base = is_safetensors
+                              ? axd::spec::estimate_dflash_safetensors_vram_bytes(safetensors_path, ctx, slots)
+                              : axd::spec::estimate_dflash_vram_bytes(*draft_mf, ctx, slots);
+    return base + svd_head_vram_extra;
+  }
+
+  void clear_source() {
+    draft_mf.reset();
+    safetensors_path.clear();
+    is_safetensors = false;
+  }
+};
+
+PreparedCliDrafter prepare_cli_drafter(const std::string& drafter_arg,
+                                       const std::string& draft_svd_head_arg,
+                                       const std::string& model_path,
+                                       bool is_fitq1_model,
+                                       const axd::model::DenseModelSpec& target_spec,
+                                       int max_ctx,
+                                       int max_slots,
+                                       bool allow_companion_ar) {
+  PreparedCliDrafter out;
+  if (drafter_arg.empty() || drafter_arg == "suffix" || drafter_arg == "none") return out;
+  out.requested = true;
+
+  const std::filesystem::path dpath = vx::platform::utf8_path(drafter_arg);
+  if (axd::spec::is_dflash_safetensors_dir(dpath)) {
+    out.is_dflash = true;
+    out.is_safetensors = true;
+    out.safetensors_path = dpath;
+    out.resolved_svd_head =
+        resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &out.svd_head_vram_extra);
+    out.vram_reserve = out.estimate_vram(max_ctx, max_slots);
+    return out;
+  }
+
+  out.draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(dpath));
+  if (axd::spec::is_dflash_gguf(*out.draft_mf)) {
+    out.is_dflash = true;
+    out.resolved_svd_head =
+        resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &out.svd_head_vram_extra);
+    out.vram_reserve = out.estimate_vram(max_ctx, max_slots);
+    return out;
+  }
+
+  if (allow_companion_ar) {
+    const auto d_bound = axd::model::bind_dense_gguf(*out.draft_mf);
+    if (d_bound.spec.n_vocab != target_spec.n_vocab) {
+      vx::fail("companion drafter n_vocab ({}) != target n_vocab ({})",
+               d_bound.spec.n_vocab, target_spec.n_vocab);
+    }
+    out.vram_reserve = d_bound.spec.total_model_bytes() + 264ull * 1024 * 1024;
+    out.draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
+        axd::ref::load_raw_weights_from_gguf(*out.draft_mf, d_bound));
+  } else {
+    out.draft_mf.reset();
+  }
+  return out;
+}
+
+std::unique_ptr<axd::spec::DFlashDrafter> init_dflash_drafter_or_fallback(
     const char* cmd_name,
     axd::plan::ParallelPref parallel_pref,
-    std::unique_ptr<vx::gguf::ModelFiles>& draft_mf,
+    PreparedCliDrafter& draft,
     axd::engine::HybridDenseEngine& target_eng,
     int device,
     int max_ctx,
     int max_slots,
-    uint64_t drafter_vram_reserve,
-    bool& use_dflash,
-    int* spec_window_to_reset_ar = nullptr,
-    const std::string& svd_head_path = {}) {
-  if (!use_dflash || !draft_mf) return nullptr;
+    int* spec_window_to_reset_ar = nullptr) {
+  if (!draft.has_dflash_source()) return nullptr;
   if (!target_eng.supports_dflash()) {
     if (parallel_pref == axd::plan::ParallelPref::Pipeline) {
       vx::fail(
@@ -1658,14 +1735,21 @@ std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
         "[DFLASH] WARNING (%s): active target backend does not support DFlash target-layer taps "
         "(e.g. multi-GPU Pipeline Parallelism); disabling DFlash and falling back to Pure AR\n",
         cmd_name);
-    use_dflash = false;
-    draft_mf.reset();
+    draft.is_dflash = false;
+    draft.clear_source();
     if (spec_window_to_reset_ar) *spec_window_to_reset_ar = 1;
     return nullptr;
   }
   const auto td0 = std::chrono::steady_clock::now();
-  auto dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots, svd_head_path);
-  draft_mf.reset();
+  std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
+  if (draft.is_safetensors) {
+    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(
+        draft.safetensors_path, target_eng, device, max_ctx, max_slots, draft.resolved_svd_head);
+  } else {
+    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(
+        *draft.draft_mf, target_eng, device, max_ctx, max_slots, draft.resolved_svd_head);
+  }
+  draft.clear_source();
   const auto td1 = std::chrono::steady_clock::now();
   std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, svd_head=%s, reserve=%.1f MiB) in %.2f s\n",
               dflash_eng->spec().name.c_str(),
@@ -1674,7 +1758,7 @@ std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
               dflash_eng->max_slots(),
               dflash_eng->spec().mask_token_id,
               dflash_eng->has_svd_draft_head() ? "on" : "off",
-              drafter_vram_reserve / 1048576.0,
+              draft.vram_reserve / 1048576.0,
               std::chrono::duration<double>(td1 - td0).count());
   return dflash_eng;
 }
@@ -1971,35 +2055,10 @@ int cmd_run(int argc, char** argv) {
                                              model_spec.family == axd::model::Family::DeepSeek ||
                                              model_spec.chat_template_hint != axd::model::ChatTemplateKind::Auto));
 
-  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
-  std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
   std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
-  bool use_dflash = false;
-
-  uint64_t drafter_vram_reserve = 0;
-  uint64_t svd_head_vram_extra = 0;
-  std::string resolved_svd_head;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-  if (use_companion) {
-    draft_mf = std::make_unique<vx::gguf::ModelFiles>(
-        vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
-    if (axd::spec::is_dflash_gguf(*draft_mf)) {
-      use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
-      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
-      drafter_vram_reserve += svd_head_vram_extra;
-    } else {
-      const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
-      if (d_bound.spec.n_vocab != model_spec.n_vocab) {
-        vx::fail("companion drafter n_vocab ({}) != target n_vocab ({})",
-                 d_bound.spec.n_vocab, model_spec.n_vocab);
-      }
-      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 264ull * 1024 * 1024;
-      draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
-          axd::ref::load_raw_weights_from_gguf(*draft_mf, d_bound));
-    }
-  }
+  PreparedCliDrafter draft = prepare_cli_drafter(
+      drafter_arg, draft_svd_head_arg, model_path, is_fitq1_model, model_spec, max_ctx, 1, /*allow_companion_ar=*/true);
 
   uint64_t vision_vram_reserve = 0;
   if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
@@ -2026,11 +2085,11 @@ int cmd_run(int argc, char** argv) {
   popts.tp_link_mode = tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((devices_list.size() == 2 || devices_list.size() == 4) &&
-       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
+       parallel_pref != axd::plan::ParallelPref::Pipeline && draft.is_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
-  popts.drafter_loaded = use_companion;
-  popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.drafter_loaded = draft.requested;
+  popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
@@ -2042,17 +2101,17 @@ int cmd_run(int argc, char** argv) {
         model_spec, hw, popts, {},
         [&](int cand_ctx, axd::plan::PlanOptions& po) {
           if (force_paged_kv && paged_kv_tokens == 0) po.paged_kv_pool_tokens = cand_ctx;
-          if (use_dflash && draft_mf) {
-            po.drafter_vram_bytes = axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, 1) + svd_head_vram_extra;
+          if (draft.has_dflash_source()) {
+            po.drafter_vram_bytes = draft.estimate_vram(cand_ctx, 1);
             po.drafter_loaded = true;
           }
         });
     max_ctx = rec.recommended_context;
     popts.max_context = max_ctx;
     if (force_paged_kv && paged_kv_tokens == 0) popts.paged_kv_pool_tokens = max_ctx;
-    if (use_dflash && draft_mf) {
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1) + svd_head_vram_extra;
-      popts.drafter_vram_bytes = drafter_vram_reserve;
+    if (draft.has_dflash_source()) {
+      draft.vram_reserve = draft.estimate_vram(max_ctx, 1);
+      popts.drafter_vram_bytes = draft.vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
                 max_ctx, hw.gpu_name.c_str(), rec.reason.c_str());
@@ -2061,7 +2120,7 @@ int cmd_run(int argc, char** argv) {
   }
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
-                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+                              (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
@@ -2083,7 +2142,7 @@ int cmd_run(int argc, char** argv) {
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
-  ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
+  ecfg.reserved_vram_after_engine = draft.vram_reserve + vision_vram_reserve;
   if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
@@ -2140,19 +2199,18 @@ int cmd_run(int argc, char** argv) {
     if (prompt_files.empty()) return 0;
   }
 
-  if (use_dflash && draft_mf) {
-    dflash_eng = maybe_create_dflash_drafter(
-        "vx dense run", parallel_pref, draft_mf, target_eng, device, max_ctx, 1,
-        drafter_vram_reserve, use_dflash, nullptr, resolved_svd_head);
-  } else if (use_companion && draft_rw) {
+  if (draft.has_dflash_source()) {
+    dflash_eng = init_dflash_drafter_or_fallback(
+        "vx dense run", parallel_pref, draft, target_eng, device, max_ctx, 1, nullptr);
+  } else if (draft.requested && draft.draft_rw) {
     const auto dplan = build_companion_drafter_plan(
-        draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
+        draft.draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
     decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
-    draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
-    draft_rw.reset();
-    draft_mf.reset();
+    draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft.draft_rw, dplan, decfg);
+    draft.draft_rw.reset();
+    draft.clear_source();
   }
 
   std::unique_ptr<axd::vision::VisionEncoder> vision_eng;
@@ -2598,33 +2656,10 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
 
   int max_ctx = lp.max_ctx;
   int eff_spec_w = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
-
-  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
-  std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
-  bool use_dflash = false;
-  uint64_t drafter_vram_reserve = 0;
-  uint64_t svd_head_vram_extra = 0;
-  std::string resolved_svd_head;
-  const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
-  if (use_companion) {
-    draft_mf = std::make_unique<vx::gguf::ModelFiles>(
-        vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
-    if (axd::spec::is_dflash_gguf(*draft_mf)) {
-      use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots);
-      resolved_svd_head = resolve_draft_svd_head_path(lp.draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
-      drafter_vram_reserve += svd_head_vram_extra;
-    } else {
-      const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
-      if (d_bound.spec.n_vocab != model_spec.n_vocab) {
-        vx::fail("companion drafter n_vocab ({}) != target n_vocab ({})",
-                 d_bound.spec.n_vocab, model_spec.n_vocab);
-      }
-      drafter_vram_reserve = d_bound.spec.total_model_bytes() + 264ull * 1024 * 1024;
-      draft_rw = std::make_unique<axd::ref::RawDenseWeights>(
-          axd::ref::load_raw_weights_from_gguf(*draft_mf, d_bound));
-    }
-  }
+  const int eff_df_slots = (lp.dflash_slots > 0) ? std::min(lp.dflash_slots, lp.max_slots) : lp.max_slots;
+  PreparedCliDrafter draft = prepare_cli_drafter(
+      drafter_arg, lp.draft_svd_head_arg, model_path, is_fitq1_model, model_spec, max_ctx, eff_df_slots,
+      /*allow_companion_ar=*/true);
 
   uint64_t vision_vram_reserve = 0;
   if (!mmproj_path.empty()) {
@@ -2665,11 +2700,11 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.tp_link_mode = lp.tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((lp.devices_list.size() == 2 || lp.devices_list.size() == 4) &&
-       lp.parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
+       lp.parallel_pref != axd::plan::ParallelPref::Pipeline && draft.is_dflash);
   popts.gpu_share = lp.gpu_share;
   populate_dense_device_hints(popts, pr);
-  popts.drafter_loaded = use_companion;
-  popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.drafter_loaded = draft.requested;
+  popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = lp.vram_margin_bytes;
@@ -2684,8 +2719,8 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
           if (lp.force_paged_kv && lp.paged_kv_tokens == 0) {
             po.paged_kv_pool_tokens = std::max(1, cand_ctx * std::max(1, lp.max_slots));
           }
-          if (use_dflash && draft_mf) {
-            po.drafter_vram_bytes = axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, lp.max_slots) + svd_head_vram_extra;
+          if (draft.has_dflash_source()) {
+            po.drafter_vram_bytes = draft.estimate_vram(cand_ctx, eff_df_slots);
             po.drafter_loaded = true;
           }
         });
@@ -2694,9 +2729,9 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     if (lp.force_paged_kv && lp.paged_kv_tokens == 0) {
       popts.paged_kv_pool_tokens = std::max(1, max_ctx * std::max(1, lp.max_slots));
     }
-    if (use_dflash && draft_mf) {
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots) + svd_head_vram_extra;
-      popts.drafter_vram_bytes = drafter_vram_reserve;
+    if (draft.has_dflash_source()) {
+      draft.vram_reserve = draft.estimate_vram(max_ctx, eff_df_slots);
+      popts.drafter_vram_bytes = draft.vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for '%s' on %s (%s)\n",
                 max_ctx, resolved_id.c_str(), hw.gpu_name.c_str(), rec.reason.c_str());
@@ -2706,7 +2741,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
 
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (lp.spec_m <= 0) &&
-                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+                              (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   if (auto_wide_spec) {
     eff_spec_w = 32;
     popts.spec_window_m = 32;
@@ -2731,7 +2766,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   ecfg.cpu_threads = lp.threads;
   ecfg.lora_adapters = load_lora_specs(lp.lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
-  ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
+  ecfg.reserved_vram_after_engine = draft.vram_reserve + vision_vram_reserve;
   if (lp.exact_fp32) ecfg.exact_fp32_fitq = true;
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -2759,20 +2794,18 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   }
   std::printf(")\n");
 
-  if (use_dflash && draft_mf && lp.dflash_slots >= 0) {
-    const int eff_df_slots = (lp.dflash_slots > 0) ? std::min(lp.dflash_slots, lp.max_slots) : lp.max_slots;
-    rt->dflash_drafter = maybe_create_dflash_drafter(
-        "vx dense serve", lp.parallel_pref, draft_mf, *rt->target, lp.device, max_ctx, eff_df_slots,
-        drafter_vram_reserve, use_dflash, &eff_spec_w, resolved_svd_head);
-  } else if (use_companion && draft_rw) {
+  if (draft.has_dflash_source() && lp.dflash_slots >= 0) {
+    rt->dflash_drafter = init_dflash_drafter_or_fallback(
+        "vx dense serve", lp.parallel_pref, draft, *rt->target, lp.device, max_ctx, eff_df_slots, &eff_spec_w);
+  } else if (draft.requested && draft.draft_rw) {
     const auto dplan = build_companion_drafter_plan(
-        draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.vram_margin_bytes);
+        draft.draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
     decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
-    rt->companion_drafter = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
-    draft_rw.reset();
-    draft_mf.reset();
+    rt->companion_drafter = std::make_unique<axd::engine::HybridDenseEngine>(*draft.draft_rw, dplan, decfg);
+    draft.draft_rw.reset();
+    draft.clear_source();
   }
 
   if (!mmproj_path.empty()) {
@@ -3528,21 +3561,9 @@ int cmd_chat(int argc, char** argv) {
   }
   axd::tok::Tokenizer tok(std::move(vocab_cfg));
 
-  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
-  uint64_t drafter_vram_reserve = 0;
-  uint64_t svd_head_vram_extra = 0;
-  std::string resolved_svd_head;
-  bool use_dflash = false;
-  if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
-    draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
-    if (axd::spec::is_dflash_gguf(*draft_mf)) {
-      use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
-      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
-      drafter_vram_reserve += svd_head_vram_extra;
-    }
-  }
+  PreparedCliDrafter draft = prepare_cli_drafter(
+      drafter_arg, draft_svd_head_arg, model_path, is_fitq1_model, model_spec, max_ctx, 1, /*allow_companion_ar=*/false);
 
   auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
   const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
@@ -3562,11 +3583,11 @@ int cmd_chat(int argc, char** argv) {
   popts.tp_link_mode = tp_link_mode;
   popts.tp_keep_full_head_on_rank0 =
       ((devices_list.size() == 2 || devices_list.size() == 4) &&
-       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
+       parallel_pref != axd::plan::ParallelPref::Pipeline && draft.is_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
-  popts.drafter_loaded = use_dflash;
-  popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.drafter_loaded = draft.is_dflash;
+  popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.enforce_host_ram_preflight = true;
@@ -3575,17 +3596,17 @@ int cmd_chat(int argc, char** argv) {
         model_spec, hw, popts, {},
         [&](int cand_ctx, axd::plan::PlanOptions& po) {
           if (force_paged_kv && paged_kv_tokens == 0) po.paged_kv_pool_tokens = cand_ctx;
-          if (use_dflash && draft_mf) {
-            po.drafter_vram_bytes = axd::spec::estimate_dflash_vram_bytes(*draft_mf, cand_ctx, 1) + svd_head_vram_extra;
+          if (draft.has_dflash_source()) {
+            po.drafter_vram_bytes = draft.estimate_vram(cand_ctx, 1);
             po.drafter_loaded = true;
           }
         });
     max_ctx = rec.recommended_context;
     popts.max_context = max_ctx;
     if (force_paged_kv && paged_kv_tokens == 0) popts.paged_kv_pool_tokens = max_ctx;
-    if (use_dflash && draft_mf) {
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1) + svd_head_vram_extra;
-      popts.drafter_vram_bytes = drafter_vram_reserve;
+    if (draft.has_dflash_source()) {
+      draft.vram_reserve = draft.estimate_vram(max_ctx, 1);
+      popts.drafter_vram_bytes = draft.vram_reserve;
     }
     std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
                 max_ctx, hw.gpu_name.c_str(), rec.reason.c_str());
@@ -3594,7 +3615,7 @@ int cmd_chat(int argc, char** argv) {
   }
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
-                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+                              (draft.is_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   if (auto_wide_spec) {
     popts.spec_window_m = 32;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
@@ -3612,7 +3633,7 @@ int cmd_chat(int argc, char** argv) {
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
-  ecfg.reserved_vram_after_engine = drafter_vram_reserve;
+  ecfg.reserved_vram_after_engine = draft.vram_reserve;
   if (exact_fp32) ecfg.exact_fp32_fitq = true;
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -3627,10 +3648,9 @@ int cmd_chat(int argc, char** argv) {
     gguf_bound.reset();
     mf_holder.reset();
   }
-  if (use_dflash && draft_mf) {
-    dflash_eng = maybe_create_dflash_drafter(
-        "vx dense chat", parallel_pref, draft_mf, *target_eng, device, max_ctx, 1,
-        drafter_vram_reserve, use_dflash, &popts.spec_window_m, resolved_svd_head);
+  if (draft.has_dflash_source()) {
+    dflash_eng = init_dflash_drafter_or_fallback(
+        "vx dense chat", parallel_pref, draft, *target_eng, device, max_ctx, 1, &popts.spec_window_m);
   }
 
   axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get());
@@ -4044,21 +4064,12 @@ int cmd_bench_serve(int argc, char** argv) {
   }
   axd::tok::Tokenizer tok(std::move(vocab_cfg));
 
-  std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
-  uint64_t drafter_vram_reserve = 0;
-  uint64_t svd_head_vram_extra = 0;
-  std::string resolved_svd_head;
-  bool use_dflash = false;
-  if (!drafter_arg.empty() && drafter_arg != "none" && drafter_arg != "suffix") {
-    draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
-    if (axd::spec::is_dflash_gguf(*draft_mf)) {
-      use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, max_slots);
-      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
-      drafter_vram_reserve += svd_head_vram_extra;
-    }
-  }
+  const int eff_df_slots = (dflash_slots_req > 0) ? std::min(dflash_slots_req, max_slots) : max_slots;
+  PreparedCliDrafter draft = prepare_cli_drafter(
+      drafter_arg, draft_svd_head_arg, model_path, is_fitq1_model, model_spec, max_ctx, eff_df_slots,
+      /*allow_companion_ar=*/false);
+  bool& use_dflash = draft.is_dflash;
 
   auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
   const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
@@ -4084,7 +4095,7 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_loaded = use_dflash;
-  popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.drafter_vram_bytes = draft.vram_reserve;
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.enforce_host_ram_preflight = true;
@@ -4106,7 +4117,7 @@ int cmd_bench_serve(int argc, char** argv) {
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
   ecfg.engram_adapter = engram_adapter;
-  ecfg.reserved_vram_after_engine = drafter_vram_reserve;
+  ecfg.reserved_vram_after_engine = draft.vram_reserve;
   if (exact_fp32) ecfg.exact_fp32_fitq = true;
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
@@ -4121,11 +4132,9 @@ int cmd_bench_serve(int argc, char** argv) {
     gguf_bound.reset();
     mf_holder.reset();
   }
-  if (use_dflash && draft_mf && dflash_slots_req >= 0) {
-    const int eff_df_slots = (dflash_slots_req > 0) ? std::min(dflash_slots_req, max_slots) : max_slots;
-    dflash_eng = maybe_create_dflash_drafter(
-        "vx dense bench-serve", parallel_pref, draft_mf, *target_eng, device, max_ctx, eff_df_slots,
-        drafter_vram_reserve, use_dflash, nullptr, resolved_svd_head);
+  if (draft.has_dflash_source() && dflash_slots_req >= 0) {
+    dflash_eng = init_dflash_drafter_or_fallback(
+        "vx dense bench-serve", parallel_pref, draft, *target_eng, device, max_ctx, eff_df_slots, nullptr);
   }
 
   // Encode all prompt items (optionally prepending a shared system prefix to exercise Radix Prefix Sharing)
@@ -4519,6 +4528,13 @@ int run_dense_cli(int raw_argc, char** raw_argv) {
     if (cmd == "bench-serve" || cmd == "serve-bench") return cmd_bench_serve(argc, argv);
     if (cmd == "chat" || cmd == "repl") return cmd_chat(argc, argv);
     if (cmd == "serve" || cmd == "server") return cmd_serve(argc, argv);
+#else
+    if (cmd == "kcheck" || cmd == "gpu-kcheck" || cmd == "vision-check" || cmd == "speedbench" ||
+        cmd == "quantize" || cmd == "run" || cmd == "bench" || cmd == "vx-prefill" || cmd == "prefill" ||
+        cmd == "bench-serve" || cmd == "serve-bench" || cmd == "chat" || cmd == "repl" ||
+        cmd == "serve" || cmd == "server") {
+      vx::fail("'{} {}' requires a CUDA build (this binary was built without CUDA)", CX_DENSE_CLI_NAME, cmd);
+    }
 #endif
     static const std::vector<std::string> kSubcommands = {
         "pull", "list", "ls", "rm", "remove", "probe", "plan", "inspect",

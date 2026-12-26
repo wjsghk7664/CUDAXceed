@@ -49,6 +49,7 @@
 #include "kern/fitq_sp.cuh"
 #include "server/openai_server.h"
 #include "server/protocol_adapters.h"
+#include "spec/batch_scheduler.h"
 
 namespace axd::server {
 bool validate_openai_tool_strict_field(const JsonValue& tool_fn_obj, std::string& err_out);
@@ -4256,6 +4257,146 @@ void test_issue9_tools_spec_policy_and_diagnostics() {
   std::printf(" [PASS] Issue #9 Tool-Calling DFlash-2 Policy, Multi-Token BodyTool Transition & Spec Diagnostics\n");
 }
 
+void test_v101_codex_r1_fixes() {
+  // 1. P1 #2: Dense DFlash paged-KV step advance clamping prevents false 503 kv_pool_exhausted near pool limit.
+  {
+    // Codex R1 exact repro: 4096 paged KV tokens (256 blocks of 16), cur_len=4000 (250 blocks used, 6 free),
+    // max_tokens=8, window_size=16, df_block_cap=16, max_spec_window=32, eff_C=1 => max_b_per_slot=256.
+    const int blocks_avail = 6;
+    axd::spec::PagedDecodeSlotBudget sb_linear{4000, 4096, 8, 16, /*c1_ddtree_eligible=*/false};
+    const int adv_linear = axd::spec::compute_paged_decode_step_advance(
+        /*run_dflash=*/true, sb_linear, /*df_block_cap=*/16, /*max_spec_window=*/32, /*max_b_per_slot=*/256);
+    const int blks_linear = axd::spec::compute_paged_decode_new_blocks(sb_linear.cur_len, adv_linear, 16);
+    AXD_EXPECT(adv_linear == 8 && blks_linear == 1 && blks_linear <= blocks_avail,
+               "R1 P1 #2: single-slot DFlash linear advance clamped to rem_gen=8 (1 block <= 6 avail, never 16 blocks)");
+
+    axd::spec::PagedDecodeSlotBudget sb_ddtree{4000, 4096, 8, 16, /*c1_ddtree_eligible=*/true};
+    const int adv_ddtree = axd::spec::compute_paged_decode_step_advance(
+        /*run_dflash=*/true, sb_ddtree, /*df_block_cap=*/16, /*max_spec_window=*/32, /*max_b_per_slot=*/256);
+    const int blks_ddtree = axd::spec::compute_paged_decode_new_blocks(sb_ddtree.cur_len, adv_ddtree, 16);
+    AXD_EXPECT(adv_ddtree == 9 && blks_ddtree == 1 && blks_ddtree <= blocks_avail,
+               "R1 P1 #2: single-slot C=1 DDTree advance clamped to rem_gen+1=9 (1 block <= 6 avail)");
+
+    // Context-limit clamp near max_ctx: cur_len=4090, max_ctx=4096 => rem_ctx=5 => 0 new blocks inside block 256.
+    axd::spec::PagedDecodeSlotBudget sb_ctx{4090, 4096, 64, 16, /*c1_ddtree_eligible=*/false};
+    const int adv_ctx = axd::spec::compute_paged_decode_step_advance(true, sb_ctx, 16, 32, 256);
+    const int blks_ctx = axd::spec::compute_paged_decode_new_blocks(sb_ctx.cur_len, adv_ctx, 16);
+    AXD_EXPECT(adv_ctx == 5 && blks_ctx == 0,
+               "R1 P1 #2: step advance clamped by rem_ctx near max_ctx");
+
+    // Drafter block_size cap & non-DFlash decode=1.
+    axd::spec::PagedDecodeSlotBudget sb_df{1000, 4096, 128, 32, /*c1_ddtree_eligible=*/false};
+    AXD_EXPECT(axd::spec::compute_paged_decode_step_advance(true, sb_df, 8, 32, 256) == 8,
+               "R1 P1 #2: linear DFlash clamped by df_block_cap");
+    AXD_EXPECT(axd::spec::compute_paged_decode_step_advance(false, sb_df, 16, 32, 256) == 1,
+               "R1 P1 #2: non-DFlash decode advances by 1 token");
+  }
+
+  // 2. P1 #4: BoundedStreamQueue decouples GPU token producer from stalled HTTP SSE consumer.
+  {
+    // 2a. Normal FIFO delivery + clean close.
+    axd::server::BoundedStreamQueue q(128);
+    AXD_EXPECT(q.push("hdr\r\n") && q.push("data: a\n\n") && q.push("data: b\n\n"),
+               "R1 P1 #4: BoundedStreamQueue accepts chunks within byte cap");
+    q.close();
+    std::string out;
+    AXD_EXPECT(q.pop_wait_for(50, out) == axd::server::BoundedStreamQueue::PopStatus::Chunk && out == "hdr\r\n" &&
+                   q.pop_wait_for(50, out) == axd::server::BoundedStreamQueue::PopStatus::Chunk && out == "data: a\n\n" &&
+                   q.pop_wait_for(50, out) == axd::server::BoundedStreamQueue::PopStatus::Chunk && out == "data: b\n\n" &&
+                   q.pop_wait_for(50, out) == axd::server::BoundedStreamQueue::PopStatus::Closed &&
+                   q.queued_bytes() == 0 && !q.is_cancelled() && !q.overflowed(),
+               "R1 P1 #4: BoundedStreamQueue preserves FIFO order and reports Closed cleanly");
+
+    // 2b. Stalled consumer overflow: producer NEVER blocks, cancels ONLY this queue immediately.
+    axd::server::BoundedStreamQueue q_ovf(64);
+    AXD_EXPECT(q_ovf.push(std::string(32, 'x')) && q_ovf.push(std::string(32, 'y')),
+               "R1 P1 #4: queue fills up to exact byte cap");
+    const bool over_ok = q_ovf.push(std::string(1, 'z'));
+    AXD_EXPECT(!over_ok && q_ovf.overflowed() && q_ovf.is_cancelled(),
+               "R1 P1 #4: stalled-consumer overflow fails fast (non-blocking) and marks cancelled + overflowed");
+    AXD_EXPECT(q_ovf.pop_wait_for(10, out) == axd::server::BoundedStreamQueue::PopStatus::Cancelled,
+               "R1 P1 #4: consumer observes Cancelled after overflow");
+
+    // 2c. Consumer disconnect / SIGINT cancel wakes & stops producer immediately.
+    axd::server::BoundedStreamQueue q_can(1024);
+    std::atomic<bool> prod_stopped{false};
+    std::thread prod([&]() {
+      for (int i = 0; i < 100000; ++i) {
+        if (!q_can.push("tok")) {
+          prod_stopped.store(true, std::memory_order_release);
+          return;
+        }
+        std::this_thread::yield();
+      }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    q_can.cancel();
+    prod.join();
+    AXD_EXPECT(prod_stopped.load() && q_can.is_cancelled() && q_can.queued_bytes() == 0,
+               "R1 P1 #4: consumer cancel stops producer immediately and frees queued bytes");
+  }
+
+  // 3. P1 #5: Gemma 4 assistant prefill (`continue_final == true`) initializes parser in Content, NOT Thought!
+  {
+    using namespace axd::server;
+    std::vector<ChatMessage> prefill_msgs;
+    prefill_msgs.push_back(ChatMessage{"user", "What is 2+2?", {}, "", "", {}, {}});
+    prefill_msgs.push_back(ChatMessage{"assistant", "The answer is ", {}, "", "", {}, {}});
+
+    ChatFormatOptions opts;
+    opts.enable_thinking = true;
+    MuseInitialChannel muse_ch = MuseInitialChannel::User;
+    bool gemma4_in_thought = true;
+    const std::string prompt_no_tools = format_chat_messages(
+        axd::model::Family::Gemma4, prefill_msgs, opts, &muse_ch, &gemma4_in_thought);
+    AXD_EXPECT(!gemma4_in_thought &&
+                   prompt_no_tools.find("<channel|>The answer is ") != std::string::npos &&
+                   prompt_no_tools.rfind("<turn|>") < prompt_no_tools.find("The answer is "),
+               "R1 P1 #5: Gemma 4 assistant prefill sets out_gemma4_in_thought=false and ends inside content channel");
+
+    Gemma4OutputStreamParser parser_prefill(
+        nullptr, {}, /*parse_channels=*/true, /*initial_in_thought=*/gemma4_in_thought);
+    MuseParsedChunk ch1, ch_tail;
+    parser_prefill.push_text("4", ch1);
+    parser_prefill.finish(ch_tail);
+    const std::string got_content = ch1.content_delta + ch_tail.content_delta;
+    const std::string got_reason = ch1.reasoning_delta + ch_tail.reasoning_delta;
+    AXD_EXPECT(got_content == "4" && got_reason.empty(),
+               "R1 P1 #5: Gemma 4 assistant prefill routes continuation '4' into content, NOT reasoning_content");
+
+    // Also verify Gemma 4 with tools active + assistant prefill!
+    ChatFormatOptions tool_opts = opts;
+    ToolDef td;
+    td.name = "calc";
+    td.description = "Calculator";
+    tool_opts.tools.push_back(td);
+    bool gemma4_in_thought_tools = true;
+    (void)format_chat_messages(
+        axd::model::Family::Gemma4, prefill_msgs, tool_opts, &muse_ch, &gemma4_in_thought_tools);
+    AXD_EXPECT(!gemma4_in_thought_tools,
+               "R1 P1 #5: Gemma 4 + tools assistant prefill also sets out_gemma4_in_thought=false");
+
+    // Contrast: normal turn ending with user message and enable_thinking=true MUST start in Thought.
+    std::vector<ChatMessage> normal_msgs;
+    normal_msgs.push_back(ChatMessage{"user", "What is 2+2?", {}, "", "", {}, {}});
+    bool gemma4_in_thought_norm = false;
+    (void)format_chat_messages(
+        axd::model::Family::Gemma4, normal_msgs, opts, &muse_ch, &gemma4_in_thought_norm);
+    AXD_EXPECT(gemma4_in_thought_norm,
+               "R1 P1 #5: Gemma 4 normal turn with enable_thinking=true sets out_gemma4_in_thought=true");
+    Gemma4OutputStreamParser parser_norm(
+        nullptr, {}, /*parse_channels=*/true, /*initial_in_thought=*/gemma4_in_thought_norm);
+    MuseParsedChunk nc1, nc2;
+    parser_norm.push_text("2+2=4<channel|>4", nc1);
+    parser_norm.finish(nc2);
+    AXD_EXPECT((nc1.reasoning_delta + nc2.reasoning_delta) == "2+2=4" &&
+                   (nc1.content_delta + nc2.content_delta) == "4",
+               "R1 P1 #5: Gemma 4 normal turn routes thought into reasoning_content and answer into content");
+  }
+
+  std::printf(" [PASS] v1.0.1 Codex R1 Fixes (DFlash Paged-KV Clamp, BoundedStreamQueue, Gemma 4 Prefill)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4282,6 +4423,7 @@ int main() {
     test_v040_usability_suite();
     test_engram_adapter_vxeg_and_tree_gather();
     test_issue9_tools_spec_policy_and_diagnostics();
+    test_v101_codex_r1_fixes();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

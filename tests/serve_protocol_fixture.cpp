@@ -8428,6 +8428,164 @@ void test_v101_server_coding_agents_and_webui() {
   sched.stop();
 }
 
+void test_v101_codex_r1_fixes() {
+  // P1 #3: Api::health() reads KV page telemetry exclusively from scheduler-published SchedStats
+  // (zero unsynchronized backend().kv_free_pages() / kv_total_pages() calls from HTTP threads!).
+  {
+    const std::string kTmpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    const auto vd = make_test_vocab(kTmpl);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    mc.max_context = 256;
+    mc.max_rows = 4;
+    mc.kv_pool_pages = 32;
+
+    struct ThreadCheckedKvBackend final : public vx::serve::Backend {
+      std::unique_ptr<vx::serve::Backend> inner;
+      std::atomic<bool> armed{false};
+      std::thread::id forbidden_tid{};
+      mutable std::atomic<int> forbidden_calls{0};
+      explicit ThreadCheckedKvBackend(const vx::serve::MockConfig& c) : inner(vx::serve::make_mock_backend(c)) {}
+      const vx::serve::BackendInfo& info() const override { return inner->info(); }
+      int open() override { return inner->open(); }
+      void close(int slot) override { inner->close(slot); }
+      int position(int slot) const override { return inner->position(slot); }
+      vx::serve::BackendStats stats() const override { return inner->stats(); }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override { inner->prefill(items); }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override { inner->decode(items); }
+      int kv_total_pages() const override {
+        if (armed.load(std::memory_order_acquire) && std::this_thread::get_id() == forbidden_tid) {
+          forbidden_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return inner->kv_total_pages();
+      }
+      int kv_free_pages() const override {
+        if (armed.load(std::memory_order_acquire) && std::this_thread::get_id() == forbidden_tid) {
+          forbidden_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return inner->kv_free_pages();
+      }
+    };
+
+    ThreadCheckedKvBackend be(mc);
+    vx::serve::SchedConfig sc;
+    sc.radix_cache = false;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "r1-kv-health";
+    vx::serve::Api api(sched, tok, &tmpl, nullptr, ac);
+
+    be.forbidden_tid = std::this_thread::get_id();
+    be.armed.store(true, std::memory_order_release);
+
+    const vx::serve::SchedStats st = sched.stats();
+    check(st.kv_total_pages == 32 && st.kv_free_pages == 32,
+          "R1 P1 #3: SchedStats publishes initial kv_total_pages/kv_free_pages snapshot");
+
+    for (int i = 0; i < 8; ++i) {
+      const auto hr = api.health();
+      check(hr.status == 200, "R1 P1 #3: Api::health() returns 200");
+      const json hj = json::parse(hr.body);
+      check(hj.contains("kv_used_pct") && hj["kv_used_pct"].is_number(),
+            "R1 P1 #3: Api::health() emits numeric kv_used_pct");
+    }
+    check(be.forbidden_calls.load() == 0,
+          "R1 P1 #3: Api::health() NEVER calls backend().kv_free_pages()/kv_total_pages() directly from caller/HTTP thread");
+
+    sched.stop();
+  }
+
+  // P1 #8: --config defaults cleanly yield to ALL CLI aliases (no false conflict), while genuine
+  // CLI-only conflicting alias pairs are still rejected!
+  {
+    const auto ts_tag = static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto cfg_path = std::filesystem::temp_directory_path() / ("vx_r1_alias_cfg_" + std::to_string(ts_tag) + ".json");
+    {
+      std::ofstream out(cfg_path, std::ios::binary);
+      out << R"({
+        "slots": 4,
+        "stages": "0,1",
+        "temperature": 0.7,
+        "template": "cfg.jinja",
+        "kv": "f16",
+        "ctx": 8192,
+        "cors-allow-origin": "https://cfg.example",
+        "model-id": "cfg-model",
+        "drafter": "cfg-draft.gguf",
+        "max-think-tokens": 128
+      })";
+    }
+    auto run_parse = [](std::vector<std::string> args) {
+      std::vector<char*> ptrs;
+      ptrs.reserve(args.size());
+      for (auto& s : args) ptrs.push_back(s.data());
+      return vx::serve::parse_serve_argv(static_cast<int>(ptrs.size()), ptrs.data(), 0);
+    };
+
+    const auto opts = run_parse({
+        "--config", cfg_path.string(),
+        "--max-slots", "1",
+        "--devices", "0",
+        "--temp", "0.2",
+        "--chat-template", "cli.jinja",
+        "--kv-mode", "int8",
+        "--max-context", "4096",
+        "--cors-origin", "https://cli.example",
+        "--alias", "cli-model",
+        "--dflash", "cli-draft.gguf",
+        "--reasoning-budget-tokens", "64",
+    });
+    check(opts.at("slots") == "1" && opts.at("stages") == "0" && opts.at("temperature") == "0.2" &&
+              opts.at("template") == "cli.jinja" && opts.at("kv") == "i8" && opts.at("ctx") == "4096" &&
+              opts.at("cors-allow-origin") == "https://cli.example" && opts.at("model-id") == "cli-model" &&
+              opts.at("drafter") == "cli-draft.gguf" && opts.at("max-think-tokens") == "64",
+          "R1 P1 #8: CLI aliases override --config canonical defaults without conflict");
+
+    // Verify config-only alias normalization (e.g. kv-mode: "int8" in config -> kv == "i8").
+    const auto cfg_alias_path = std::filesystem::temp_directory_path() / ("vx_r1_cfg_alias_" + std::to_string(ts_tag) + ".json");
+    {
+      std::ofstream out(cfg_alias_path, std::ios::binary);
+      out << R"({"max-slots": 3, "kv-mode": "int8", "temp": 0.4})";
+    }
+    const auto cfg_only = run_parse({"--config", cfg_alias_path.string()});
+    check(cfg_only.at("slots") == "3" && cfg_only.at("kv") == "i8" && cfg_only.at("temperature") == "0.4",
+          "R1 P1 #8: --config aliases normalize identically to CLI aliases");
+
+    // Verify genuine CLI-only self-conflicts are still rejected.
+    const std::vector<std::vector<std::string>> bad_cli_pairs = {
+        {"--slots", "4", "--max-slots", "1"},
+        {"--kv", "f16", "--kv-mode", "int8"},
+        {"--temperature", "0.7", "--temp", "0.2"},
+        {"--stages", "0,1", "--devices", "0"},
+        {"--template", "a.jinja", "--chat-template", "b.jinja"},
+        {"--ctx", "8192", "--max-context", "4096"},
+    };
+    for (const auto& pair : bad_cli_pairs) {
+      bool threw_conflict = false;
+      try {
+        (void)run_parse(pair);
+      } catch (const std::exception& e) {
+        threw_conflict = (std::string(e.what()).find("conflicting options") != std::string::npos);
+      }
+      check(threw_conflict, "R1 P1 #8: genuine CLI self-conflict rejected");
+    }
+
+    // Identical canonicalized kv values on CLI (--kv int8 --kv-mode i8) do not falsely conflict.
+    const auto same_kv = run_parse({"--kv", "int8", "--kv-mode", "i8"});
+    check(same_kv.at("kv") == "i8", "R1 P1 #8: identical canonicalized --kv/--kv-mode values accepted");
+
+    std::error_code ec;
+    std::filesystem::remove(cfg_path, ec);
+    std::filesystem::remove(cfg_alias_path, ec);
+  }
+}
+
 int main() {
   try {
     test_think_without_prefill_and_budget();
@@ -8465,6 +8623,7 @@ int main() {
     test_v100_audit_moe_serve_regressions();
     test_utf8_partial_truncation_at_max_tokens();
     test_v101_server_coding_agents_and_webui();
+    test_v101_codex_r1_fixes();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

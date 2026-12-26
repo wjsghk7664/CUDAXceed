@@ -328,7 +328,7 @@ flowchart TD
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| **[docs/RELEASE_NOTES_v1.0.1.zh-CN.md](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 补丁发布说明：社区 GGUF 高速 GEMV、智能体服务加固、Linux/Windows 四分包发行与社区 PR 集成 |
+| **[docs/RELEASE_NOTES_v1.0.1.zh-CN.md](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 补丁发布说明：单一全架构 7-SM Linux CUDA 发行包（`499.99 MiB`）、Windows 四分包 zip、社区 GGUF 高速 GEMV、智能体服务加固与 5 个社区 PR 集成 |
 | **[docs/RELEASE_NOTES_v1.0.0.zh-CN.md](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | 完整 `v1.0.0` GA 发布说明、生态收敛汇总、`FITQ 2.0`（`v1.1`）路线图与 10 分支大版本升级映射 |
 | **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 完整 12 平台（13 份主汇总档案）已验证多架构基准测试表与横向对比 |
 | **[docs/ARCH_FORK_GUIDE.zh-CN.md](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 双轴 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 体系、全部 10 个分支配置及确定性 SSOT 导出机制 |

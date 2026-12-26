@@ -5446,8 +5446,8 @@ HttpReply Api::health() const {
                               : std::clamp(bi.max_context > 0 ? bi.max_context / 2 : 4096, 256, 4096);
   const char* kv_mode_s = bi.kv_mode ? kv_mode_name(*bi.kv_mode) : "fp16";
   double kv_used_pct = 0.0;
-  const int total_p = impl_->s.backend().kv_total_pages();
-  const int free_p = impl_->s.backend().kv_free_pages();
+  const int total_p = st.kv_total_pages;
+  const int free_p = st.kv_free_pages;
   if (total_p > 0 && free_p >= 0) {
     const int used_p = std::clamp(total_p - free_p, 0, total_p);
     kv_used_pct = std::round((1000.0 * static_cast<double>(used_p)) / static_cast<double>(total_p)) / 10.0;

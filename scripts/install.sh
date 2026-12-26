@@ -130,19 +130,19 @@ fi
 
 ASSET=""
 if [ "$VARIANT" = "host" ]; then
-  ASSET="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E "^${ASSET_PREFIX}-.*-${PLATFORM}-host\.tar\.gz$" | head -n 1 || true)"
+  ASSET="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E -- "^${ASSET_PREFIX}-.*-${PLATFORM}-host\.tar\.gz$" | head -n 1 || true)"
   if [ -z "$ASSET" ]; then
-    ASSET="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E "-${PLATFORM}-host\.tar\.gz$" | head -n 1 || true)"
+    ASSET="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E -- "-${PLATFORM}-host\.tar\.gz$" | head -n 1 || true)"
   fi
 else
-  CUDA_ASSETS="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E "-${PLATFORM}-cuda.*\.tar\.gz$" || true)"
+  CUDA_ASSETS="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E -- "-${PLATFORM}-cuda.*\.tar\.gz$" || true)"
   if [ -n "$ARCH_REQ" ]; then
     ASSET="$(printf '%s\n' "$CUDA_ASSETS" | grep -F -- "-${ARCH_REQ}.tar.gz" | head -n 1 || true)"
     if [ -z "$ASSET" ]; then
       ASSET="$(printf '%s\n' "$CUDA_ASSETS" | grep -F -- "${ARCH_REQ}" | head -n 1 || true)"
     fi
   else
-    CUDA_COUNT="$(printf '%s\n' "$CUDA_ASSETS" | grep -c '\.tar\.gz$' || true)"
+    CUDA_COUNT="$(printf '%s\n' "$CUDA_ASSETS" | grep -c -- '\.tar\.gz$' || true)"
     if [ "$CUDA_COUNT" -eq 1 ]; then
       ASSET="$(printf '%s\n' "$CUDA_ASSETS" | head -n 1)"
     elif [ "$CUDA_COUNT" -gt 1 ]; then
@@ -231,7 +231,12 @@ fi
 
 INSTALLED=0
 for bin_name in vx vx-serve vx-spec vx-tier vx-prefill vxd txd axd adx bxd; do
-  if [ -f "$BIN_SRC_DIR/$bin_name" ]; then
+  if [ -L "$BIN_SRC_DIR/$bin_name" ]; then
+    LINK_TARGET="$(readlink "$BIN_SRC_DIR/$bin_name")"
+    ln -snf "$LINK_TARGET" "$INSTALL_DIR/$bin_name"
+    echo "[$BRAND] Installed symlink $INSTALL_DIR/$bin_name -> $LINK_TARGET"
+    INSTALLED=$((INSTALLED + 1))
+  elif [ -f "$BIN_SRC_DIR/$bin_name" ]; then
     chmod +x "$BIN_SRC_DIR/$bin_name"
     cp -f "$BIN_SRC_DIR/$bin_name" "$INSTALL_DIR/$bin_name"
     echo "[$BRAND] Installed $INSTALL_DIR/$bin_name"
@@ -291,7 +296,7 @@ case ":$PATH:" in
     ADDED_RC=0
     for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
       if [ -f "$rc" ]; then
-        if ! grep -Fq "$INSTALL_DIR" "$rc"; then
+        if ! grep -Fq -- "$INSTALL_DIR" "$rc"; then
           printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$rc"
         fi
         ADDED_RC=1
