@@ -4,7 +4,7 @@
   <a href="RELEASE_NOTES_v1.0.1.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ja.md">日本語</a>
 </p>
 
-**CUDAXceed v1.0.1**은 `CUDAXceed`와 **10개 특화 파생 저장소 전체**(`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` 및 5개 경량 `*-Dense` 포크)에 동시 반영되는 첫 생태계 통합 패치 릴리즈입니다. `v1.0.0`을 기반으로 멀티콜 `vx` + fatbin 압축을 통한 단일 올인원 7-아키텍처 포터블 Linux CUDA 12.9 타볼(`499.99 MiB << 2 GiB`), 벡터화 커뮤니티 GGUF 고속 GEMV 커널(전 6개 아키텍처 `0 B` 스필), 프로덕션 코딩 에이전트 및 HTTP 서버 하드닝, Windows UTF-8 / WDDM TDR / 호스트 RAM 안전성 보강, 그리고 기여자 4명의 병합된 커뮤니티 PR 5건을 제공합니다.
+**CUDAXceed v1.0.1**은 `CUDAXceed`와 **10개 특화 파생 저장소 전체**(`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` 및 5개 경량 `*-Dense` 포크)에 동시 반영되는 첫 생태계 통합 패치 릴리즈입니다. `v1.0.0`을 기반으로 멀티콜 `vx` + fatbin 압축을 통한 단일 올인원 7-아키텍처 포터블 Linux CUDA 12.9 타볼(`499.99 MiB << 2 GiB`), 벡터화 커뮤니티 GGUF 고속 GEMV 커널(전 6개 아키텍처 `0 B` 스필), 프로덕션 코딩 에이전트 및 HTTP 서버 하드닝, Windows UTF-8 / WDDM TDR / 호스트 RAM 안전성 보강, 그리고 기여자 4명의 병합된 커뮤니티 PR 7건을 제공합니다.
 
 ---
 
@@ -45,12 +45,12 @@
 
 ## 2. 병합된 커뮤니티 Pull Request
 
-`CUDAXceed v1.0.1` 및 전 10개 파생 포크에 통합된 5건의 PR을 기여해 주신 4분의 커뮤니티 기여자께 감사드립니다:
+`CUDAXceed v1.0.1` 및 전 10개 파생 포크에 통합된 7건의 PR을 기여해 주신 4분의 커뮤니티 기여자께 감사드립니다:
 
 - **`@bsc00111130-droid`** (**`CUDAXceed#13`**, 머지 `8f21922` / 커밋 `a08f9c2`): `src/kern/registry.{h,cpp}`에서 FITQ/VTQ exact S1 레퍼런스 폴백이 특화 `dense2`/`hc3` 커널을 가리는 문제를 차단하고 `tests/plan_fixture.cpp`에 **`77`개 선택 불변식**을 고정했습니다.
 - **`@ALLOC20`** (**`VoltaXceed-Dense#13`**, 머지 `e440905b`, `VoltaXceed-Dense#12` 해결): `sm_70` TP=2 DFlash-2 기동 크래시를 수정하고(rank-0 풀 LM 헤드 + DFlash-2, rank-1 `VisionEncoder` VRAM 밸런싱), `sm_70` 텐서 코어 GQA `k_flash_spec_m8n8k4_d128_sm70`(`168` 레지스터, `0 B` 스필), `k_flash_prefill_m8n8k4_d128_sm70` 페이징 KV 지원, 128비트 P2P AllReduce(`k_tpn_cta_torq_fused_norm_rot128`, `sm_70`/`sm_86`/`sm_120a` 전체 `0 B` 스필), 하이브리드 호스트 프리필을 추가했습니다.
 - **`@SINANJJ-tech`** (**`CUDAXceed#12`**, 머지 `d5f5515`): GitHub Release `<2 GiB` 자산 용량 제한에 맞춰 프리빌트 CUDA 아카이브를 4-아키텍처 팩으로 분할하는 기반을 마련했습니다(Windows `.zip` 매트릭스에 유지되며 Linux는 `v1.0.1`에서 `499.99 MiB` 단일 올인원 7-아키텍처 멀티콜 타볼로 한 단계 더 통합).
-- **`@USSUERNAME`** (**`CUDAXceed#10`** 머지 `b357f1b` / `65e5faf` & **`CUDAXceed#11`** 머지 `29f0705` / `e2fc31a`): 초기 벡터화 `Q4_K` 고속 GEMV 경로 및 커뮤니티 DFlash GGUF 호환성을 추가하고, 토큰 한계 절단 시 미완성 UTF-8 바이트로 인한 `U+FFFD` 출력을 제거했습니다.
+- **`@USSUERNAME`** (**`CUDAXceed#10`** 머지 `b357f1b` / `65e5faf`, **`CUDAXceed#11`** 머지 `29f0705` / `e2fc31a`, **`CUDAXceed#14`** 머지 `b6b773d`, **`CUDAXceed#15`** 머지 `b55c3cd`): 초기 벡터화 `Q4_K` 고속 GEMV 경로 및 커뮤니티 DFlash GGUF 호환성을 추가하고, MoE(`#11`)·Dense(`#14`) 서버 양쪽의 토큰 한계 절단 시 미완성 UTF-8 바이트로 인한 `U+FFFD` 출력을 제거했으며, 번들 탐색 시 `dflash.target_layers` 별칭 및 음수 레이어 ID 검증(`#15`)을 보강했습니다.
 
 ---
 

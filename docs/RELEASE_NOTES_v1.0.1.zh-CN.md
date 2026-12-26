@@ -4,7 +4,7 @@
   <a href="RELEASE_NOTES_v1.0.1.md">English</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ja.md">日本語</a>
 </p>
 
-**CUDAXceed v1.0.1** 是面向 `CUDAXceed` 与全部 **10 个特化派生仓库**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed` 以及 5 个精简 `*-Dense` 分支）的首个生态协同补丁版本。在 `v1.0.0` 基础上，本版本借助多入口 `vx` 二进制与 fatbin 压缩交付单一全架构 7-SM 便携式 Linux CUDA 12.9 发行包（`499.99 MiB << 2 GiB`），同时带来向量化社区 GGUF 高速 GEMV 内核（全 6 代架构 `0 B` 溢出）、生产级编程智能体与 HTTP 服务加固、Windows UTF-8 / WDDM TDR / 主机内存安全保护，以及来自 4 位社区贡献者的 5 个已合入 Pull Request。
+**CUDAXceed v1.0.1** 是面向 `CUDAXceed` 与全部 **10 个特化派生仓库**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed` 以及 5 个精简 `*-Dense` 分支）的首个生态协同补丁版本。在 `v1.0.0` 基础上，本版本借助多入口 `vx` 二进制与 fatbin 压缩交付单一全架构 7-SM 便携式 Linux CUDA 12.9 发行包（`499.99 MiB << 2 GiB`），同时带来向量化社区 GGUF 高速 GEMV 内核（全 6 代架构 `0 B` 溢出）、生产级编程智能体与 HTTP 服务加固、Windows UTF-8 / WDDM TDR / 主机内存安全保护，以及来自 4 位社区贡献者的 7 个已合入 Pull Request。
 
 ---
 
@@ -45,12 +45,12 @@
 
 ## 2. 已合入的社区 Pull Request
 
-衷心感谢以下 4 位社区贡献者，其 5 个已合入 PR 均已集成至 `CUDAXceed v1.0.1` 并同步至全部 10 个架构分支：
+衷心感谢以下 4 位社区贡献者，其 7 个已合入 PR 均已集成至 `CUDAXceed v1.0.1` 并同步至全部 10 个架构分支：
 
 - **`@bsc00111130-droid`**（**`CUDAXceed#13`**，合入 `8f21922` / 提交 `a08f9c2`）：修复 `src/kern/registry.{h,cpp}` 中 FITQ/VTQ exact S1 参考回退遮蔽专用 `dense2`/`hc3` 内核的问题，并在 `tests/plan_fixture.cpp` 固化 **`77` 项内核选择不变量**。
 - **`@ALLOC20`**（**`VoltaXceed-Dense#13`**，合入 `e440905b`，解决 `VoltaXceed-Dense#12`）：修复 `sm_70` TP=2 DFlash-2 启动崩溃（rank-0 承担完整 LM 头 + DFlash-2、rank-1 放置 `VisionEncoder` 实现显存均衡），新增 `sm_70` Tensor-Core GQA `k_flash_spec_m8n8k4_d128_sm70`（`168` 寄存器、`0 B` 溢出），为 `k_flash_prefill_m8n8k4_d128_sm70` 新增分页 KV 支持，升级 128-bit P2P AllReduce（`k_tpn_cta_torq_fused_norm_rot128`，在 `sm_70`/`sm_86`/`sm_120a` 均 `0 B` 溢出），并新增混合主机预填充。
 - **`@SINANJJ-tech`**（**`CUDAXceed#12`**，合入 `d5f5515`）：率先提出在 GitHub `<2 GiB` 资产上限内将预构建 CUDA 发行包按 4 个架构包拆分（Windows `.zip` 矩阵延续该方案，Linux 端在 `v1.0.1` 进一步整合为单一 `499.99 MiB` 全架构 7-SM 多入口压缩包）。
-- **`@USSUERNAME`**（**`CUDAXceed#10`** 合入 `b357f1b` / `65e5faf` 与 **`CUDAXceed#11`** 合入 `29f0705` / `e2fc31a`）：贡献初代向量化 `Q4_K` 高速 GEMV 与社区 DFlash GGUF 兼容支持，并修复 token 上限截断不完整 UTF-8 字节导致输出 `U+FFFD` 的问题。
+- **`@USSUERNAME`**（**`CUDAXceed#10`** 合入 `b357f1b` / `65e5faf`、**`CUDAXceed#11`** 合入 `29f0705` / `e2fc31a`、**`CUDAXceed#14`** 合入 `b6b773d` 与 **`CUDAXceed#15`** 合入 `b55c3cd`）：贡献初代向量化 `Q4_K` 高速 GEMV 与社区 DFlash GGUF 兼容支持，消除 MoE（`#11`）与 Dense（`#14`）服务在生成上限截断不完整 UTF-8 字节导致的 `U+FFFD` 输出，并在包发现阶段新增 `dflash.target_layers` 别名与负数层 ID 校验（`#15`）。
 
 ---
 

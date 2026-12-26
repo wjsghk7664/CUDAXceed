@@ -4,7 +4,7 @@
   <a href="RELEASE_NOTES_v1.0.1.md">English</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ko.md">한국어</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
 </p>
 
-**CUDAXceed v1.0.1** は、`CUDAXceed` および全 **10 特化派生リポジトリ**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed`、および軽量 `*-Dense` フォーク 5 種）全体で足並みをそろえた初のエコシステムパッチリリースです。`v1.0.0` を基盤として、マルチコール `vx` + fatbin 圧縮による単一オールインワン 7 アーキテクチャ Linux CUDA 12.9 tarball（`499.99 MiB << 2 GiB`）、コミュニティ GGUF 量子化向けベクトル化高速 GEMV カーネル（全 6 アーキテクチャで `0 B` スピル）、本番コーディングエージェントおよび HTTP サーバー堅牢化、Windows UTF-8 / WDDM TDR / ホスト RAM 安全機構、そして 4 名のコントリビュータによるマージ済みコミュニティ PR 5 件を収録しています。
+**CUDAXceed v1.0.1** は、`CUDAXceed` および全 **10 特化派生リポジトリ**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed`、および軽量 `*-Dense` フォーク 5 種）全体で足並みをそろえた初のエコシステムパッチリリースです。`v1.0.0` を基盤として、マルチコール `vx` + fatbin 圧縮による単一オールインワン 7 アーキテクチャ Linux CUDA 12.9 tarball（`499.99 MiB << 2 GiB`）、コミュニティ GGUF 量子化向けベクトル化高速 GEMV カーネル（全 6 アーキテクチャで `0 B` スピル）、本番コーディングエージェントおよび HTTP サーバー堅牢化、Windows UTF-8 / WDDM TDR / ホスト RAM 安全機構、そして 4 名のコントリビュータによるマージ済みコミュニティ PR 7 件を収録しています。
 
 ---
 
@@ -45,12 +45,12 @@
 
 ## 2. 統合されたコミュニティ Pull Request
 
-`CUDAXceed v1.0.1` および全 10 フォークへ統合された 5 件の PR を提供してくださった 4 名のコミュニティコントリビュータの皆様に感謝いたします：
+`CUDAXceed v1.0.1` および全 10 フォークへ統合された 7 件の PR を提供してくださった 4 名のコミュニティコントリビュータの皆様に感謝いたします：
 
 - **`@bsc00111130-droid`**（**`CUDAXceed#13`**、マージ `8f21922` / コミット `a08f9c2`）：`src/kern/registry.{h,cpp}` にて FITQ/VTQ exact S1 リファレンスフォールバックが特化 `dense2`/`hc3` カーネルを覆い隠す問題を修正し、`tests/plan_fixture.cpp` に **`77` 件のカーネル選択不変条件**を追加しました。
 - **`@ALLOC20`**（**`VoltaXceed-Dense#13`**、マージ `e440905b`、`VoltaXceed-Dense#12` を解決）：`sm_70` TP=2 DFlash-2 起動クラッシュを修正し（rank-0 にフル LM ヘッド + DFlash-2、rank-1 に `VisionEncoder` を配置して VRAM 均衡化）、`sm_70` Tensor-Core GQA `k_flash_spec_m8n8k4_d128_sm70`（`168` レジスタ、`0 B` スピル）、`k_flash_prefill_m8n8k4_d128_sm70` のページング KV 対応、128-bit P2P AllReduce（`k_tpn_cta_torq_fused_norm_rot128`、`sm_70`/`sm_86`/`sm_120a` 全域 `0 B` スピル）、およびハイブリッドホストプリフィルを追加しました。
 - **`@SINANJJ-tech`**（**`CUDAXceed#12`**、マージ `d5f5515`）：GitHub Release の `<2 GiB` アセット制限に適合する 4 アーキテクチャパック分割を先駆けて実装（Windows `.zip` マトリクスに継承され、Linux 側では `v1.0.1` にて `499.99 MiB` の単一オールインワン 7 アーキテクチャマルチコール tarball へさらに集約）。
-- **`@USSUERNAME`**（**`CUDAXceed#10`** マージ `b357f1b` / `65e5faf` & **`CUDAXceed#11`** マージ `29f0705` / `e2fc31a`）：初期ベクトル化 `Q4_K` 高速 GEMV 経路とコミュニティ DFlash GGUF 互換性、およびトークン上限境界での不完全 UTF-8 バイト切断による `U+FFFD` 出力の解消に貢献しました。
+- **`@USSUERNAME`**（**`CUDAXceed#10`** マージ `b357f1b` / `65e5faf`、**`CUDAXceed#11`** マージ `29f0705` / `e2fc31a`、**`CUDAXceed#14`** マージ `b6b773d`、**`CUDAXceed#15`** マージ `b55c3cd`）：初期ベクトル化 `Q4_K` 高速 GEMV 経路とコミュニティ DFlash GGUF 互換性、MoE（`#11`）・Dense（`#14`）双方の生成上限境界での不完全 UTF-8 バイト切断による `U+FFFD` 出力の解消、およびバンドル検出時の `dflash.target_layers` エイリアス・負の層 ID 検証（`#15`）に貢献しました。
 
 ---
 

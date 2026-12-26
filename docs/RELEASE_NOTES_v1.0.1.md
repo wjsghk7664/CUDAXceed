@@ -4,7 +4,7 @@
   <strong>English</strong> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ko.md">한국어</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="RELEASE_NOTES_v1.0.1.ja.md">日本語</a>
 </p>
 
-**CUDAXceed v1.0.1** is the first coordinated ecosystem patch release across `CUDAXceed` and all **10 specialized derivative repositories** (`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`, and all five lean `*-Dense` forks). Building on `v1.0.0`, this release delivers a single all-in-one 7-architecture portable Linux CUDA 12.9 tarball (`499.99 MiB << 2 GiB`) via multicall `vx` + fatbin compression, vectorized community GGUF fast-GEMV kernels (`0 B` spills across all 6 architectures), production coding-agent and HTTP server hardening, Windows UTF-8 / WDDM TDR / host RAM safety fixes, and five merged community pull requests from four contributors.
+**CUDAXceed v1.0.1** is the first coordinated ecosystem patch release across `CUDAXceed` and all **10 specialized derivative repositories** (`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`, and all five lean `*-Dense` forks). Building on `v1.0.0`, this release delivers a single all-in-one 7-architecture portable Linux CUDA 12.9 tarball (`499.99 MiB << 2 GiB`) via multicall `vx` + fatbin compression, vectorized community GGUF fast-GEMV kernels (`0 B` spills across all 6 architectures), production coding-agent and HTTP server hardening, Windows UTF-8 / WDDM TDR / host RAM safety fixes, and seven merged community pull requests from four contributors.
 
 ---
 
@@ -45,12 +45,12 @@
 
 ## 2. Integrated Community Pull Requests
 
-Thank you to the four community contributors whose five merged PRs are integrated into `CUDAXceed v1.0.1` and propagated across all 10 forks:
+Thank you to the four community contributors whose seven merged PRs are integrated into `CUDAXceed v1.0.1` and propagated across all 10 forks:
 
 - **`@bsc00111130-droid`** (**`CUDAXceed#13`**, merged `8f21922` / commit `a08f9c2`): Prevented FITQ/VTQ exact S1 reference fallbacks from shadowing specialized `dense2` and `hc3` kernels in `src/kern/registry.{h,cpp}`, pinned with **`77` selection invariants** in `tests/plan_fixture.cpp`.
 - **`@ALLOC20`** (**`VoltaXceed-Dense#13`**, merged `e440905b`, resolving `VoltaXceed-Dense#12`): Fixed `sm_70` TP=2 DFlash-2 startup crash (rank-0 full LM head + DFlash-2 with rank-1 `VisionEncoder` VRAM balance), added `sm_70` Tensor-Core GQA `k_flash_spec_m8n8k4_d128_sm70` (`168` registers, `0 B` spills), added paged KV support to `k_flash_prefill_m8n8k4_d128_sm70`, upgraded P2P AllReduce to 128-bit (`k_tpn_cta_torq_fused_norm_rot128`, `0 B` spills across `sm_70`/`sm_86`/`sm_120a`), and added hybrid host prefill.
 - **`@SINANJJ-tech`** (**`CUDAXceed#12`**, merged `d5f5515`): Pioneered splitting prebuilt CUDA release archives under GitHub's `<2 GiB` asset limit into 4 architecture packs (retained for the Windows `.zip` matrix, while Linux further consolidated into one `499.99 MiB` all-in-one 7-arch multicall tarball in `v1.0.1`).
-- **`@USSUERNAME`** (**`CUDAXceed#10`** merged `b357f1b` / `65e5faf` & **`CUDAXceed#11`** merged `29f0705` / `e2fc31a`): Added the initial vectorized `Q4_K` GEMV fast path + community DFlash GGUF compatibility, and eliminated `U+FFFD` corruption on partial UTF-8 bytes at token-limit boundaries.
+- **`@USSUERNAME`** (**`CUDAXceed#10`** merged `b357f1b` / `65e5faf`, **`CUDAXceed#11`** merged `29f0705` / `e2fc31a`, **`CUDAXceed#14`** merged `b6b773d`, & **`CUDAXceed#15`** merged `b55c3cd`): Added the initial vectorized `Q4_K` GEMV fast path + community DFlash GGUF compatibility, eliminated `U+FFFD` corruption on partial UTF-8 bytes at generation limits across both MoE (`#11`) and Dense (`#14`) servers, and added DFlash `dflash.target_layers` alias & negative-ID validation during bundle discovery (`#15`).
 
 ---
 
