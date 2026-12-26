@@ -17,7 +17,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 **CUDAXceed v1.0.0** unifies all 5 native NVIDIA architecture packs (`volta`, `turing`, `ampere`, `ada`, `blackwell`) plus `portable` (`sm_61` compat) into one canonical SSOT hub, expands deterministic SSOT fan-out to **10 specialized derivative repositories** (adding **`TuringXceed`** and **`TuringXceed-Dense`**), converges **`Hy4.1-flash` (`hy4`)** and every Frontier MoE + Universal Dense/VLM engine, and closes all physical-roofline, QA, and PR review gates.
 
 - **New Turing (`sm_75`) Native Pack & 10-Fork SSOT Fan-Out (`src/arch/turing/`, `fork/profiles/turingxceed*.cmake`, `scripts/export_fork.py`)**:
-  - Added full `TuringXceed` (`vx`) and lean standalone `TuringXceed-Dense` (`txd` + `vx`, zero MoE TUs) profiles with `TuringQ TQ4` (`IMMA.8832` bit-sliced `W4A4` `190.3 T` vs `106.5 T` cuBLAS FP16, `cos >= 0.999978`, `0 B` spill) and `<=64 KiB` static SMEM cap.
+  - Added full `TuringXceed` (`vx`) and lean standalone `TuringXceed-Dense` (`txd` + `vx`, zero MoE TUs) profiles with `TuringQ TQ4` (`IMMA.8832` bit-sliced `W4A4` `190.3 T` GEMM / `156.5 T` E2E, `cos >= 0.999978`, `0 B` spill) and `<=64 KiB` static SMEM cap.
   - Updated `scripts/export_fork.py` and `tests/test_export_fork.py` (`vx-export-fork-selftest`) to deterministically export and verify all **10** forks (`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`), bundle `LICENSE` + `THIRD_PARTY_NOTICES.md` + `src/model/engram_adapter.cpp`, and preserve 4-language READMEs on `--sync-existing`.
 - **Unified MoE / Hybrid Core (`hy4`, `qwen4exp`, `mistral5`, `gemma4`, `ds41`) & Production Serving Suite (`src/serve/`)**:
   - **`Hy4.1-flash` (`src/hy4/`)**: Native `220B` Hybrid Gated-MLA + LatentMoE + 0-VRAM RAM Engram + `DFly2.1` speculative decoding across all 5 architectures (6× V100-SXM2-16GB: `1,741.8 / 1,585.3 / 1,488.6 tok/s` prefill, `85.47` RAW, `130.46 / 180.91 tok/s` `DFly2.1`; 2× A100-SXM4-80GB: `3,980.1 / 3,791.1 / 3,636.6 tok/s` prefill, `94.59` RAW, `137.55 / 217.53 tok/s` `DFly2.1 v2`).
@@ -35,7 +35,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 **CUDAXceed v1.0.0**은 5개 네이티브 NVIDIA 아키텍처 팩(`volta`, `turing`, `ampere`, `ada`, `blackwell`)과 `portable`(`sm_61` 호환)을 단일 캐노니컬 SSOT 허브로 통합하고, **`TuringXceed` · `TuringXceed-Dense`**를 추가해 결정론적 팬아웃 체계를 **10개 특화 파생 저장소**로 확장했으며, **`Hy4.1-flash` (`hy4`)**와 전 MoE + Universal Dense/VLM 엔진의 물리 루프라인 수렴·E2E QA·PR 리뷰 게이트를 완료한 정식 GA 릴리즈입니다.
 
 - **신규 Turing(`sm_75`) 네이티브 팩 & 10-포크 SSOT 팬아웃 (`src/arch/turing/`, `fork/profiles/turingxceed*.cmake`, `scripts/export_fork.py`)**:
-  - `TuringQ TQ4`(`IMMA.8832` 비트 슬라이스 `W4A4` `190.3 T` vs `106.5 T` cuBLAS FP16, `cos >= 0.999978`, `0 B` 스필) 및 `<=64 KiB` 정적 SMEM 상한을 갖춘 `TuringXceed`(`vx`)와 경량 독립형 `TuringXceed-Dense`(`txd` + `vx`, MoE TU 없음)를 추가했습니다.
+  - `TuringQ TQ4`(`IMMA.8832` 비트 슬라이스 `W4A4` `190.3 T` GEMM / `156.5 T` E2E, `cos >= 0.999978`, `0 B` 스필) 및 `<=64 KiB` 정적 SMEM 상한을 갖춘 `TuringXceed`(`vx`)와 경량 독립형 `TuringXceed-Dense`(`txd` + `vx`, MoE TU 없음)를 추가했습니다.
   - `scripts/export_fork.py` 및 `tests/test_export_fork.py`(`vx-export-fork-selftest`)를 전 **10**개 포크(`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`) 대상으로 확장하고, `LICENSE` + `THIRD_PARTY_NOTICES.md` + `src/model/engram_adapter.cpp` 동기화 및 `--sync-existing` 시 4개국어 README 보존을 보장했습니다.
 - **통합 MoE / 하이브리드 코어 (`hy4`, `qwen4exp`, `mistral5`, `gemma4`, `ds41`) & 프로덕션 서빙 스위트 (`src/serve/`)**:
   - **`Hy4.1-flash` (`src/hy4/`)**: 전 5개 아키텍처에서 네이티브 `220B` Hybrid Gated-MLA + LatentMoE + 0-VRAM RAM Engram + `DFly2.1` 추측 디코딩을 지원합니다(6× V100-SXM2-16GB: 프리필 `1,741.8 / 1,585.3 / 1,488.6 tok/s`, RAW `85.47`, `DFly2.1` `130.46 / 180.91 tok/s`; 2× A100-SXM4-80GB: 프리필 `3,980.1 / 3,791.1 / 3,636.6 tok/s`, RAW `94.59`, `DFly2.1 v2` `137.55 / 217.53 tok/s`).
@@ -53,7 +53,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 **CUDAXceed v1.0.0** 将全部 5 个原生 NVIDIA 架构包（`volta`、`turing`、`ampere`、`ada`、`blackwell`）与 `portable`（`sm_61` 兼容）整合进单一规范 SSOT 主干，新增 **`TuringXceed`** 与 **`TuringXceed-Dense`** 将确定性扇出体系扩展至 **10 个特化派生仓库**，并完成 **`Hy4.1-flash`（`hy4`）** 及全系列 MoE + 通用 Dense/VLM 引擎的物理屋顶线收敛、端到端 QA 与 PR 审查门禁。
 
 - **新增 Turing（`sm_75`）原生包与 10 分支 SSOT 扇出（`src/arch/turing/`、`fork/profiles/turingxceed*.cmake`、`scripts/export_fork.py`）**：
-  - 新增具备 `TuringQ TQ4`（`IMMA.8832` 位切片 `W4A4` `190.3 T` 对比 `106.5 T` cuBLAS FP16，`cos >= 0.999978`，`0 B` 溢出）与 `<=64 KiB` 静态 SMEM 上限的 `TuringXceed`（`vx`）及精简独立 `TuringXceed-Dense`（`txd` + `vx`，无 MoE 编译单元）。
+  - 新增具备 `TuringQ TQ4`（`IMMA.8832` 位切片 `W4A4` `190.3 T` GEMM / `156.5 T` 端到端，`cos >= 0.999978`，`0 B` 溢出）与 `<=64 KiB` 静态 SMEM 上限的 `TuringXceed`（`vx`）及精简独立 `TuringXceed-Dense`（`txd` + `vx`，无 MoE 编译单元）。
   - 扩展 `scripts/export_fork.py` 与 `tests/test_export_fork.py`（`vx-export-fork-selftest`）以确定性导出并校验全部 **10** 个分支（`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`），打包 `LICENSE` + `THIRD_PARTY_NOTICES.md` + `src/model/engram_adapter.cpp`，并在 `--sync-existing` 时保留 4 语种 README。
 - **统一 MoE / 混合架构核心（`hy4`、`qwen4exp`、`mistral5`、`gemma4`、`ds41`）与生产服务套件（`src/serve/`）**：
   - **`Hy4.1-flash`（`src/hy4/`）**：全 5 代架构原生支持 `220B` 混合门控 MLA + LatentMoE + 零显存 RAM Engram + `DFly2.1` 推测解码（6× V100-SXM2-16GB：预填充 `1,741.8 / 1,585.3 / 1,488.6 tok/s`，RAW `85.47`，`DFly2.1` `130.46 / 180.91 tok/s`；2× A100-SXM4-80GB：预填充 `3,980.1 / 3,791.1 / 3,636.6 tok/s`，RAW `94.59`，`DFly2.1 v2` `137.55 / 217.53 tok/s`）。
@@ -71,7 +71,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 **CUDAXceed v1.0.0** は、5 つのネイティブ NVIDIA アーキテクチャパック（`volta`、`turing`、`ampere`、`ada`、`blackwell`）と `portable`（`sm_61` 互換）を単一の標準 SSOT ハブへ統合し、**`TuringXceed`**・**`TuringXceed-Dense`** を加えて決定論的ファンアウトを **10 特化派生リポジトリ**へ拡張、**`Hy4.1-flash`（`hy4`）** および全 MoE + 汎用 Dense/VLM エンジンの物理ルーフライン収束・E2E QA・PR レビューゲートを完了した正式 GA リリースです。
 
 - **新規 Turing（`sm_75`）ネイティブパック & 10 フォーク SSOT ファンアウト（`src/arch/turing/`、`fork/profiles/turingxceed*.cmake`、`scripts/export_fork.py`）**：
-  - `TuringQ TQ4`（`IMMA.8832` ビットスライス `W4A4` `190.3 T` 対 `106.5 T` cuBLAS FP16、`cos >= 0.999978`、`0 B` スピル）および `<=64 KiB` 静的 SMEM 上限を備えた `TuringXceed`（`vx`）と軽量スタンドアロン `TuringXceed-Dense`（`txd` + `vx`、MoE TU なし）を追加しました。
+  - `TuringQ TQ4`（`IMMA.8832` ビットスライス `W4A4` `190.3 T` GEMM / `156.5 T` E2E、`cos >= 0.999978`、`0 B` スピル）および `<=64 KiB` 静的 SMEM 上限を備えた `TuringXceed`（`vx`）と軽量スタンドアロン `TuringXceed-Dense`（`txd` + `vx`、MoE TU なし）を追加しました。
   - `scripts/export_fork.py` と `tests/test_export_fork.py`（`vx-export-fork-selftest`）を全 **10** フォーク（`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`）へ拡張し、`LICENSE`・`THIRD_PARTY_NOTICES.md`・`src/model/engram_adapter.cpp` の同期と `--sync-existing` 時の 4 言語 README 保持を保証しました。
 - **統合 MoE / ハイブリッドコア（`hy4`、`qwen4exp`、`mistral5`、`gemma4`、`ds41`）& 本番サービングスイート（`src/serve/`）**：
   - **`Hy4.1-flash`（`src/hy4/`）**：全 5 アーキテクチャでネイティブ `220B` ハイブリッド Gated-MLA + LatentMoE + 0-VRAM RAM Engram + `DFly2.1` 投機デコーディングに対応（6× V100-SXM2-16GB：プリフィル `1,741.8 / 1,585.3 / 1,488.6 tok/s`、RAW `85.47`、`DFly2.1` `130.46 / 180.91 tok/s`；2× A100-SXM4-80GB：プリフィル `3,980.1 / 3,791.1 / 3,636.6 tok/s`、RAW `94.59`、`DFly2.1 v2` `137.55 / 217.53 tok/s`）。
