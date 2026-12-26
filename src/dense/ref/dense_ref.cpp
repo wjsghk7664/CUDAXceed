@@ -142,13 +142,14 @@ void ref_norm(model::NormKind nk, const float* x, const std::vector<float>& w, c
   }
 }
 
-void ref_rope_inplace(float* vec, const model::LayerSpec& ls, int pos, bool neox, int seq_len) {
+void ref_rope_inplace(float* vec, const model::LayerSpec& ls, int pos, bool neox, int seq_len,
+                      std::span<const float> rope_freqs = {}) {
   if (ls.rope_dim <= 0 || ls.rope_base <= 0.0f) return;
   const int half = ls.rope_dim / 2;
   const int neox_stride = ls.rope_proportional ? (ls.head_dim / 2) : half;
   std::vector<float> inv_freq;
   float mscale = 1.0f;
-  model::compute_rope_inv_freq(ls, seq_len, inv_freq, mscale);
+  model::compute_rope_inv_freq(ls, seq_len, inv_freq, mscale, rope_freqs);
   for (int p = 0; p < half; ++p) {
     const float ang = static_cast<float>(pos) * inv_freq[static_cast<size_t>(p)];
     const float c = std::cos(ang) * mscale;
@@ -166,6 +167,8 @@ RawTensor slice_raw_rows(const RawTensor& src, int r0, int nrows) {
   dst.type = src.type;
   dst.nrows = nrows;
   dst.ncols = src.ncols;
+  dst.scale2 = src.scale2;
+  dst.input_scale = src.input_scale;
   dst.data = src.ptr() + static_cast<size_t>(r0) * src.row_bytes();
   return dst;
 }
@@ -174,7 +177,7 @@ void ref_matvec(const RawTensor& W, const float* x, float* y) {
   std::vector<float> row(static_cast<size_t>(W.ncols));
   const size_t rb = W.row_bytes();
   for (int r = 0; r < W.nrows; ++r) {
-    vx::quant::dequant_row(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, row.data());
+    vx::quant::dequant_row_scaled(W.type, W.ptr() + static_cast<size_t>(r) * rb, W.ncols, W.scale2, row.data());
     double s = 0.0;
     for (int k = 0; k < W.ncols; ++k) s += static_cast<double>(row[k]) * x[k];
     y[r] = static_cast<float>(s);
@@ -193,6 +196,7 @@ RawDenseWeights load_raw_weights_from_gguf(const vx::gguf::ModelFiles& mf, const
   if (bm.ple_table) rw.ple_table = bind_raw_tensor(mf, bm.ple_table);
   if (bm.ple_model_proj) rw.ple_model_proj = bind_raw_tensor(mf, bm.ple_model_proj);
   if (bm.ple_proj_norm) rw.ple_proj_norm = read_norm_fp32(mf, bm.ple_proj_norm);
+  if (bm.rope_freqs) rw.rope_freqs = read_norm_fp32(mf, bm.rope_freqs);
 
   rw.layers.resize(bm.spec.n_layer);
   for (int l = 0; l < bm.spec.n_layer; ++l) {
@@ -315,6 +319,7 @@ RawDenseWeights make_synthetic_gemma4_fitq(int n_layer, int n_embd, int n_ff, in
   rw.output_head.type = fitq_type;
   rw.output_head.nrows = n_vocab;
   rw.output_head.ncols = n_embd;
+  rw.output_head.scale2 = rw.token_embd.scale2;
   rw.output_head.data = rw.token_embd.ptr();
   rw.output_norm = rand_norm(static_cast<size_t>(n_embd));
 
@@ -535,9 +540,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
   const float post_eps = s.effective_post_rms_eps();
 
   std::vector<float> x(static_cast<size_t>(s.n_embd));
-  vx::quant::dequant_row(w_.token_embd.type,
-                         w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
-                         s.n_embd, x.data());
+  vx::quant::dequant_row_scaled(w_.token_embd.type,
+                                w_.token_embd.ptr() + static_cast<size_t>(token_id) * w_.token_embd.row_bytes(),
+                                s.n_embd, w_.token_embd.scale2, x.data());
   if (s.has_embed_norm) {
     ref_rmsnorm(x.data(), empty_w, s.n_embd, s.rms_eps, false, x.data());
   }
@@ -550,9 +555,9 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     const int tot_ple = s.n_layer * s.ple_dim;
     ple_all.assign(static_cast<size_t>(tot_ple), 0.0f);
     std::vector<float> ple_tok(static_cast<size_t>(tot_ple), 0.0f);
-    vx::quant::dequant_row(w_.ple_table.type,
-                           w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
-                           tot_ple, ple_tok.data());
+    vx::quant::dequant_row_scaled(w_.ple_table.type,
+                                  w_.ple_table.ptr() + static_cast<size_t>(token_id) * w_.ple_table.row_bytes(),
+                                  tot_ple, w_.ple_table.scale2, ple_tok.data());
     const float tok_sc = std::sqrt(static_cast<float>(s.ple_dim));
     for (float& v : ple_tok) v *= tok_sc;
 
@@ -597,12 +602,16 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
     if (!lw.bk.empty()) for (int i = 0; i < ls.kv_dim(); ++i) k_raw[i] += lw.bk[i];
     if (!ls.k_eq_v && !lw.bv.empty()) for (int i = 0; i < ls.kv_dim(); ++i) v_raw[i] += lw.bv[i];
 
+    const std::span<const float> layer_rf =
+        (model::layer_uses_rope_freqs(s, ls) && !w_.rope_freqs.empty())
+            ? std::span<const float>(w_.rope_freqs)
+            : std::span<const float>{};
     for (int h = 0; h < ls.n_head; ++h) {
       float* qh = q.data() + h * ls.head_dim;
       if (!lw.q_norm.empty()) {
         ref_rmsnorm(qh, lw.q_norm, ls.head_dim, s.rms_eps, s.norm_add_unit_offset, qh);
       }
-      ref_rope_inplace(qh, ls, pos, s.rope_neox, pos + 1);
+      ref_rope_inplace(qh, ls, pos, s.rope_neox, pos + 1, layer_rf);
     }
 
     float* k_dst = k_hist_[l].data() + static_cast<size_t>(pos) * ls.kv_dim();
@@ -623,7 +632,7 @@ void GoldenCpuReference::forward_token(int32_t token_id, float* logits_out) {
       } else {
         std::memcpy(kh_out, kh_in, static_cast<size_t>(ls.head_dim) * sizeof(float));
       }
-      ref_rope_inplace(kh_out, ls, pos, s.rope_neox, pos + 1);
+      ref_rope_inplace(kh_out, ls, pos, s.rope_neox, pos + 1, layer_rf);
       if (kv_int8_) {
         auto quant_deq_head = [&](float* vec) {
           float amax = 0.0f;

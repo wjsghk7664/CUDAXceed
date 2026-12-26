@@ -28,7 +28,9 @@
 #include <vector>
 
 #include "engine/hybrid_engine.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/dflash_drafter.h"
+#include "spec/dflash_policy.h"
 #include "spec/json_grammar.h"
 #include "spec/speculative.h"
 
@@ -179,6 +181,11 @@ class ContinuousBatchScheduler {
   // Live observability snapshots for `GET /slots` and `GET /metrics`.
   std::vector<SlotSnapshot> snapshot_slots() const;
   SchedulerMetrics snapshot_metrics() const;
+  const std::vector<int>& vram_graph_buckets() const noexcept { return vram_graph_buckets_; }
+
+  // Fatal worker error propagation so `/health` immediately reports 503 after an unrecoverable worker crash.
+  bool has_fatal_error() const;
+  std::string fatal_error() const;
 
   // Stops the worker thread cleanly (called automatically by destructor).
   void stop();
@@ -221,6 +228,12 @@ class ContinuousBatchScheduler {
     bool has_grammar = false;
     std::chrono::steady_clock::time_point gen_t0;
     bool gen_started = false;
+    // C=1 DDTree + TALON + Suffix UMiss rescue state (seamlessly active whenever 1 slot decodes!)
+    SuffixTreeDrafter suffix_drafter;
+    int32_t prev_root_tok = -1;
+    double ema_pred_p0 = 0.78;
+    double ema_true_hit0 = 0.78;
+    int cal_obs = 0;
   };
 
   void worker_loop();
@@ -233,6 +246,7 @@ class ContinuousBatchScheduler {
   void ensure_dflash_ingest_synced();
   void maybe_print_batch_profile();
   void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "");
+  void handle_kv_invalidated(const std::string& error_msg);
   void publish_snapshots();
 
   bool is_stop_token(const BatchRequest& req, int32_t tok) const;
@@ -248,6 +262,9 @@ class ContinuousBatchScheduler {
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
   bool use_dflash_batched_ = false;
+  dflash2::AdaptiveDraftKController adaptive_k_{};
+  bool mixed_k_cohorts_enabled_ = true;
+  std::vector<int> vram_graph_buckets_;
 
   // Worker-owned per-slot state & persistent prefix history
   std::vector<ActiveSlot> slots_;
@@ -256,6 +273,12 @@ class ContinuousBatchScheduler {
   int active_tap_slot_ = 0;
   int prefill_rr_cursor_ = 0;
   bool dflash_ingest_pending_ = false;
+  bool last_decode_was_multi_slot_ = false;
+  bool c1_ewma_init_ = false;
+  double c1_bucket_prior_[6] = {22.0, 22.0, 22.3, 22.8, 23.6, 24.3};
+  double c1_bucket_ms_[6] = {22.0, 22.0, 22.3, 22.8, 23.6, 24.3};
+  uint32_t c1_bucket_cnt_[6] = {0, 0, 0, 0, 0, 0};
+  DFlashDdTreeCandidates c1_ddtree_buf_{};
   bool batch_prof_enabled_ = false;
   uint64_t prof_pf_calls_ = 0;
   uint64_t prof_pf_toks_ = 0;
@@ -276,6 +299,11 @@ class ContinuousBatchScheduler {
   std::deque<PendingEmbedding> pending_embeddings_;
   uint64_t next_req_id_ = 1;
   bool stop_ = false;
+  std::atomic<bool> fatal_failed_{false};
+  std::string fatal_error_msg_;
+  std::shared_ptr<BatchJobHandle> active_fast_handle_;
+  std::shared_ptr<EmbeddingJobHandle> active_emb_handle_;
+  std::mutex join_mu_;
 
   // Snapshot telemetry protected by snap_mu_
   mutable std::mutex snap_mu_;

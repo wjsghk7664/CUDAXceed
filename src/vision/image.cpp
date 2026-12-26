@@ -48,6 +48,7 @@
 #endif
 #endif
 
+#define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_FAILURE_USERMSG
@@ -532,17 +533,34 @@ bool is_ssrf_blocked_ipv6_bytes(const uint8_t b[16]) {
   if (v4_mapped && b[10] == 0xFFu && b[11] == 0xFFu) {
     return is_ssrf_blocked_ipv4_bytes(b + 12);
   }
+  // IPv4-translated ::ffff:0:0:0/96
+  bool v4_trans = true;
+  for (int i = 0; i < 8; ++i) if (b[i] != 0) v4_trans = false;
+  if (v4_trans && b[8] == 0xFFu && b[9] == 0xFFu && b[10] == 0u && b[11] == 0u) {
+    return is_ssrf_blocked_ipv4_bytes(b + 12);
+  }
   // 64:ff9b::/96 (NAT64 well-known prefix -> embedded IPv4)
   if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
     bool mid_zero = true;
     for (int i = 4; i < 12; ++i) if (b[i] != 0) mid_zero = false;
     if (mid_zero) return is_ssrf_blocked_ipv4_bytes(b + 12);
   }
+  // 64:ff9b:1::/48 (local-use NAT64)
+  if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu &&
+      b[4] == 0x00u && b[5] == 0x01u) {
+    return true;
+  }
+  // 2002::/16 (6to4 embeds IPv4 in bytes 2..5)
+  if (b[0] == 0x20u && b[1] == 0x02u) {
+    if (is_ssrf_blocked_ipv4_bytes(b + 2)) return true;
+  }
   if ((b[0] & 0xFEu) == 0xFCu) return true;                 // fc00::/7 (ULA private)
   if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true; // fe80::/10 (link-local)
   if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true; // fec0::/10 (site-local deprecated)
   if (b[0] == 0xFFu) return true;                            // ff00::/8 (multicast)
   if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0Du && b[3] == 0xB8u) return true;  // 2001:db8::/32 (doc)
+  if (b[0] == 0x01u && b[1] == 0u && b[2] == 0u && b[3] == 0u &&
+      b[4] == 0u && b[5] == 0u && b[6] == 0u && b[7] == 0u) return true;  // 100::/64 (discard-only)
   return false;
 }
 
@@ -578,6 +596,9 @@ ParsedUrl parse_http_url(std::string_view raw) {
   if (authority.empty()) fail("vision: remote image URL missing host");
   if (authority.find('@') != std::string_view::npos) {
     fail("vision: remote image URL must not contain userinfo '@'");
+  }
+  if (authority.find('\\') != std::string_view::npos) {
+    fail("vision: remote image URL authority must not contain backslashes");
   }
   if (authority.front() == '[') {
     const size_t rb = authority.find(']');
@@ -696,6 +717,7 @@ CurlHopResult fetch_single_hop_curl(const ParsedUrl& u, const std::string& pinne
       "--show-error",
       "--include",
       "--proto", "=http,https",
+      "--noproxy", "*",
       "--max-redirs", "0",
       "--connect-timeout", std::to_string(connect_s),
       "--max-time", std::to_string(timeout_s),
@@ -903,8 +925,15 @@ bool is_ssrf_blocked_ip(std::string_view ip_str) {
 }
 
 std::vector<uint8_t> fetch_remote_image_url(std::string_view url, const RemoteImagePolicy& policy) {
-  if (!policy.enabled) {
-    fail("vision: remote http(s):// image URLs are disabled; pass a base64 data:image/...;base64,... URI or enable remote images");
+  bool allow_remote = policy.enabled;
+  if (const auto env_allow = platform::env_utf8("VX_ALLOW_REMOTE_IMAGES"); env_allow && !env_allow->empty()) {
+    std::string lo = *env_allow;
+    for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lo == "0" || lo == "false" || lo == "no" || lo == "off") allow_remote = false;
+  }
+  if (!allow_remote) {
+    fail("vision: remote http(s):// image URLs are disabled (--no-remote-images / VX_ALLOW_REMOTE_IMAGES=0); "
+         "pass a base64 data:image/...;base64,... URI or enable remote images");
   }
   std::string cur_url(url);
   for (int hop = 0; hop <= std::max(0, policy.max_redirects); ++hop) {
@@ -1034,6 +1063,118 @@ Gemma4PatchBatch preprocess_gemma4_image(const RgbImage& img,
           dst_row[px * 3 + 0] = static_cast<float>(row[px * 3 + 0]) * kScale - 1.0f;
           dst_row[px * 3 + 1] = static_cast<float>(row[px * 3 + 1]) * kScale - 1.0f;
           dst_row[px * 3 + 2] = static_cast<float>(row[px * 3 + 2]) * kScale - 1.0f;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+PixtralPatchBatch preprocess_pixtral_image(const RgbImage& img,
+                                           int patch_size,
+                                           int spatial_merge_size,
+                                           int longest_edge,
+                                           int64_t max_pixels,
+                                           const float mean[3],
+                                           const float stdv[3]) {
+  if (img.width <= 0 || img.height <= 0 || patch_size <= 0 || spatial_merge_size <= 0 || longest_edge <= 0) {
+    fail("vision: invalid pixtral preprocess inputs {}x{} patch={} merge={} max_side={}",
+         img.width, img.height, patch_size, spatial_merge_size, longest_edge);
+  }
+  constexpr float kClipMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+  constexpr float kClipStd[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  const float* m = mean ? mean : kClipMean;
+  const float* s = stdv ? stdv : kClipStd;
+
+  int h = img.height;
+  int w = img.width;
+  double ratio = std::max(static_cast<double>(h) / static_cast<double>(longest_edge),
+                          static_cast<double>(w) / static_cast<double>(longest_edge));
+  if (max_pixels > 0) {
+    const double px_ratio = std::sqrt((static_cast<double>(h) * static_cast<double>(w)) / static_cast<double>(max_pixels));
+    if (px_ratio > ratio) ratio = px_ratio;
+  }
+  if (ratio > 1.0) {
+    h = std::max(1, static_cast<int>(std::floor(static_cast<double>(h) / ratio)));
+    w = std::max(1, static_cast<int>(std::floor(static_cast<double>(w) / ratio)));
+  }
+
+  // Pixtral `_num_image_tokens` uses ceil(dim / patch_size), rounded to spatial_merge_size,
+  // while strictly honoring the merged-token budget derived from `max_pixels` (never exceeding `--vision-max-tokens`).
+  const int factor = patch_size * spatial_merge_size;
+  const int max_merged_side = std::max(1, longest_edge / factor);
+  int mh = std::clamp((h + factor - 1) / factor, 1, max_merged_side);
+  int mw = std::clamp((w + factor - 1) / factor, 1, max_merged_side);
+  if (max_pixels > 0) {
+    const int64_t factor_px = static_cast<int64_t>(factor) * static_cast<int64_t>(factor);
+    const int64_t max_tok = std::max<int64_t>(1, max_pixels / factor_px);
+    if (static_cast<int64_t>(mh) * static_cast<int64_t>(mw) > max_tok) {
+      const double scale = std::sqrt(static_cast<double>(max_tok) /
+                                     (static_cast<double>(mh) * static_cast<double>(mw)));
+      mh = std::clamp(static_cast<int>(std::floor(static_cast<double>(mh) * scale)), 1, max_merged_side);
+      mw = std::clamp(static_cast<int>(std::floor(static_cast<double>(mw) * scale)), 1, max_merged_side);
+      while (static_cast<int64_t>(mh) * static_cast<int64_t>(mw) > max_tok && (mh > 1 || mw > 1)) {
+        if (mw >= mh && mw > 1) --mw;
+        else if (mh > 1) --mh;
+        else break;
+      }
+      // Step up along the aspect-preserving axis when doing so stays strictly within `max_tok`.
+      const double aspect = static_cast<double>(img.width) / static_cast<double>(img.height);
+      for (;;) {
+        const bool can_w = (mw + 1 <= max_merged_side) &&
+                           (static_cast<int64_t>(mh) * static_cast<int64_t>(mw + 1) <= max_tok);
+        const bool can_h = (mh + 1 <= max_merged_side) &&
+                           (static_cast<int64_t>(mh + 1) * static_cast<int64_t>(mw) <= max_tok);
+        if (!can_w && !can_h) break;
+        const double cur_err = std::abs(static_cast<double>(mw) / static_cast<double>(mh) - aspect);
+        const double err_w = can_w ? std::abs(static_cast<double>(mw + 1) / static_cast<double>(mh) - aspect) : 1e9;
+        const double err_h = can_h ? std::abs(static_cast<double>(mw) / static_cast<double>(mh + 1) - aspect) : 1e9;
+        if (can_w && (!can_h || err_w <= err_h) && err_w <= cur_err + 0.15) {
+          ++mw;
+        } else if (can_h && err_h <= cur_err + 0.15) {
+          ++mh;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  const int grid_h = mh * spatial_merge_size;
+  const int grid_w = mw * spatial_merge_size;
+
+  const int dst_h = grid_h * patch_size;
+  const int dst_w = grid_w * patch_size;
+  const RgbImage resized = (img.height == dst_h && img.width == dst_w) ? img : resize_bicubic_rgb(img, dst_w, dst_h);
+
+  const int num_patches = grid_h * grid_w;
+  const int p2 = patch_size * patch_size;
+  const int patch_dim = 3 * p2;
+
+  PixtralPatchBatch out;
+  out.grid_h = grid_h;
+  out.grid_w = grid_w;
+  out.patch_size = patch_size;
+  out.merge_size = spatial_merge_size;
+  out.num_patches = num_patches;
+  out.num_merged_tokens = (grid_h / spatial_merge_size) * (grid_w / spatial_merge_size);
+  out.patch_dim = patch_dim;
+  out.patches.resize(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
+
+  const float inv255 = 1.0f / 255.0f;
+  const float inv_s[3] = {1.0f / s[0], 1.0f / s[1], 1.0f / s[2]};
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      float* dst = out.patches.data() + static_cast<size_t>(gh * grid_w + gw) * static_cast<size_t>(patch_dim);
+      for (int ky = 0; ky < patch_size; ++ky) {
+        const int y = gh * patch_size + ky;
+        const uint8_t* src_row = resized.rgb.data() +
+                                 (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                                  static_cast<size_t>(gw * patch_size)) * 3u;
+        for (int kx = 0; kx < patch_size; ++kx) {
+          const int off = ky * patch_size + kx;
+          dst[0 * p2 + off] = (static_cast<float>(src_row[kx * 3 + 0]) * inv255 - m[0]) * inv_s[0];
+          dst[1 * p2 + off] = (static_cast<float>(src_row[kx * 3 + 1]) * inv255 - m[1]) * inv_s[1];
+          dst[2 * p2 + off] = (static_cast<float>(src_row[kx * 3 + 2]) * inv255 - m[2]) * inv_s[2];
         }
       }
     }

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.7.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.0.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
-# Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
+# Architecture forks (VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
 include(cmake/arch_pack.cmake)
 if(DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH)
   set(VX_CUDA_ARCH "${CX_CUDA_ARCH}")
@@ -11,7 +11,7 @@ if(DEFINED CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)
   set(VX_NATIVE_ARCH "${CX_NATIVE_ARCH}")
 endif()
 
-# CUDAXceed (portable CUDA base; architecture forks: VoltaXceed / AmpereXceed / BlackwellXceed):
+# CUDAXceed (portable CUDA base; architecture forks: VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed):
 # a 3-tier (VRAM / RAM / SSD) offloading inference engine across Pascal through Blackwell (sm_61 to sm_121a).
 # Host code is portable C++20 (Linux and Windows); GPU code builds fatbinaries (SASS + PTX) or single-arch native targets.
 option(VX_CUDA "Build the CUDA parts (sm_61..sm_121a)" ON)
@@ -68,9 +68,15 @@ if(NOT DEFINED CX_BRAND_NAME OR "${CX_BRAND_NAME}" STREQUAL "")
   if(CX_ARCH_PACK STREQUAL "volta")
     set(CX_BRAND_NAME "VoltaXceed")
     set(CX_BRAND_SLUG "voltaxceed")
+  elseif(CX_ARCH_PACK STREQUAL "turing")
+    set(CX_BRAND_NAME "TuringXceed")
+    set(CX_BRAND_SLUG "turingxceed")
   elseif(CX_ARCH_PACK STREQUAL "ampere")
     set(CX_BRAND_NAME "AmpereXceed")
     set(CX_BRAND_SLUG "amperexceed")
+  elseif(CX_ARCH_PACK STREQUAL "ada")
+    set(CX_BRAND_NAME "AdaXceed")
+    set(CX_BRAND_SLUG "adaxceed")
   elseif(CX_ARCH_PACK STREQUAL "blackwell")
     set(CX_BRAND_NAME "BlackwellXceed")
     set(CX_BRAND_SLUG "blackwellxceed")
@@ -82,10 +88,16 @@ endif()
 if(NOT DEFINED CX_BRAND_SLUG OR "${CX_BRAND_SLUG}" STREQUAL "")
   string(TOLOWER "${CX_BRAND_NAME}" CX_BRAND_SLUG)
 endif()
+if(DEFINED CX_FORK_VERSION AND NOT "${CX_FORK_VERSION}" STREQUAL "")
+  set(CX_EFFECTIVE_VERSION "${CX_FORK_VERSION}")
+else()
+  set(CX_EFFECTIVE_VERSION "${PROJECT_VERSION}")
+endif()
 set_source_files_properties(
   src/cli/vx_main.cpp
   src/cli/vx_dense_only_main.cpp
   src/dense/cli/axd_main.cpp
+  src/dense/plan/dense_planner.cpp
   src/prefill/vx_pf_main.cpp
   src/tier/vx_tier_main.cpp
   src/probe/probe_host.cpp
@@ -95,11 +107,14 @@ set_source_files_properties(
   src/serve/openai.cpp
   src/serve/ollama.cpp
   src/serve/anthropic.cpp
+  src/serve/http_server.cpp
   src/serve/gpu_backend.cpp
+  src/dense/server/protocol_adapters.cpp
+  src/dense/server/openai_server.cpp
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
+    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -440,7 +455,10 @@ if(VX_CUDA)
     set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler" FORCE)
   endif()
   if(MSVC)
-    add_link_options(/NODEFAULTLIB:LIBCMT)
+    add_link_options(
+      "$<$<CONFIG:Debug>:/NODEFAULTLIB:LIBCMTD>"
+      "$<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:LIBCMT>"
+    )
   endif()
   enable_language(CUDA)
   if(_VX_NVCC_VER AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+\\.[0-9]+)")
@@ -567,7 +585,7 @@ if(NOT CX_ENABLE_MOE_MODELS)
   target_include_directories(vxhost PUBLIC src)
   target_include_directories(vxhost SYSTEM PRIVATE third_party)
   if(WIN32)
-    target_link_libraries(vxhost PUBLIC synchronization ws2_32)
+    target_link_libraries(vxhost PUBLIC synchronization ws2_32 secur32 crypt32)
   endif()
   if(UNIX)
     find_package(Threads REQUIRED)
@@ -615,6 +633,12 @@ if(NOT CX_ENABLE_MOE_MODELS)
   add_test(NAME axd-host-tests COMMAND axd-host-tests)
   set_tests_properties(axd-host-tests PROPERTIES TIMEOUT 60)
 
+  add_executable(vx-ada-policy-fixture tests/ada_policy_fixture.cpp)
+  target_include_directories(vx-ada-policy-fixture PRIVATE src)
+  target_link_libraries(vx-ada-policy-fixture PRIVATE vxhost)
+  add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
+  set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
+
   include(GNUInstallDirs)
   set(_VX_INSTALL_BINS vx)
   if(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
@@ -649,6 +673,7 @@ add_library(vxhost STATIC
   src/model/qwen4exp.cpp
   src/model/mistral5.cpp
   src/model/gemma4.cpp
+  src/model/hy4.cpp
   src/probe/probe_host.cpp
   src/plan/ledger.cpp
   src/plan/vram_budget.cpp
@@ -725,6 +750,9 @@ include(src/mistral5/mistral5.cmake)
 include(src/gemma4/gemma4.cmake)
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   include(src/ds41/ds41.cmake)
+endif()
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_HY4)
+  include(src/hy4/hy4.cmake)
 endif()
 if(CX_ENABLE_DENSE_MODELS)
   include(src/dense/dense.cmake)
@@ -834,6 +862,47 @@ endif()
 add_test(NAME vx-hetero-fixture COMMAND vx-hetero-fixture)
 set_tests_properties(vx-hetero-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-ada-policy-fixture tests/ada_policy_fixture.cpp)
+target_include_directories(vx-ada-policy-fixture PRIVATE src)
+target_link_libraries(vx-ada-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
+set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-blackwell-profile-fixture tests/blackwell_profile_fixture.cpp)
+target_include_directories(vx-blackwell-profile-fixture PRIVATE src)
+target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
+add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
+set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-m5-mxfp4-cpu-fixture tests/m5_mxfp4_cpu_fixture.cpp)
+target_include_directories(vx-m5-mxfp4-cpu-fixture PRIVATE src)
+target_link_libraries(vx-m5-mxfp4-cpu-fixture PRIVATE vxhost)
+add_test(NAME vx-m5-mxfp4-cpu-fixture COMMAND vx-m5-mxfp4-cpu-fixture)
+set_tests_properties(vx-m5-mxfp4-cpu-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-offload-spec-policy-fixture tests/offload_spec_policy_fixture.cpp)
+target_include_directories(vx-offload-spec-policy-fixture PRIVATE src)
+add_test(NAME vx-offload-spec-policy-fixture COMMAND vx-offload-spec-policy-fixture)
+set_tests_properties(vx-offload-spec-policy-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-tpep-cublas-fixture tests/tpep_cublas_fixture.cpp)
+target_include_directories(vx-tpep-cublas-fixture PRIVATE src)
+target_link_libraries(vx-tpep-cublas-fixture PRIVATE vxhost)
+add_test(NAME vx-tpep-cublas-fixture COMMAND vx-tpep-cublas-fixture)
+set_tests_properties(vx-tpep-cublas-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-wave1b-policy-fixture tests/wave1b_policy_fixture.cpp)
+target_include_directories(vx-wave1b-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave1b-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave1b-policy-fixture COMMAND vx-wave1b-policy-fixture)
+set_tests_properties(vx-wave1b-policy-fixture PROPERTIES TIMEOUT 30)
+
+add_executable(vx-wave2-policy-fixture tests/wave2_policy_fixture.cpp)
+target_include_directories(vx-wave2-policy-fixture PRIVATE src)
+target_link_libraries(vx-wave2-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-wave2-policy-fixture COMMAND vx-wave2-policy-fixture)
+set_tests_properties(vx-wave2-policy-fixture PROPERTIES TIMEOUT 30)
+
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)
   target_include_directories(vx-ds41-cpu-moe-fixture PRIVATE src)
@@ -846,6 +915,17 @@ if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   target_link_libraries(vx-ds41-rdma-fixture PRIVATE vxhost)
   add_test(NAME vx-ds41-rdma-fixture COMMAND vx-ds41-rdma-fixture)
   set_tests_properties(vx-ds41-rdma-fixture PROPERTIES TIMEOUT 60)
+endif()
+
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_HY4)
+  add_executable(vx-hy4-model-engram-fixture tests/hy4_model_engram_fixture.cpp)
+  target_include_directories(vx-hy4-model-engram-fixture PRIVATE src)
+  target_link_libraries(vx-hy4-model-engram-fixture PRIVATE vxhost vxserve)
+  if(VX_CUDA)
+    target_link_libraries(vx-hy4-model-engram-fixture PRIVATE vxcuda)
+  endif()
+  add_test(NAME vx-hy4-model-engram-fixture COMMAND vx-hy4-model-engram-fixture)
+  set_tests_properties(vx-hy4-model-engram-fixture PROPERTIES TIMEOUT 60)
 endif()
 
 if(CX_ENABLE_DENSE_MODELS)
@@ -897,6 +977,19 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_global_cuda_static.py
   )
   set_tests_properties(vx-no-global-cuda-static PROPERTIES TIMEOUT 30)
+  add_test(
+    NAME vx-audit-ptxas-spills
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit_ptxas_spills.py
+      --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/audit_ptxas_spills.py
+  )
+  set_tests_properties(vx-audit-ptxas-spills PROPERTIES TIMEOUT 30)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_export_fork.py")
+    add_test(
+      NAME vx-export-fork-selftest
+      COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_export_fork.py
+    )
+    set_tests_properties(vx-export-fork-selftest PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)

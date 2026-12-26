@@ -1,4 +1,5 @@
 #include "spec/batch_scheduler.h"
+#include "spec/worker_lifecycle.h"
 
 #include <algorithm>
 #include <array>
@@ -308,6 +309,7 @@ bool BatchJobHandle::is_done() const {
 void BatchJobHandle::finish(BatchJobResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -328,6 +330,7 @@ bool EmbeddingJobHandle::is_done() const {
 void EmbeddingJobHandle::finish(EmbeddingResult res) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (done_) return;
     result_ = std::move(res);
     done_ = true;
   }
@@ -353,6 +356,29 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
     batch_prof_enabled_ = (e[0] == '1');
   }
+  {
+    dflash2::AdaptiveDraftKConfig ak{};
+    ak.enabled = dflash2::resolve_adaptive_draft_k_enabled(
+        /*preset_default_or_lossless=*/true,
+        /*require_batch_invariance=*/false,
+        /*verify_mode=*/false,
+        /*draft_explicitly_pinned=*/false,
+        /*block_env_explicit=*/false,
+        std::getenv("AXD_ADAPTIVE_DRAFT_K"));
+    ak.allow_b5 = true;
+    ak.max_block_size = dflash_drafter_ ? std::clamp(dflash_drafter_->block_size(), 2, 16) : 16;
+    ak.weight_vram_residency = std::clamp(target_.split_plan().ffn_vram_ratio, 0.0, 1.0);
+    adaptive_k_.configure(ak);
+    if (const char* mc = std::getenv("AXD_MIXED_K_COHORTS")) {
+      mixed_k_cohorts_enabled_ = (mc[0] != '0');
+    }
+    const uint64_t free_headroom =
+        (target_.split_plan().usable_vram_budget > target_.split_plan().total_vram_used_bytes)
+            ? (target_.split_plan().usable_vram_budget - target_.split_plan().total_vram_used_bytes)
+            : 0ull;
+    vram_graph_buckets_ = build_vram_aware_graph_buckets(
+        engine::kMaxBatchTokens, max_slots_, free_headroom, false, false, true);
+  }
 
   slots_.resize(static_cast<size_t>(max_slots_));
   slot_last_tokens_.resize(static_cast<size_t>(max_slots_));
@@ -373,6 +399,18 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
   metrics_.uses_int8_kv = target_.uses_int8_kv();
   metrics_.has_dflash = (dflash_drafter_ != nullptr);
 
+  const bool is_offload_init =
+      (target_.split_plan().host_pinned_dma_bytes + target_.split_plan().host_avx2_ram_bytes) > 0;
+  if (is_offload_init) {
+    const double off_prior[6] = {175.0, 175.0, 178.0, 183.0, 192.0, 202.0};
+    for (int bi = 0; bi < 6; ++bi) {
+      c1_bucket_prior_[bi] = off_prior[bi];
+      c1_bucket_ms_[bi] = off_prior[bi];
+      c1_bucket_cnt_[bi] = 0;
+    }
+  }
+  c1_ewma_init_ = true;
+
   if (use_dflash_batched_) {
     target_.configure_target_taps(
         dflash_drafter_->spec().target_layer_ids,
@@ -392,13 +430,21 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
 void ContinuousBatchScheduler::stop() {
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) return;
     stop_ = true;
   }
   q_cv_.notify_all();
-  if (worker_.joinable()) {
-    worker_.join();
-  }
+  // Always reclaim a joinable worker thread even if worker_loop() already set `stop_ = true`
+  // on a fatal exception (prevents std::terminate() on reload/unload/destructor!).
+  reclaim_worker_thread_once(join_mu_, worker_);
+}
+
+bool ContinuousBatchScheduler::has_fatal_error() const {
+  return fatal_failed_.load(std::memory_order_acquire);
+}
+
+std::string ContinuousBatchScheduler::fatal_error() const {
+  std::lock_guard<std::mutex> lk(q_mu_);
+  return fatal_error_msg_;
 }
 
 std::shared_ptr<BatchJobHandle> ContinuousBatchScheduler::submit(BatchRequest req) {
@@ -407,9 +453,9 @@ std::shared_ptr<BatchJobHandle> ContinuousBatchScheduler::submit(BatchRequest re
     std::lock_guard<std::mutex> lk(q_mu_);
     const uint64_t id = next_req_id_++;
     h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
-    if (stop_) {
+    if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
       BatchJobResult err;
-      err.error = "ContinuousBatchScheduler is stopped";
+      err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
       h->finish(std::move(err));
       return h;
     }
@@ -433,9 +479,9 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
     for (auto& req : reqs) {
       const uint64_t id = next_req_id_++;
       auto h = std::shared_ptr<BatchJobHandle>(new BatchJobHandle(id));
-      if (stop_) {
+      if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
         BatchJobResult err;
-        err.error = "ContinuousBatchScheduler is stopped";
+        err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
         h->finish(std::move(err));
       } else {
         pending_jobs_.push_back(PendingJob{id, std::move(req), h});
@@ -456,8 +502,8 @@ std::vector<std::shared_ptr<BatchJobHandle>> ContinuousBatchScheduler::submit_ba
 
 void ContinuousBatchScheduler::ensure_dflash_ingest_synced() {
   if (use_dflash_batched_ && dflash_ingest_pending_) {
-    dflash_drafter_->sync_stream();
     dflash_ingest_pending_ = false;
+    dflash_drafter_->sync_stream();
   }
 }
 
@@ -507,9 +553,9 @@ std::shared_ptr<EmbeddingJobHandle> ContinuousBatchScheduler::submit_embedding(E
   auto h = std::shared_ptr<EmbeddingJobHandle>(new EmbeddingJobHandle());
   {
     std::lock_guard<std::mutex> lk(q_mu_);
-    if (stop_) {
+    if (stop_ || fatal_failed_.load(std::memory_order_acquire)) {
       EmbeddingResult err;
-      err.error = "ContinuousBatchScheduler is stopped";
+      err.error = fatal_error_msg_.empty() ? "ContinuousBatchScheduler is stopped" : fatal_error_msg_;
       h->finish(std::move(err));
       return h;
     }
@@ -680,7 +726,8 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
     if (allow_lcp) {
       lcp = compute_lcp(slot_last_tokens_[0], job.req.prompt_tokens, job.req.prompt_tokens.size() - 1);
       if (lcp > 0 && !target_.can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
-      if (lcp > 0 && dflash_drafter_ && !dflash_drafter_->can_reuse_slot_kv_prefix(0, static_cast<int>(lcp))) lcp = 0;
+      // VoltaXceed-Dense#10: do NOT zero Target KV `lcp` when only DFlash SWA ring rolled back past 2048;
+      // `generate_speculative()` decouples Target truncate from DFlash reset + suffix re-warm cleanly.
     }
     scfg.reuse_prefix_len = static_cast<int>(lcp);
     scfg.preserve_kv_on_exit = true;
@@ -737,6 +784,11 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
       metrics_.spec_rounds_total += out.spec.rounds;
       metrics_.spec_accepted_total += out.spec.total_accepted;
     }
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    out.error = e.what();
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    metrics_.requests_failed += 1;
   } catch (const std::exception& e) {
     slot_last_tokens_[0].clear();
     out.error = e.what();
@@ -759,11 +811,13 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       emb = std::move(pending_embeddings_.front());
       pending_embeddings_.pop_front();
     }
+    active_emb_handle_ = emb.handle;
 
     EmbeddingResult res;
     if (emb.req.is_cancelled && emb.req.is_cancelled()) {
       res.cancelled = true;
       emb.handle->finish(std::move(res));
+      active_emb_handle_.reset();
       continue;
     }
 
@@ -782,11 +836,22 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
       res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       std::lock_guard<std::mutex> lk(snap_mu_);
       metrics_.embeddings_total += 1;
+    } catch (const vx::KvInvalidatedError& e) {
+      res.embedding.clear();
+      res.error = e.what();
+      handle_kv_invalidated(e.what());
+      emb.handle->finish(std::move(res));
+      active_emb_handle_.reset();
+      return;
     } catch (const std::exception& e) {
       res.embedding.clear();
       res.error = e.what();
+    } catch (...) {
+      res.embedding.clear();
+      res.error = "extract_embedding: unknown exception";
     }
     emb.handle->finish(std::move(res));
+    active_emb_handle_.reset();
   }
 }
 
@@ -864,6 +929,11 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
     if (slot.has_grammar) {
       slot.grammar_state = slot.req.cfg.grammar->start_state();
     }
+    slot.suffix_drafter.reset(slot.req.prompt_tokens);
+    slot.prev_root_tok = slot.req.prompt_tokens.empty() ? -1 : slot.req.prompt_tokens.back();
+    slot.ema_pred_p0 = 0.78;
+    slot.ema_true_hit0 = 0.78;
+    slot.cal_obs = 0;
     if (std::abs(slot.req.cfg.repetition_penalty - 1.0f) > 1e-6f) {
       slot.seen_all.reserve(slot.req.prompt_tokens.size() + 64);
       for (int32_t t : slot.req.prompt_tokens) slot.seen_all.insert(t);
@@ -886,43 +956,55 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
           int best_df_shared = 0;
           if (allow_cache && shareable_span.size() >= static_cast<size_t>(engine::kKvBlockSize)) {
             for (int j = 0; j < max_slots_; ++j) {
+              const bool j_active = (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle);
+              const bool j_has_mm = j_active ? !slots_[static_cast<size_t>(j)].req.cfg.mm_spans.empty()
+                                             : slot_last_had_mm_[static_cast<size_t>(j)];
+              if (j_has_mm) continue;
               const std::vector<int32_t>& donor_toks =
-                  (slots_[static_cast<size_t>(j)].phase != SlotPhase::Idle)
-                      ? slots_[static_cast<size_t>(j)].committed_tokens
-                      : slot_last_tokens_[static_cast<size_t>(j)];
+                  j_active ? slots_[static_cast<size_t>(j)].committed_tokens
+                           : slot_last_tokens_[static_cast<size_t>(j)];
               if (donor_toks.empty()) continue;
               const size_t raw_lcp = compute_lcp(donor_toks, shareable_span, shareable_span.size());
               const int aligned = static_cast<int>(raw_lcp / engine::kKvBlockSize) * engine::kKvBlockSize;
-              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned)) {
+              const int first_draft_pos = static_cast<int>(prompt_span.size());
+              if (aligned > best_df_shared && dflash_drafter_->can_reuse_slot_kv_prefix(j, aligned, first_draft_pos)) {
                 best_df_shared = aligned;
                 best_donor = j;
               }
             }
           }
+          bool dflash_reused = false;
           if (best_donor >= 0 && best_df_shared >= engine::kKvBlockSize &&
               static_cast<size_t>(best_df_shared) < prompt_span.size()) {
             shared = target_.prepare_slot_prefix(
                 chosen_sid, prompt_span.subspan(0, static_cast<size_t>(best_df_shared) + 1), true);
-            if (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared)) {
-              // Synchronized Target zero-copy Radix + DFlash D2D prefix reuse!
-            } else {
-              shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
-              dflash_drafter_->reset_slot_kv(chosen_sid);
-            }
-          } else {
-            shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, false);
+            const int first_draft_pos = static_cast<int>(prompt_span.size());
+            dflash_reused = (shared > 0 && dflash_drafter_->copy_slot_kv_prefix(best_donor, chosen_sid, shared, first_draft_pos));
+          }
+          if (!dflash_reused) {
+            // VoltaXceed-Dense#10: keep Target zero-copy Paged Radix prefix whenever DFlash is all-SWA;
+            // reset only DFlash so suffix tap ingestion advances slot_min_valid_pos and avoids reading stale KV.
+            const bool keep_target_prefix = allow_cache && dflash_drafter_->all_layers_swa();
+            shared = target_.prepare_slot_prefix(chosen_sid, prompt_span, keep_target_prefix);
             dflash_drafter_->reset_slot_kv(chosen_sid);
           }
         }
       } else {
-        // Contiguous multi-slot KV: same-slot LCP reuse
+        // Contiguous multi-slot KV: same-slot LCP reuse (decoupled from DFlash SWA rollback)
         if (allow_cache && best_lcp > 0) {
           const int cand_lcp = static_cast<int>(best_lcp);
+          const int first_draft_pos = static_cast<int>(prompt_span.size());
           const bool ok_t = target_.can_reuse_slot_kv_prefix(chosen_sid, cand_lcp);
-          const bool ok_d = (!use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp));
-          if (ok_t && ok_d) {
+          const bool ok_df = !use_dflash_batched_ || dflash_drafter_->can_reuse_slot_kv_prefix(chosen_sid, cand_lcp, first_draft_pos);
+          if (ok_t && (ok_df || dflash_drafter_->all_layers_swa())) {
             target_.truncate_slot_kv(chosen_sid, cand_lcp);
-            if (use_dflash_batched_) dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
+            if (use_dflash_batched_) {
+              if (ok_df) {
+                dflash_drafter_->truncate_slot_kv(chosen_sid, cand_lcp);
+              } else {
+                dflash_drafter_->reset_slot_kv(chosen_sid);
+              }
+            }
             shared = cand_lcp;
           }
         }
@@ -938,6 +1020,10 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
       slot.committed_tokens.assign(slot.req.prompt_tokens.begin(),
                                    slot.req.prompt_tokens.begin() + shared);
       slot.phase = SlotPhase::Prefilling;
+    } catch (const vx::KvInvalidatedError& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what());
+      handle_kv_invalidated(e.what());
+      return;
     } catch (const std::exception& e) {
       finish_slot(slot, /*cancelled=*/false, e.what());
     }
@@ -967,7 +1053,28 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
 
   ActiveSlot& slot = slots_[static_cast<size_t>(chosen)];
   const int total_prompt = static_cast<int>(slot.req.prompt_tokens.size());
-  const int chunk_len = std::min(prefill_chunk_size_, total_prompt - slot.prefill_cursor);
+  const int engine_max_batch = std::max(1, target_.max_batch_tokens());
+  if (!slot.req.cfg.mm_spans.empty()) {
+    try {
+      engine::validate_prefill_mm_spans(target_.spec().family, target_.spec().n_embd,
+                                        static_cast<size_t>(total_prompt),
+                                        static_cast<size_t>(engine_max_batch),
+                                        slot.req.cfg.mm_spans);
+    } catch (const std::exception& e) {
+      finish_slot(slot, /*cancelled=*/false, e.what());
+      return true;
+    }
+  }
+  const int pref_chunk = std::min(prefill_chunk_size_, engine_max_batch);
+  const int chunk_len = static_cast<int>(engine::plan_prefill_chunk_size(
+      target_.spec().family,
+      static_cast<size_t>(slot.prefill_cursor),
+      static_cast<size_t>(total_prompt),
+      target_.slot_seq_len(chosen),
+      static_cast<size_t>(pref_chunk),
+      /*l2_adaptive_pf_chunk=*/false,
+      slot.req.cfg.mm_spans,
+      static_cast<size_t>(engine_max_batch)));
   const bool is_last_chunk = (slot.prefill_cursor + chunk_len == total_prompt);
 
   // Slice multimodal spans overlapping [slot.prefill_cursor, slot.prefill_cursor + chunk_len)
@@ -1076,6 +1183,9 @@ bool ContinuousBatchScheduler::step_one_prefill_chunk() {
     slot.pending_root = first_tok;
     slot.gen_started = false;  // Stamp gen_t0 at first actual decode round (excludes queued prefill bursts)
     slot.phase = SlotPhase::Decoding;
+    return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
     return true;
   } catch (const std::exception& e) {
     finish_slot(slot, /*cancelled=*/false, e.what());
@@ -1255,6 +1365,9 @@ bool ContinuousBatchScheduler::step_batched_prefill() {
       slot.phase = SlotPhase::Decoding;
     }
     return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    return true;
   } catch (const std::exception& e) {
     for (const auto& sl : slices) {
       finish_slot(slots_[static_cast<size_t>(sl.slot_id)], /*cancelled=*/false, e.what());
@@ -1307,9 +1420,12 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     }
   }
 
-  const int total_row_budget = any_needs_logits
-                                   ? std::min(engine::kMaxBatchTokens, logit_cap)
-                                   : engine::kMaxBatchTokens;
+  const int vram_row_cap =
+      vram_graph_buckets_.empty() ? engine::kMaxBatchTokens : std::max(1, vram_graph_buckets_.back());
+  const int raw_row_budget = any_needs_logits
+                                 ? std::min(engine::kMaxBatchTokens, logit_cap)
+                                 : engine::kMaxBatchTokens;
+  const int total_row_budget = std::max(1, std::min(raw_row_budget, vram_row_cap));
 
   // If C exceeds total_row_budget (e.g., C > logit_cap when logits are needed), process a slice per step
   if (C > total_row_budget) {
@@ -1320,43 +1436,163 @@ bool ContinuousBatchScheduler::step_batched_decode() {
   const bool run_dflash = use_dflash_batched_ && any_wants_dflash && (max_b_per_slot >= 2);
 
   try {
-    // 1. Optional Batched DFlash-2 Proposal Pass (ALL decoding slots in ONE fused launch!)
+    // 1. Optional Batched DFlash-2 Proposal Pass (or C=1 Full DDTree M=32 with Paged/Radix KV compatibility!)
     std::vector<BatchDraftRequest> df_reqs;
     std::vector<BatchDraftResult> df_outs;
     std::vector<int> slot_df_idx(static_cast<size_t>(eff_C), -1);
     double draft_ms = 0.0;
 
-    if (run_dflash) {
+    bool use_c1_ddtree = false;
+    DFlashProposal c1_df_prop{};
+    engine::TreeWindow c1_tree{};
+    std::vector<JsonGrammarState> c1_node_states;
+    std::vector<int32_t> c1_node_stoch;
+    if (eff_C == 1 && run_dflash && dflash_drafter_->supports_sparse_proposal()) {
+      auto& s0 = slots_[static_cast<size_t>(dec_sids[0])];
+      const bool has_mod0 = req_has_logit_modifiers(s0.req.cfg);
+      const bool greedy0 = (s0.req.cfg.temperature <= 0.0f);
+      const bool gpu_samp0 = (!greedy0) && !has_mod0 &&
+                             (s0.req.cfg.top_p >= 1.0f || s0.req.cfg.top_p <= 0.0f) &&
+                             (s0.req.cfg.top_k <= 0 || s0.req.cfg.top_k >= V);
+      const int rem_gen0 = s0.req.max_new_tokens - s0.generated_count;
+      const int rem_ctx0 = max_ctx - target_.slot_seq_len(s0.slot_id) - 1;
+      const int win_b0 = std::min({s0.req.cfg.window_size, engine::kMaxSpecWindow, max_b_per_slot,
+                                   std::max(1, rem_gen0 + 1), std::max(1, rem_ctx0)});
+      const bool ddtree_env = []() {
+        if (const char* e = std::getenv("AXD_DDTREE"); e && *e) return std::atoi(e) != 0;
+        if (const char* e = std::getenv("VXD_DDTREE"); e && *e) return std::atoi(e) != 0;
+        return true;
+      }();
+      if (ddtree_env && s0.slot_id == 0 && win_b0 >= 2 &&
+          !s0.req.want_logprobs && !has_mod0 && (greedy0 || gpu_samp0) &&
+          (dflash_drafter_->block_size() - 1 <= DFlashDdTreeCandidates::kMaxDepth) &&
+          (dflash_drafter_->proposal_top_k() <= DFlashDdTreeCandidates::kMaxTopK)) {
+        if (dflash_ingest_pending_ && last_decode_was_multi_slot_) {
+          ensure_dflash_ingest_synced();
+        }
+        const int df_run_sz = dflash_drafter_->block_size();
+        const int sel_k0 = dflash_drafter_->proposal_top_k();
+        std::vector<int32_t> c1_toks(static_cast<size_t>(std::max(df_run_sz, engine::kMaxSpecWindow)), 0);
+        std::vector<int32_t> c1_sids(s0.has_grammar ? static_cast<size_t>(df_run_sz * sel_k0) : 0, 0);
+        c1_ddtree_buf_.depth = 0;
+        c1_ddtree_buf_.top_k = 0;
+        c1_ddtree_buf_.has_compat = 0;
+
+        const auto td0 = std::chrono::steady_clock::now();
+        dflash_drafter_->propose_block(s0.pending_root, df_run_sz, c1_toks.data(),
+                                       nullptr, 0.0f, 0ULL,
+                                       s0.has_grammar ? c1_sids.data() : nullptr, nullptr,
+                                       &c1_df_prop, 0, &c1_ddtree_buf_);
+        dflash_ingest_pending_ = false;
+        const auto td1 = std::chrono::steady_clock::now();
+        draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        prof_draft_ms_ += draft_ms;
+
+        if (c1_ddtree_buf_.depth > 0) {
+          DFlashTreeBuildInput tbi{};
+          tbi.cur_tok = s0.pending_root;
+          tbi.prev_root_tok = s0.prev_root_tok;
+          tbi.win_budget = win_b0;
+          tbi.greedy = greedy0;
+          tbi.force_full_chain = false;
+          tbi.prose_now = !s0.has_grammar;
+          tbi.is_target_offloading =
+              (target_.split_plan().host_pinned_dma_bytes + target_.split_plan().host_avx2_ram_bytes) > 0;
+          tbi.eff_relax_r = 0.0f;
+          tbi.gram_jump_on = true;
+          tbi.dflash_suffix_on = false;
+          tbi.grammar = s0.req.cfg.grammar;
+          tbi.g_state = s0.grammar_state;
+          tbi.df_sparse_ids = c1_sids.empty() ? nullptr : c1_sids.data();
+          tbi.sel_top_k = sel_k0;
+          tbi.suffix_drafter = &s0.suffix_drafter;
+          tbi.recycling = nullptr;
+          tbi.dms = draft_ms;
+          tbi.ema_pred_p0 = s0.ema_pred_p0;
+          tbi.ema_true_hit0 = s0.ema_true_hit0;
+          tbi.cal_obs = s0.cal_obs;
+          tbi.ddtree = &c1_ddtree_buf_;
+          tbi.temperature = s0.req.cfg.temperature;
+
+          auto est_ms_fn = [&](int actual_rows) -> double {
+            const int b = (actual_rows <= 2) ? 0
+                          : ((actual_rows <= 4) ? 1
+                             : ((actual_rows <= 8) ? 2
+                                : ((actual_rows <= 16) ? 3
+                                   : ((actual_rows <= 24) ? 4 : 5))));
+            return c1_bucket_ms_[b];
+          };
+          auto stop_fn = [&](int32_t tk) -> bool { return is_stop_token(s0.req, tk); };
+          int prim_len = 0, er_leaf = -1, er_step = -1;
+          build_dflash_verification_tree(c1_df_prop, tbi, stop_fn, est_ms_fn,
+                                         c1_tree, c1_node_states, c1_node_stoch,
+                                         prim_len, er_leaf, er_step);
+          if (!c1_tree.tokens.empty()) {
+            use_c1_ddtree = true;
+          }
+        }
+      }
+    }
+
+    if (run_dflash && !use_c1_ddtree) {
       const int df_block_cap = dflash_drafter_->block_size();
       df_reqs.reserve(static_cast<size_t>(eff_C));
+      std::vector<SlotDraftBudget> budgets;
+      budgets.reserve(static_cast<size_t>(eff_C));
       for (int i = 0; i < eff_C; ++i) {
         auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
         const int rem_gen = s.req.max_new_tokens - s.generated_count;
         const int rem_ctx = max_ctx - target_.slot_seq_len(s.slot_id) - 1;
+        const int adaptive_b = adaptive_k_.target_B(s.slot_id, /*prose_now=*/false, s.has_grammar);
         const int w_cap = std::min({s.req.cfg.window_size, df_block_cap, max_b_per_slot,
-                                    std::max(1, rem_gen), std::max(1, rem_ctx)});
+                                    adaptive_b, std::max(1, rem_gen), std::max(1, rem_ctx)});
         if (w_cap >= 2) {
-          slot_df_idx[static_cast<size_t>(i)] = static_cast<int>(df_reqs.size());
-          BatchDraftRequest dr{};
-          dr.slot_id = s.slot_id;
-          dr.root_token = s.pending_root;
-          dr.verify_size = w_cap;
-          dr.temperature = (s.req.cfg.temperature > 0.0f) ? s.req.cfg.temperature : 0.0f;
-          dr.rng_seed = s.rng();
-          dr.max_draft_out = w_cap - 1;
-          df_reqs.push_back(dr);
+          budgets.push_back(SlotDraftBudget{i, w_cap});
+        }
+      }
+      // Partition heterogeneous prose (low-B) and code/structured (high-B) slots into <= 2 micro-cohorts
+      // so prose slots never drag code slots down and code slots never waste verify rows on prose.
+      const auto cohorts = partition_mixed_k_cohorts(budgets, mixed_k_cohorts_enabled_, 4);
+      const auto td0 = std::chrono::steady_clock::now();
+      for (const auto& cohort : cohorts) {
+        std::vector<BatchDraftRequest> c_reqs;
+        std::vector<BatchDraftResult> c_outs;
+        c_reqs.reserve(cohort.slot_indices.size());
+        for (int idx_i : cohort.slot_indices) {
+          auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(idx_i)])];
+          const int rem_gen = s.req.max_new_tokens - s.generated_count;
+          const int rem_ctx = max_ctx - target_.slot_seq_len(s.slot_id) - 1;
+          const int w_cap = std::min({cohort.block_b, s.req.cfg.window_size, df_block_cap,
+                                      max_b_per_slot, std::max(1, rem_gen), std::max(1, rem_ctx)});
+          if (w_cap >= 2) {
+            slot_df_idx[static_cast<size_t>(idx_i)] = static_cast<int>(df_reqs.size());
+            BatchDraftRequest dr{};
+            dr.slot_id = s.slot_id;
+            dr.root_token = s.pending_root;
+            dr.verify_size = w_cap;
+            dr.temperature = (s.req.cfg.temperature > 0.0f) ? s.req.cfg.temperature : 0.0f;
+            dr.rng_seed = s.rng();
+            dr.max_draft_out = w_cap - 1;
+            adaptive_k_.note_draft_emitted(s.slot_id, dr.max_draft_out, w_cap);
+            df_reqs.push_back(dr);
+            c_reqs.push_back(dr);
+          }
+        }
+        if (!c_reqs.empty()) {
+          dflash_drafter_->propose_batch(c_reqs, c_outs, /*want_proposals=*/false);
+          df_outs.insert(df_outs.end(),
+                         std::make_move_iterator(c_outs.begin()),
+                         std::make_move_iterator(c_outs.end()));
         }
       }
       if (!df_reqs.empty()) {
-        const auto td0 = std::chrono::steady_clock::now();
-        dflash_drafter_->propose_batch(df_reqs, df_outs, /*want_proposals=*/false);
         dflash_ingest_pending_ = false;  // `propose_batch` runs in FIFO order after async tap ingest & syncs!
         const auto td1 = std::chrono::steady_clock::now();
         draft_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         prof_draft_ms_ += draft_ms;
       }
     }
-    if (df_reqs.empty()) {
+    if (!use_c1_ddtree && df_reqs.empty()) {
       ensure_dflash_ingest_synced();
     }
 
@@ -1366,43 +1602,92 @@ bool ContinuousBatchScheduler::step_batched_decode() {
     std::vector<int> kv_pos_before(static_cast<size_t>(eff_C), 0);
     int total_m = 0;
 
-    for (int i = 0; i < eff_C; ++i) {
-      auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
-      row_offsets[static_cast<size_t>(i)] = total_m;
-      kv_pos_before[static_cast<size_t>(i)] = target_.slot_seq_len(s.slot_id);
-      auto& w = windows[static_cast<size_t>(i)];
-      w.slot_id = s.slot_id;
-      w.tokens.push_back(s.pending_root);
-      const int di = slot_df_idx[static_cast<size_t>(i)];
-      if (di >= 0 && di < static_cast<int>(df_outs.size())) {
-        const auto& dout = df_outs[static_cast<size_t>(di)];
-        if (s.has_grammar && s.req.cfg.grammar) {
-          // Prune draft chain at first token violating JSON grammar so every verified node stays grammar-valid!
-          JsonGrammarState gst = s.grammar_state;
-          for (int k = 0; k < dout.n_draft; ++k) {
-            const int32_t dt = dout.tokens[k];
-            if (!s.req.cfg.grammar->is_token_allowed(gst, dt)) break;
-            w.tokens.push_back(dt);
-            gst = s.req.cfg.grammar->advance(gst, dt);
-          }
-        } else {
-          for (int k = 0; k < dout.n_draft; ++k) {
-            w.tokens.push_back(dout.tokens[k]);
+    if (use_c1_ddtree) {
+      auto& s = slots_[static_cast<size_t>(dec_sids[0])];
+      row_offsets[0] = 0;
+      kv_pos_before[0] = target_.slot_seq_len(s.slot_id);
+      windows[0].slot_id = s.slot_id;
+      windows[0].tokens = c1_tree.tokens;
+      windows[0].parent = c1_tree.parent;
+      total_m = static_cast<int>(windows[0].tokens.size());
+    } else {
+      for (int i = 0; i < eff_C; ++i) {
+        auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
+        row_offsets[static_cast<size_t>(i)] = total_m;
+        kv_pos_before[static_cast<size_t>(i)] = target_.slot_seq_len(s.slot_id);
+        auto& w = windows[static_cast<size_t>(i)];
+        w.slot_id = s.slot_id;
+        w.tokens.push_back(s.pending_root);
+        const int di = slot_df_idx[static_cast<size_t>(i)];
+        if (di >= 0 && di < static_cast<int>(df_outs.size())) {
+          const auto& dout = df_outs[static_cast<size_t>(di)];
+          if (s.has_grammar && s.req.cfg.grammar) {
+            // Prune draft chain at first token violating JSON grammar so every verified node stays grammar-valid!
+            JsonGrammarState gst = s.grammar_state;
+            for (int k = 0; k < dout.n_draft; ++k) {
+              const int32_t dt = dout.tokens[k];
+              if (!s.req.cfg.grammar->is_token_allowed(gst, dt)) break;
+              w.tokens.push_back(dt);
+              gst = s.req.cfg.grammar->advance(gst, dt);
+            }
+          } else {
+            for (int k = 0; k < dout.n_draft; ++k) {
+              w.tokens.push_back(dout.tokens[k]);
+            }
           }
         }
+        total_m += static_cast<int>(w.tokens.size());
       }
-      total_m += static_cast<int>(w.tokens.size());
     }
 
     // 3. Single Batched Target Forward Pass!
+    bool any_needs_argmax = false;
+    for (int i = 0; i < eff_C; ++i) {
+      if (slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])].req.cfg.temperature <= 0.0f) {
+        any_needs_argmax = true;
+        break;
+      }
+    }
     std::vector<int32_t> argmax_all(static_cast<size_t>(total_m), 0);
     const auto te0 = std::chrono::steady_clock::now();
-    target_.evaluate_batch(windows, argmax_all.data(), /*keep_device_logits=*/any_needs_logits);
+    target_.evaluate_batch(windows, any_needs_argmax ? argmax_all.data() : nullptr,
+                           /*keep_device_logits=*/any_needs_logits);
     const auto te1 = std::chrono::steady_clock::now();
-    prof_target_ms_ += std::chrono::duration<double, std::milli>(te1 - te0).count();
+    const double step_target_ms = std::chrono::duration<double, std::milli>(te1 - te0).count();
+    prof_target_ms_ += step_target_ms;
     prof_dec_rounds_ += 1;
     prof_dec_slots_sum_ += static_cast<uint64_t>(eff_C);
     prof_dec_m_sum_ += static_cast<uint64_t>(total_m);
+    if (use_c1_ddtree && total_m >= 2 && std::isfinite(step_target_ms) &&
+        step_target_ms >= 0.25 && step_target_ms <= 5000.0) {
+      const int bi = (total_m <= 2) ? 0
+                     : ((total_m <= 4) ? 1
+                        : ((total_m <= 8) ? 2
+                           : ((total_m <= 16) ? 3
+                              : ((total_m <= 24) ? 4 : 5))));
+      if (c1_bucket_cnt_[bi] == 0) {
+        c1_bucket_ms_[bi] = step_target_ms;
+      } else {
+        const double x = std::min(step_target_ms, 2.0 * c1_bucket_ms_[bi]);
+        const double a = (c1_bucket_cnt_[bi] < 4) ? 0.30 : 0.16;
+        c1_bucket_ms_[bi] = (1.0 - a) * c1_bucket_ms_[bi] + a * x;
+      }
+      c1_bucket_cnt_[bi] += 1;
+      double rsum = 0.0;
+      int rcnt = 0;
+      for (int k = 0; k < 6; ++k) {
+        if (c1_bucket_cnt_[k] > 0 && c1_bucket_prior_[k] > 0.1) {
+          rsum += c1_bucket_ms_[k] / c1_bucket_prior_[k];
+          ++rcnt;
+        }
+      }
+      if (rcnt > 0) {
+        const double sc = std::clamp(rsum / rcnt, 0.15, 30.0);
+        for (int k = 0; k < 6; ++k) {
+          if (c1_bucket_cnt_[k] == 0) c1_bucket_ms_[k] = c1_bucket_prior_[k] * sc;
+        }
+      }
+    }
 
     // 4. Exact 100% Lossless Verification per slot (Greedy + Grammar + SpecInfer Theorem 3.1 T>0 + Logprobs!)
     std::vector<engine::BatchSlotCommit> commits;
@@ -1439,7 +1724,65 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       const bool use_gpu_sampling = (cfg.temperature > 0.0f) && !has_mod &&
                                     (cfg.top_p >= 1.0f) && (cfg.top_k <= 0);
 
-      if (cfg.temperature <= 0.0f && !has_mod && !s.has_grammar) {
+      if (use_c1_ddtree) {
+        // 100% Lossless C=1 DDTree Verification (Greedy, Grammar-Guided Greedy, & T>0 GPU SpecInfer Theorem 3.1!)
+        int32_t bonus = -1;
+        if (cfg.temperature <= 0.0f) {
+          int cur_node = 0;
+          while (true) {
+            int32_t want = argmax_all[static_cast<size_t>(cur_node)];
+            if (s.has_grammar && cfg.grammar) {
+              if (static_cast<int>(host_logits_buf_.size()) < V) host_logits_buf_.resize(static_cast<size_t>(V));
+              target_.copy_logit_row(cur_node, host_logits_buf_.data());
+              want = cfg.grammar->mask_logits(c1_node_states[static_cast<size_t>(cur_node)],
+                                              host_logits_buf_.data(), V);
+            }
+            if (cur_node == 0 && B >= 2) {
+              const double obs_p0 = std::clamp(static_cast<double>(c1_df_prop.probs[0]), 1e-4, 0.9999);
+              const double obs_hit0 = (want == c1_df_prop.toks[0]) ? 1.0 : 0.0;
+              const double a = (s.cal_obs == 0) ? 0.50 : ((s.cal_obs < 5) ? 0.35 : 0.18);
+              s.ema_pred_p0 = (1.0 - a) * s.ema_pred_p0 + a * obs_p0;
+              s.ema_true_hit0 = (1.0 - a) * s.ema_true_hit0 + a * obs_hit0;
+              ++s.cal_obs;
+            }
+            int matched_child = -1;
+            for (int c = cur_node + 1; c < B; ++c) {
+              if (c1_tree.parent[static_cast<size_t>(c)] == cur_node &&
+                  c1_tree.tokens[static_cast<size_t>(c)] == want) {
+                matched_child = c;
+                break;
+              }
+            }
+            if (matched_child >= 0 && static_cast<int>(cm.accepted_nodes.size()) <= max_accept_draft) {
+              if (is_stop_token(s.req, want)) {
+                bonus = want;
+                break;
+              }
+              cm.accepted_nodes.push_back(matched_child);
+              em.new_toks.push_back(want);
+              cur_node = matched_child;
+            } else {
+              bonus = want;
+              break;
+            }
+          }
+          em.bonus_tok = bonus;
+          em.new_toks.push_back(bonus);
+        } else {
+          std::vector<float> p_fallback;
+          auto stop_fn = [&](int32_t tk) -> bool { return is_stop_token(s.req, tk); };
+          verify_specinfer_tree_sample_gpu(
+              target_, c1_tree, V, cfg.temperature, cfg.min_p,
+              c1_node_stoch.data(), nullptr, nullptr, 0, -1, -1,
+              max_accept_draft, cfg.grammar, s.has_grammar ? &c1_node_states : nullptr,
+              stop_fn, s.rng, host_logits_buf_, p_fallback, cm.accepted_nodes, bonus);
+          for (size_t k = 1; k < cm.accepted_nodes.size(); ++k) {
+            em.new_toks.push_back(c1_tree.tokens[static_cast<size_t>(cm.accepted_nodes[k])]);
+          }
+          em.bonus_tok = bonus;
+          em.new_toks.push_back(bonus);
+        }
+      } else if (cfg.temperature <= 0.0f && !has_mod && !s.has_grammar) {
         // Ultra-fast 100% Exact Lossless Greedy Verification (Zero host logit copy!)
         int32_t bonus = argmax_all[static_cast<size_t>(r0)];
         for (int step = 0; step < B - 1; ++step) {
@@ -1734,6 +2077,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       const auto tt0 = std::chrono::steady_clock::now();
       dflash_drafter_->ingest_batch_indexed_taps(target_.tap_buffer_bf16(), tap_items, /*sync_after=*/false);
       dflash_ingest_pending_ = true;
+      last_decode_was_multi_slot_ = (eff_C > 1);
       const auto tt1 = std::chrono::steady_clock::now();
       prof_tap_ms_ += std::chrono::duration<double, std::milli>(tt1 - tt0).count();
     }
@@ -1756,6 +2100,8 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       for (int32_t local_idx : cm.accepted_nodes) {
         const int32_t t = w.tokens[static_cast<size_t>(local_idx)];
         s.committed_tokens.push_back(t);
+        s.suffix_drafter.append(t);
+        s.prev_root_tok = t;
         newly_committed.push_back(t);
       }
       if (target_.uses_paged_kv() && !newly_committed.empty()) {
@@ -1766,6 +2112,9 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       s.res.spec.total_accepted += static_cast<uint64_t>(em.accepted_count);
       s.res.spec.draft_ms += (eff_C > 0) ? (draft_ms / static_cast<double>(eff_C)) : 0.0;
       step_accepted_total += static_cast<uint64_t>(em.accepted_count);
+      if (run_dflash && slot_df_idx[static_cast<size_t>(i)] >= 0) {
+        (void)adaptive_k_.observe_commit(s.slot_id, em.accepted_count, std::nullopt, s.has_grammar);
+      }
 
       bool slot_done = false;
       bool slot_cancelled = false;
@@ -1824,9 +2173,18 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       metrics_.spec_accepted_total += step_accepted_total;
     }
     return true;
+  } catch (const vx::KvInvalidatedError& e) {
+    handle_kv_invalidated(e.what());
+    return true;
   } catch (const std::exception& e) {
+    const std::string emsg = e.what();
     for (int sid : dec_sids) {
-      finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, e.what());
+      isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, emsg); });
+    }
+    return true;
+  } catch (...) {
+    for (int sid : dec_sids) {
+      isolate_cleanup_step([&]() { finish_slot(slots_[static_cast<size_t>(sid)], /*cancelled=*/false, "step_batched_decode: unknown exception"); });
     }
     return true;
   }
@@ -1851,14 +2209,17 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
     slot_last_had_mm_[static_cast<size_t>(sid)] = false;
   }
 
-  // Release paged KV active references (blocks stay sealed in LRU Radix Prefix Cache!)
-  if (target_.uses_paged_kv()) {
-    target_.release_slot_kv(sid);
-  } else if (!error_msg.empty()) {
-    ensure_dflash_ingest_synced();
-    target_.reset_slot_kv(sid);
-    if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
-  }
+  // Isolate GPU KV / DFlash cleanup failures so secondary CUDA exceptions can NEVER bypass
+  // handle completion or escape worker_loop() into std::terminate()!
+  isolate_cleanup_step([&]() {
+    if (target_.uses_paged_kv()) {
+      target_.release_slot_kv(sid);
+    } else if (!error_msg.empty()) {
+      ensure_dflash_ingest_synced();
+      target_.reset_slot_kv(sid);
+      if (use_dflash_batched_) dflash_drafter_->reset_slot_kv(sid);
+    }
+  });
 
   {
     std::lock_guard<std::mutex> lk(snap_mu_);
@@ -1872,11 +2233,41 @@ void ContinuousBatchScheduler::finish_slot(ActiveSlot& slot, bool cancelled, con
 
   auto handle = std::move(slot.handle);
   auto result = std::move(slot.res);
+  adaptive_k_.reset_slot(sid);
   slot = ActiveSlot{};
   slot.slot_id = sid;
   slot.phase = SlotPhase::Idle;
 
   if (handle) handle->finish(std::move(result));
+}
+
+void ContinuousBatchScheduler::handle_kv_invalidated(const std::string& error_msg) {
+  try {
+    ensure_dflash_ingest_synced();
+  } catch (...) {
+    dflash_ingest_pending_ = false;
+  }
+  for (int sid = 0; sid < max_slots_; ++sid) {
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (s.phase != SlotPhase::Idle) {
+      finish_slot(s, /*cancelled=*/false, error_msg);
+    }
+    slot_last_tokens_[static_cast<size_t>(sid)].clear();
+    slot_last_had_mm_[static_cast<size_t>(sid)] = false;
+    if (dflash_drafter_) {
+      try {
+        dflash_drafter_->reset_slot_kv(sid);
+      } catch (...) {
+      }
+    }
+  }
+  if (companion_drafter_) {
+    try {
+      companion_drafter_->reset_kv();
+    } catch (...) {
+    }
+  }
+  publish_snapshots();
 }
 
 void ContinuousBatchScheduler::publish_snapshots() {
@@ -1917,6 +2308,8 @@ void ContinuousBatchScheduler::publish_snapshots() {
 }
 
 void ContinuousBatchScheduler::worker_loop() {
+  std::string fatal_msg;
+  try {
   while (true) {
     bool any_active = false;
     for (const auto& s : slots_) {
@@ -1959,7 +2352,9 @@ void ContinuousBatchScheduler::worker_loop() {
         }
       }
       if (take_fast) {
+        active_fast_handle_ = single_job.handle;
         run_single_slot_fast(single_job);
+        active_fast_handle_.reset();
         continue;
       }
     }
@@ -2037,8 +2432,54 @@ void ContinuousBatchScheduler::worker_loop() {
       }
     }
   }
+  } catch (const std::exception& e) {
+    fatal_msg = std::string("Scheduler fatal error: ") + e.what();
+  } catch (...) {
+    fatal_msg = "Scheduler fatal error: unknown exception";
+  }
 
-  // Drain any unstarted jobs on stop
+  if (!fatal_msg.empty()) {
+    {
+      std::lock_guard<std::mutex> lk(q_mu_);
+      fatal_error_msg_ = fatal_msg;
+      stop_ = true;
+    }
+    fatal_failed_.store(true, std::memory_order_release);
+    if (active_fast_handle_) {
+      auto h = std::move(active_fast_handle_);
+      isolate_cleanup_step([&]() {
+        BatchJobResult r;
+        r.error = fatal_msg;
+        h->finish(std::move(r));
+      });
+    }
+    if (active_emb_handle_) {
+      auto eh = std::move(active_emb_handle_);
+      isolate_cleanup_step([&]() {
+        EmbeddingResult r;
+        r.error = fatal_msg;
+        eh->finish(std::move(r));
+      });
+    }
+    for (auto& s : slots_) {
+      if (s.phase != SlotPhase::Idle || s.handle) {
+        isolate_cleanup_step([&]() { finish_slot(s, /*cancelled=*/false, fatal_msg); });
+        // Guarantee handle completion even if anything inside finish_slot threw before handle->finish()!
+        if (s.handle) {
+          auto h = std::move(s.handle);
+          s.phase = SlotPhase::Idle;
+          isolate_cleanup_step([&]() {
+            BatchJobResult r;
+            r.error = fatal_msg;
+            h->finish(std::move(r));
+          });
+        }
+      }
+    }
+    isolate_cleanup_step([&]() { publish_snapshots(); });
+  }
+
+  // Drain any unstarted jobs on stop or fatal failure (strictly exception-isolated!)
   std::deque<PendingJob> rem_jobs;
   std::deque<PendingEmbedding> rem_embs;
   {
@@ -2046,17 +2487,23 @@ void ContinuousBatchScheduler::worker_loop() {
     rem_jobs.swap(pending_jobs_);
     rem_embs.swap(pending_embeddings_);
   }
+  const std::string drain_err = fatal_msg.empty() ? std::string("Scheduler stopped") : fatal_msg;
+  const bool is_cancel = fatal_msg.empty();
   for (auto& j : rem_jobs) {
-    BatchJobResult r;
-    r.cancelled = true;
-    r.error = "Scheduler stopped";
-    j.handle->finish(std::move(r));
+    isolate_cleanup_step([&]() {
+      BatchJobResult r;
+      r.cancelled = is_cancel;
+      r.error = drain_err;
+      if (j.handle) j.handle->finish(std::move(r));
+    });
   }
   for (auto& e : rem_embs) {
-    EmbeddingResult r;
-    r.cancelled = true;
-    r.error = "Scheduler stopped";
-    e.handle->finish(std::move(r));
+    isolate_cleanup_step([&]() {
+      EmbeddingResult r;
+      r.cancelled = is_cancel;
+      r.error = drain_err;
+      if (e.handle) e.handle->finish(std::move(r));
+    });
   }
 }
 

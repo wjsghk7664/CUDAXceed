@@ -115,6 +115,72 @@ void verify_specinfer_tree_sample(const engine::TreeWindow& tree,
                                   int top_k = 0,
                                   float min_p = 0.0f);
 
+// Zero-copy GPU SpecInfer Theorem 3.1 multi-branch tree verifier (`top_p >= 1.0 && top_k <= 0`).
+// Guarantees exact target distribution (`KL == 0.0`) using device-resident target logits (`~384 B` D2H).
+void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
+                                      const engine::TreeWindow& tree,
+                                      int V,
+                                      float temperature,
+                                      float min_p,
+                                      const int32_t* node_stoch_step,
+                                      const int32_t* sparse_ids,
+                                      const float* sparse_probs,
+                                      int sel_top_k,
+                                      int early_reject_leaf_node,
+                                      int early_reject_step,
+                                      int max_accept_draft,
+                                      const JsonSchemaGrammar* grammar,
+                                      const std::vector<JsonGrammarState>* node_states,
+                                      const std::function<bool(int32_t)>& is_stop_tok,
+                                      std::mt19937_64& rng,
+                                      std::vector<float>& single_row_logits,
+                                      std::vector<float>& p_fallback,
+                                      std::vector<int32_t>& accepted_nodes,
+                                      int32_t& bonus_tok);
+
+class TokenRecyclingCache;
+
+struct DFlashTreeBuildInput {
+  int32_t cur_tok = 0;
+  int32_t prev_root_tok = -1;
+  int win_budget = 16;
+  bool greedy = true;
+  bool force_full_chain = false;
+  bool prose_now = false;
+  bool is_target_offloading = false;
+  float eff_relax_r = 0.0f;
+  bool gram_jump_on = true;
+  bool dflash_suffix_on = false;
+  const JsonSchemaGrammar* grammar = nullptr;
+  JsonGrammarState g_state = {};
+  const int32_t* df_sparse_ids = nullptr;
+  int sel_top_k = 0;
+  const SuffixTreeDrafter* suffix_drafter = nullptr;
+  TokenRecyclingCache* recycling = nullptr;
+  double dms = 1.0;
+  double ema_pred_p0 = 0.78;
+  double ema_true_hit0 = 0.78;
+  int cal_obs = 0;
+  // Optional full pairwise-selector candidates for `DDTree` + `DForkTree` (COLM 2026 / arXiv:2611.12356).
+  // Completely deterministic (independent of target RNG) so valid & 100% lossless at BOTH `T=0.0` and `T>0`!
+  const DFlashDdTreeCandidates* ddtree = nullptr;
+  float temperature = 0.0f;
+};
+
+// Builds the verification tree from a `DFlashProposal` (`DFlash-1` or `DFlash-2`).
+// At `T > 0` (`!in.greedy`), strictly preserves the full unpruned stochastic chain (`in.force_full_chain || !in.greedy`)
+// so sample-dependent EV pruning / branch competition can never bias SpecInfer rejection sampling.
+void build_dflash_verification_tree(const DFlashProposal& df_prop,
+                                    const DFlashTreeBuildInput& in,
+                                    const std::function<bool(int32_t)>& is_stop_tok,
+                                    const std::function<double(int)>& estimate_verify_ms,
+                                    engine::TreeWindow& tree_out,
+                                    std::vector<JsonGrammarState>& node_states_out,
+                                    std::vector<int32_t>& node_stoch_step_out,
+                                    int& primary_chain_len_out,
+                                    int& early_reject_leaf_out,
+                                    int& early_reject_step_out);
+
 SpecResult generate_speculative(engine::HybridDenseEngine& target,
                                 engine::HybridDenseEngine* companion_drafter,
                                 std::span<const int32_t> prompt,

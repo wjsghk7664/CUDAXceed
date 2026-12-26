@@ -460,7 +460,7 @@ inline void fitq_dot_row_multi_i8_avx2(const uint8_t* row, int nb,
       const float d_xd = d * x_d8[static_cast<size_t>(r) * nb + b];
       v_acc[r] = _mm256_fmadd_ps(v_dot, _mm256_set1_ps(d_xd), v_acc[r]);
       if constexpr (Tr::kCentreRem != 0.0f) {
-        c_acc[r] += d * x_sum[static_cast<size_t>(r) * nb + b];
+        if (x_sum) c_acc[r] += d * x_sum[static_cast<size_t>(r) * nb + b];
       }
     }
   }
@@ -1435,10 +1435,10 @@ void unpack_fitq_rows_typed_avx2(const uint8_t* src, size_t src_rb, int nrows, i
 void generic_linear_range_scalar(uint32_t type, const uint8_t* weight, size_t rb,
                                  int r0, int r1, int y_row_offset, int ncols,
                                  const float* x, int ldx, int M,
-                                 float* y, int ldy, bool accumulate) {
+                                 float* y, int ldy, bool accumulate, float scale2 = 1.0f) {
   std::vector<float> w_row(static_cast<size_t>(ncols));
   for (int i = r0; i < r1; ++i) {
-    vx::quant::dequant_row(type, weight + static_cast<size_t>(i) * rb, ncols, w_row.data());
+    vx::quant::dequant_row_scaled(type, weight + static_cast<size_t>(i) * rb, ncols, scale2, w_row.data());
     const int out_col = y_row_offset + i;
     for (int r = 0; r < M; ++r) {
       const float* xr = x + static_cast<size_t>(r) * ldx;
@@ -1562,10 +1562,10 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
                       int row_begin, int row_end, int ncols,
                       const float* x, int ldx, int M,
                       float* y, int ldy, bool accumulate,
-                      bool exact_fp32) {
+                      bool exact_fp32, float scale2) {
   if (row_begin >= row_end || M <= 0) return;
 #if defined(__AVX2__) || defined(_MSC_VER)
-  if (host_has_avx2_fma() && vx::quant::fitq::is_fitq(static_cast<int>(type)) && (ncols % 128 == 0)) {
+  if (host_has_avx2_fma() && vx::quant::fitq::is_fitq(static_cast<int>(type)) && (ncols % 128 == 0) && scale2 == 1.0f) {
     const int nb = ncols / 128;
     if (exact_fp32) {
       std::vector<float> x_rot(static_cast<size_t>(M) * ncols);
@@ -1597,7 +1597,7 @@ void dense_linear_cpu(uint32_t type, const uint8_t* weight, size_t rb,
     }
   }
 #endif
-  generic_linear_range_scalar(type, weight, rb, row_begin, row_end, 0, ncols, x, ldx, M, y, ldy, accumulate);
+  generic_linear_range_scalar(type, weight, rb, row_begin, row_end, 0, ncols, x, ldx, M, y, ldy, accumulate, scale2);
 }
 
 CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_nodes, bool exact_fp32)
@@ -1670,6 +1670,15 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
     local_threads_ = (total_local_cores > 0) ? std::min(num_threads_, total_local_cores) : num_threads_;
   }
   active_threads_ = local_threads_;
+
+  // Guarantee every NUMA stripe has at least one local worker thread; on
+  // high-NUMA servers (e.g. 8-NUMA dual-socket EPYC) with explicit low thread
+  // count (`--threads 4`), keeping > local_threads_ stripes leaves tail stripes
+  // with 0 workers and silently drops their FFN neurons.
+  if (static_cast<int>(stripe_nodes_.size()) > local_threads_) {
+    stripe_nodes_.resize(static_cast<size_t>(std::max(1, local_threads_)));
+    stripe_cpus.resize(stripe_nodes_.size());
+  }
 
   // 3. Assign workers `0 .. local_threads_-1` round-robin to DRAM stripes, then workers `local_threads_ .. num_threads_-1`
   //    from compute-only dies round-robin across stripes (contiguous ranks in BOTH `local_threads_` and `num_threads_` modes!).
@@ -1881,10 +1890,12 @@ void CpuFfnPool::compute_sync(model::ActKind act, const CpuFfnSlice& slice,
 void CpuFfnPool::run_phase1_worker(int tid) {
   const uint8_t* gate_ptr = nullptr;
   const uint8_t* up_ptr = nullptr;
+#if defined(__AVX2__) || defined(_MSC_VER)
   const int8_t* gate_s8 = nullptr;
   const float* gate_d = nullptr;
   const int8_t* up_s8 = nullptr;
   const float* up_d = nullptr;
+#endif
   int local_r0 = 0, local_r1 = 0, global_off = 0;
 
   if (job_slice_.num_stripes > 0 && job_slice_.stripes) {
@@ -1899,10 +1910,12 @@ void CpuFfnPool::run_phase1_worker(int tid) {
     global_off = st.p1_r0;
     gate_ptr = st.gate;
     up_ptr = st.up;
+#if defined(__AVX2__) || defined(_MSC_VER)
     gate_s8 = st.gate_s8;
     gate_d = st.gate_d;
     up_s8 = st.up_s8;
     up_d = st.up_d;
+#endif
   } else {
     local_r0 = (job_slice_.n_cpu * tid) / active_threads_;
     local_r1 = (job_slice_.n_cpu * (tid + 1)) / active_threads_;
@@ -1915,19 +1928,22 @@ void CpuFfnPool::run_phase1_worker(int tid) {
 
   const uint32_t g_type = job_slice_.gate_type ? job_slice_.gate_type : job_slice_.type;
   const uint32_t u_type = job_slice_.up_type ? job_slice_.up_type : job_slice_.type;
-  const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
   const size_t rb_g = job_slice_.rb_gate ? job_slice_.rb_gate : job_slice_.rb_gu;
   const size_t rb_u = job_slice_.rb_up ? job_slice_.rb_up : job_slice_.rb_gu;
-  const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
-                          (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up;
 #if defined(__AVX2__) || defined(_MSC_VER)
+  const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
+  const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
+                          (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up &&
+                          job_slice_.gate_scale2 == 1.0f && job_slice_.up_scale2 == 1.0f && job_slice_.down_scale2 == 1.0f;
   if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
       ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     const int8_t* xq = exact_fp32_ ? nullptr : x_q8_.data();
     const float* xd = exact_fp32_ ? nullptr : x_d8_.data();
     const int32_t* xqs = exact_fp32_ ? nullptr : x_qsum_.data();
     const float* xr = exact_fp32_ ? x_rot_.data() : nullptr;
-    const float* xs = (exact_fp32_ || job_has_x_sum_) ? x_sum_.data() : nullptr;
+    // Packed FITQ path (`!up_s8`) has no `x_qsum` parameter and always requires `x_sum_`
+    // (which `fitq_unpack_gpu_prequant_avx2` already populates as `scale * sum_a`).
+    const float* xs = (exact_fp32_ || job_has_x_sum_ || !up_s8) ? x_sum_.data() : nullptr;
     const float* thr_ptr = job_gate_thr_per_m_.empty() ? nullptr : job_gate_thr_per_m_.data();
     switch (job_slice_.type) {
       case vx::quant::fitq::kFITQ_T2:
@@ -1956,9 +1972,11 @@ void CpuFfnPool::run_phase1_worker(int tid) {
   std::vector<float> wu(static_cast<size_t>(job_slice_.n_embd));
   for (int i = local_r0; i < local_r1; ++i) {
     if (job_slice_.has_gate && !job_slice_.gate_act_in && gate_ptr) {
-      vx::quant::dequant_row(g_type, gate_ptr + static_cast<size_t>(i) * rb_g, job_slice_.n_embd, wg.data());
+      vx::quant::dequant_row_scaled(g_type, gate_ptr + static_cast<size_t>(i) * rb_g,
+                                    job_slice_.n_embd, job_slice_.gate_scale2, wg.data());
     }
-    vx::quant::dequant_row(u_type, up_ptr + static_cast<size_t>(i) * rb_u, job_slice_.n_embd, wu.data());
+    vx::quant::dequant_row_scaled(u_type, up_ptr + static_cast<size_t>(i) * rb_u,
+                                  job_slice_.n_embd, job_slice_.up_scale2, wu.data());
     const int g_idx = global_off + i;
     const float bg = job_slice_.b_gate ? job_slice_.b_gate[g_idx] : 0.0f;
     const float bu = job_slice_.b_up ? job_slice_.b_up[g_idx] : 0.0f;
@@ -1985,8 +2003,10 @@ void CpuFfnPool::run_phase1_worker(int tid) {
 
 void CpuFfnPool::run_phase2_worker(int tid) {
   const uint8_t* down_ptr = nullptr;
+#if defined(__AVX2__) || defined(_MSC_VER)
   const int8_t* down_s8 = nullptr;
   const float* down_d = nullptr;
+#endif
   int local_r0 = 0, local_r1 = 0, y_off = 0;
 
   if (job_slice_.num_stripes > 0 && job_slice_.stripes) {
@@ -2000,8 +2020,10 @@ void CpuFfnPool::run_phase2_worker(int tid) {
     local_r1 = (len * (rank + 1)) / cnt;
     y_off = st.p2_r0;
     down_ptr = st.down;
+#if defined(__AVX2__) || defined(_MSC_VER)
     down_s8 = st.down_s8;
     down_d = st.down_d;
+#endif
   } else {
     local_r0 = (job_slice_.n_embd * tid) / active_threads_;
     local_r1 = (job_slice_.n_embd * (tid + 1)) / active_threads_;
@@ -2011,12 +2033,13 @@ void CpuFfnPool::run_phase2_worker(int tid) {
 
   if (local_r0 >= local_r1) return;
 
+  const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
+#if defined(__AVX2__) || defined(_MSC_VER)
   const uint32_t g_type = job_slice_.gate_type ? job_slice_.gate_type : job_slice_.type;
   const uint32_t u_type = job_slice_.up_type ? job_slice_.up_type : job_slice_.type;
-  const uint32_t d_type = job_slice_.down_type ? job_slice_.down_type : job_slice_.type;
   const bool homog_fitq = job_slice_.has_gate && (g_type == job_slice_.type) && (u_type == job_slice_.type) &&
-                          (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up;
-#if defined(__AVX2__) || defined(_MSC_VER)
+                          (d_type == job_slice_.type) && !job_slice_.b_gate && !job_slice_.b_up &&
+                          job_slice_.gate_scale2 == 1.0f && job_slice_.up_scale2 == 1.0f && job_slice_.down_scale2 == 1.0f;
   if (use_avx2_ && homog_fitq && vx::quant::fitq::is_fitq(static_cast<int>(job_slice_.type)) &&
       ((job_slice_.n_embd % 128) == 0) && ((job_slice_.n_cpu % 128) == 0)) {
     if (!exact_fp32_ && down_s8) {
@@ -2054,7 +2077,7 @@ void CpuFfnPool::run_phase2_worker(int tid) {
 #endif
   generic_linear_range_scalar(d_type, down_ptr, job_slice_.rb_down,
                               local_r0, local_r1, y_off, job_slice_.n_cpu, h_mid_.data(), job_slice_.n_cpu,
-                              job_M_, job_y_, job_ldy_, false);
+                              job_M_, job_y_, job_ldy_, false, job_slice_.down_scale2);
 }
 
 void CpuFfnPool::run_sparse_geglu_worker(int tid) {

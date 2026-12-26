@@ -21,8 +21,9 @@
 
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_tc2_mma.cuh"
+#include "multi/collective_policy.h"
 
-namespace vx::kern::dense::p15 {
+namespace vx::kern::dense::p15::volta {
 
 inline bool hc_q8s_on() {
   static const int env = [] {
@@ -53,7 +54,7 @@ inline bool l1x_on() {
 inline bool fused_head_argmax_on() {
   static const int env = [] {
     const char* e = std::getenv("VX_FUSED_HEAD_ARGMAX");
-    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 1;
+    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
   }();
   return env != 0 && l1x_on();
 }
@@ -128,103 +129,18 @@ inline bool fused_rp_on() {
 }
 
 // =================================================================================================
-// 0. Host-side bit-identical Q8_0 -> 16B-aligned Split-Q8_0 (Q8S) packers (H=2560 M=320 & H=2048 M=256)
-// =================================================================================================
-inline constexpr int kQ8sDownRowBytes = 40 * 272;  // 10880 (H=2560; general: q8s_down_row_bytes(K))
-inline constexpr int kQ8sUpRowBytes = 352;         // 320 + 20 + 12 pad (H=2560; general: q8s_up_row_bytes(K))
-
-inline constexpr int q8s_down_row_bytes(int K) { return (K / 256) * 272; }
-inline constexpr int q8s_up_row_bytes(int K) {
-  return (K == 256) ? 272 : (((K + (K / 32) * 2) + 15) & ~15);
-}
-
-inline void pack_q8_to_q8s_down(const uint8_t* q8, uint8_t* q8s, int M, int K) {
-  const int nsb = K / 256;
-  const size_t rb = static_cast<size_t>(nsb) * 272;
-  for (int r = 0; r < M; ++r) {
-    const uint8_t* srow = q8 + static_cast<size_t>(r) * rb;
-    uint8_t* drow = q8s + static_cast<size_t>(r) * rb;
-    for (int sb = 0; sb < nsb; ++sb) {
-      const uint8_t* sp = srow + static_cast<size_t>(sb) * 272;
-      uint8_t* dp = drow + static_cast<size_t>(sb) * 272;
-      for (int b = 0; b < 8; ++b) {
-        const uint8_t* blk = sp + b * 34;
-        std::memcpy(dp + 256 + b * 2, blk, 2);       // half d
-        std::memcpy(dp + b * 32, blk + 2, 32);       // 32x int8 qs
-      }
-    }
-  }
-}
-
-inline void pack_q8_to_q8s_up(const uint8_t* q8, uint8_t* q8s, int M, int K) {
-  const int nb = K / 32;  // 10 (H=2560) or 8 (H=2048)
-  const size_t srb = static_cast<size_t>(nb) * 34;
-  const size_t drb = static_cast<size_t>(q8s_up_row_bytes(K));
-  for (int r = 0; r < M; ++r) {
-    const uint8_t* sp = q8 + static_cast<size_t>(r) * srb;
-    uint8_t* dp = q8s + static_cast<size_t>(r) * drb;
-    for (int b = 0; b < nb; ++b) {
-      const uint8_t* blk = sp + b * 34;
-      std::memcpy(dp + static_cast<size_t>(K) + b * 2, blk, 2);  // half d
-      std::memcpy(dp + b * 32, blk + 2, 32);                     // 32x int8 qs
-    }
-    if (drb > srb) std::memset(dp + srb, 0, drb - srb);
-  }
-}
-
-// =================================================================================================
 // 1. Zero-Barrier Aligned Q8S hc(4/4) Volta TC Kernels (ALL STACK:0 LOCAL:0!)
 //    Supports H=2560 (M=320, K=10240, C=10, S=20) and H=2048 (M=256, K=8192, C=8, S=16).
 //    Consumes hyp4s[rc, 4, H] (= hyper * nw) + g_q8s_ss4[slot][(r*4+s)*C + c_blk],
 //    already produced at ~0 us cost inside C*R-CTA tp_ll8_allreduce_[moe_]inject_ss4_kernel!
+//    Shared Q8S packers and g_q8s_ss4 / g_q8s_ss4_ffn live in parent vx::kern::dense::p15.
 // =================================================================================================
-inline constexpr int kQ8sSlots = tc2v3::kTc2Slots;  // 6
-inline constexpr int kQ8sSs4MaxRows = 512;
-inline constexpr size_t kQ8sSs4SlotElems = static_cast<size_t>(kQ8sSs4MaxRows) * 4 * 10;
-__device__ float g_q8s_ss4[kQ8sSlots][kQ8sSs4SlotElems];
-static __device__ float g_q8s_ss4_ffn[kQ8sSlots][kQ8sSs4SlotElems];
-static_assert(sizeof(g_q8s_ss4[0]) == kQ8sSs4SlotElems * sizeof(float));
-static_assert(sizeof(g_q8s_ss4_ffn[0]) == kQ8sSs4SlotElems * sizeof(float));
 __device__ float g_q8s_ws[kQ8sSlots][40 * 16 * 320];
 __device__ float g_q8s_ws_inj[kQ8sSlots][20 * 16 * 4];
 __device__ unsigned g_q8s_cnt[kQ8sSlots][16];
 __device__ unsigned g_q8s_cnt_inj[kQ8sSlots];
 __device__ __align__(16) __half g_q8s_t320_pack[kQ8sSlots][40 * 32 * 8];
 __device__ float g_q8s_t320_scl[kQ8sSlots][16];
-
-inline float* hc_q8s_ffn_ss4_ptr(int slot) {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot >= kQ8sSlots) return nullptr;
-  static std::atomic<uintptr_t> s_base[64] = {};
-  uintptr_t base = s_base[dev].load(std::memory_order_relaxed);
-  if (!base) {
-    void* p = nullptr;
-    if (cudaGetSymbolAddress(&p, g_q8s_ss4_ffn) != cudaSuccess || !p) {
-      (void)cudaGetLastError();
-      return nullptr;
-    }
-    base = reinterpret_cast<uintptr_t>(p);
-    s_base[dev].store(base, std::memory_order_relaxed);
-  }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * kQ8sSs4SlotElems;
-}
-
-inline float* hc_q8s_ss4_ptr(int slot) {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || slot < 0 || slot >= kQ8sSlots) return nullptr;
-  static std::atomic<uintptr_t> s_base[64] = {};
-  uintptr_t base = s_base[dev].load(std::memory_order_relaxed);
-  if (!base) {
-    void* p = nullptr;
-    if (cudaGetSymbolAddress(&p, g_q8s_ss4) != cudaSuccess || !p) {
-      (void)cudaGetLastError();
-      return nullptr;
-    }
-    base = reinterpret_cast<uintptr_t>(p);
-    s_base[dev].store(base, std::memory_order_relaxed);
-  }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * kQ8sSs4SlotElems;
-}
 
 // Fused moe_combine + next-layer HC hyp4s & ss4 pre-reduction (writes Bank 0 g_q8s_ss4[slot], zero atomics).
 template <int H_DIM = 2560>
@@ -1592,24 +1508,24 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 3 : 2) l1x_packed_tc2_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -1871,24 +1787,24 @@ __global__ void __launch_bounds__(128, NP <= 2 ? 4 : 3) l1x_q8_tc2_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -2123,24 +2039,24 @@ __global__ void __launch_bounds__(128, NP == 1 ? 4 : 3) l1x_q8s_tc2_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -2375,24 +2291,24 @@ __global__ void __launch_bounds__(128, 3) l1x_q8s_tc2_128_kernel(
             if (t0 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][0] + acc[p][4], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][2] + acc[p][6], sc0);
-                a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t0) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv0, bi0, val, r2 + row_off);
               }
             }
             if (t1 < n) {
               if (r0 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][1] + acc[p][5], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r0] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r0 + row_off);
               }
               if (r2 < a.total_rows) {
                 const float val = __fmul_rn(acc[p][3] + acc[p][7], sc1);
-                a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
+                if (a.seg[0].y) a.seg[0].y[static_cast<int64_t>(t1) * a.seg[0].ldy + r2] = val;
                 if (am_v && S == 1) l1x_am_upd(bv1, bi1, val, r2 + row_off);
               }
             }
@@ -2659,7 +2575,7 @@ inline int l1x_launch_fmt_argmax(const GemvArgs& a, int R, float* am_v, int32_t*
 inline bool l1x_try_launch_head_argmax(int type, const GemvArgs& a, int R, float* am_v, int32_t* am_i,
                                        int max_parts, int* out_parts, cudaStream_t st,
                                        int row_off = 0, int min_rows = 24576) {
-  if (!l1x_on() || !am_v || !am_i || !out_parts || max_parts <= 0 || R < 2 || R > 16) return false;
+  if (!l1x_on() || !am_v || !am_i || !out_parts || max_parts <= 0 || R < 1 || R > 16) return false;
   if (a.nseg != 1 || a.seg[0].epi != EPI_NONE || a.total_rows <= min_rows || (a.total_rows & 31) != 0) return false;
   if (a.ncols < 128 || a.ncols > kL1xMaxK) return false;
   int grid = 0;
@@ -2972,4 +2888,4 @@ inline void init_device() {
   // Keep ALL Q8S, L1X, and S=8 router_fp16_hilo kernels (<=10.5 KB SMEM/CTA) at DEFAULT SMEM/L1 carveout -> ZERO Volta reconfig flushes!
 }
 
-}  // namespace vx::kern::dense::p15
+}  // namespace vx::kern::dense::p15::volta

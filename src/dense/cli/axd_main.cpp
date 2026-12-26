@@ -1,30 +1,38 @@
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include "core/error.h"
 #include "cli/axd_cli.h"
+#include "cli/bundle_hub.h"
+#include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "core/kv_mode.h"
 #include "fitq/fitq_dense_model.h"
 #include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
+#include "gguf/gguf_writer.h"
 #include "model/dense_model.h"
+#include "model/engram_adapter.h"
 #include "model/lora.h"
 #include "plan/dense_planner.h"
 #include "platform/platform.h"
@@ -34,6 +42,7 @@
 #include "quant/vtq.h"
 #include "ref/dense_ref.h"
 #include "server/openai_server.h"
+#include "spec/paged_attn_policy.h"
 #include "tokenizer/tokenizer.h"
 
 #if defined(_WIN32)
@@ -181,20 +190,110 @@ std::vector<int> parse_int_csv(std::string_view csv) {
 
 std::vector<double> parse_double_csv(std::string_view csv) {
   std::vector<double> out;
-  size_t pos = 0;
-  while (pos < csv.size()) {
-    const size_t sep = csv.find_first_of(",:", pos);
-    const std::string_view tok = (sep == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, sep - pos);
-    if (!tok.empty()) {
-      const double v = std::stod(std::string(tok));
-      if (!std::isfinite(v) || v <= 0.0) vx::fail("--gpu-share values must be positive finite numbers");
-      out.push_back(v);
-    }
-    if (sep == std::string_view::npos) break;
-    pos = sep + 1;
+  bool is_auto = false;
+  std::string err;
+  if (!axd::cli::parse_tensor_split_flag(csv, out, is_auto, err)) {
+    vx::fail("{}", err);
   }
   return out;
 }
+
+void fail_unknown_flag(const char* cmd, std::string_view flag, const std::vector<std::string>& known) {
+  const std::string sug = axd::cli::suggest_closest_flag(flag, known);
+  if (!sug.empty()) {
+    vx::fail("{}: unknown argument '{}' (did you mean '{}'?)", cmd, flag, sug);
+  }
+  vx::fail("{}: unknown argument '{}' (run `{} --help`)", cmd, flag, cmd);
+}
+
+#if defined(AXD_HAVE_CUDA)
+const char* getenv_vx_axd_vxd(const char* vx_name, const char* axd_name, const char* vxd_name = nullptr) {
+  if (vx_name) {
+    if (const char* v = std::getenv(vx_name); v && *v) return v;
+  }
+  if (axd_name) {
+    if (const char* v = std::getenv(axd_name); v && *v) return v;
+  }
+  if (vxd_name) {
+    if (const char* v = std::getenv(vxd_name); v && *v) return v;
+  }
+  return nullptr;
+}
+
+axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
+                                                   std::string& drafter_arg,
+                                                   bool explicit_drafter,
+                                                   bool no_drafter,
+                                                   std::string& mmproj_path,
+                                                   bool explicit_mmproj,
+                                                   bool no_vision,
+                                                   const std::filesystem::path& cache_dir = {}) {
+  axd::cli::DiscoveredBundle b;
+  if (model_arg.empty()) return b;
+
+  const std::filesystem::path lp = vx::platform::utf8_path(model_arg);
+  std::error_code ec;
+  if (std::filesystem::exists(lp, ec)) {
+    b = axd::cli::discover_local_bundle(
+        lp, /*disable_drafter=*/(no_drafter || explicit_drafter),
+        /*disable_vision=*/(no_vision || explicit_mmproj), cache_dir);
+  } else {
+    // Try local cache lookup by bundle ID first before hitting Hugging Face
+    b = axd::cli::discover_local_bundle(
+        lp, /*disable_drafter=*/(no_drafter || explicit_drafter),
+        /*disable_vision=*/(no_vision || explicit_mmproj), cache_dir);
+    if (b.model_path.empty()) {
+      const auto spec = axd::cli::parse_hf_spec(model_arg);
+      if (spec.valid) {
+        axd::cli::PullOptions popts;
+        popts.cache_dir = cache_dir;
+        auto pr = axd::cli::pull_hf_model(model_arg, popts);
+        if (!pr.ok) {
+          vx::fail("Failed to pull '{}': {}", model_arg, pr.error);
+        }
+        b = std::move(pr.bundle);
+        if (no_drafter) b.drafter_path.clear();
+        if (no_vision) b.vision_path.clear();
+      } else {
+        vx::fail("Model path '{}' does not exist and is not a valid HuggingFace repo spec (use local path, directory, cached ID, or hf:org/repo[:quant])",
+                 model_arg);
+      }
+    }
+  }
+  if (b.model_path.empty()) {
+    vx::fail("No runnable .gguf or .fitq model found at '{}'", model_arg);
+  }
+
+  model_arg = vx::platform::path_to_utf8(b.model_path);
+  if (no_drafter) {
+    drafter_arg = "none";
+  } else if (!explicit_drafter && !b.drafter_path.empty()) {
+    drafter_arg = vx::platform::path_to_utf8(b.drafter_path);
+  }
+  if (no_vision) {
+    mmproj_path.clear();
+  } else if (!explicit_mmproj && !b.vision_path.empty()) {
+    mmproj_path = vx::platform::path_to_utf8(b.vision_path);
+  }
+
+  const std::string sz_str = axd::cli::format_bytes(b.total_bytes);
+  const std::string d_note =
+      (!no_drafter && !drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none")
+          ? (" | drafter=" + vx::platform::path_to_utf8(vx::platform::utf8_path(drafter_arg).filename()))
+          : std::string();
+  const std::string v_note =
+      (!no_vision && !mmproj_path.empty())
+          ? (" | vision=" + vx::platform::path_to_utf8(vx::platform::utf8_path(mmproj_path).filename()))
+          : std::string();
+  std::printf("[BUNDLE] id='%s' | main=%s (%s%s)%s%s\n",
+              b.model_id.c_str(),
+              vx::platform::path_to_utf8(b.model_path.filename()).c_str(),
+              sz_str.c_str(),
+              b.is_fitq ? ", FITQ" : (b.shard_count > 1 ? (", " + std::to_string(b.shard_count) + " shards").c_str() : ""),
+              d_note.c_str(), v_note.c_str());
+  return b;
+}
+#endif  // AXD_HAVE_CUDA
 
 void populate_dense_device_hints(axd::plan::PlanOptions& popts, const vx::probe::Result& pr) {
   popts.device_vram_free_bytes.clear();
@@ -236,9 +335,74 @@ std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::stri
   }
   return out;
 }
+
+std::shared_ptr<axd::model::EngramAdapter> load_cli_engram_adapter(const std::string& path,
+                                                                   const axd::model::DenseModelSpec& mspec) {
+  if (path.empty()) return nullptr;
+  auto ad = axd::model::load_engram_vxeg(vx::platform::utf8_path(path), mspec);
+  const uint64_t ram_bytes = ad->occ_bits.size() + ad->tables_fp16.size() * sizeof(uint16_t);
+  const uint64_t vram_bytes = ad->estimate_vram_bytes(axd::engine::kPrefillChunkSize);
+  std::printf("[ENGRAM] Loaded '%s' (layers=%zu, M=%d, d_h=%d, C=%d, alpha=%.3f, occ_fill=%.2f%%, RAM=%.1f MiB, VRAM=%.1f MiB/GPU)\n",
+              path.c_str(), ad->layers.size(), ad->table_size, ad->per_hash_dim, ad->concat_dim,
+              ad->alpha, ad->occupancy_fill_rate() * 100.0,
+              ram_bytes / 1048576.0, vram_bytes / 1048576.0);
+  return ad;
+}
+
+std::string resolve_draft_svd_head_path(const std::string& cli_arg,
+                                        const std::string& model_path,
+                                        bool is_fitq1_model,
+                                        uint64_t* out_vram_extra = nullptr) {
+  if (out_vram_extra) *out_vram_extra = 0;
+  std::string raw = cli_arg;
+  if (raw.empty()) {
+    if (const char* env = std::getenv("AXD_DRAFT_SVD_HEAD"); env && *env) raw = env;
+  }
+  auto is_off = [](const std::string& s) {
+    return s == "0" || s == "off" || s == "OFF" || s == "none" || s == "NONE" || s == "false" || s == "FALSE";
+  };
+  if (is_off(raw)) return {};
+
+  std::string found;
+  if (!raw.empty()) {
+    std::error_code ec;
+    if (std::filesystem::exists(vx::platform::utf8_path(raw), ec)) {
+      found = raw;
+    } else {
+      std::fprintf(stderr, "[DFLASH-SVD] WARNING: --draft-svd-head '%s' not found; using full draft LM head\n",
+                   raw.c_str());
+    }
+  } else if (is_fitq1_model && !model_path.empty()) {
+    const auto parent = vx::platform::utf8_path(model_path).parent_path();
+    for (const char* name : {"lmhead_svd512.bin", "lmhead_svd384.bin", "lmhead_svd256.bin"}) {
+      const auto cand = parent / name;
+      std::error_code ec;
+      if (std::filesystem::exists(cand, ec)) {
+        found = vx::platform::path_to_utf8(cand);
+        break;
+      }
+    }
+  }
+  if (!found.empty() && out_vram_extra) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(vx::platform::utf8_path(found), ec);
+    if (!ec && sz > 0) *out_vram_extra = static_cast<uint64_t>(sz) + (16ull << 20);
+  }
+  return found;
+}
 #endif  // AXD_HAVE_CUDA
 
 void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4) {
+  std::string low(mode_str);
+  for (char& c : low) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  if (low == "q4" || low == "fp4" || low == "nvfp4" || low == "nvfp4-raw" || low == "nvfp4_raw" ||
+      low == "nvfp4-fwht" || low == "nvfp4_fwht") {
+    kv_fp4 = true;
+    kv_q8 = true;
+    return;
+  }
   const auto m = vx::parse_kv_mode(mode_str);
   if (m == vx::KvMode::Q4) {
     kv_fp4 = true;
@@ -249,6 +413,50 @@ void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4) {
   } else {
     kv_fp4 = false;
     kv_q8 = true;
+  }
+}
+
+[[maybe_unused]] int parse_dflash_slots_arg(std::string_view v, const char* flag_name) {
+  std::string low(v);
+  for (char& c : low) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  if (low == "auto") return 0;
+  if (low == "off" || low == "none" || low == "0") return -1;
+  const int n = axd::cli::parse_strict_int_flag(v, flag_name);
+  if (n < 1 || n > 16) vx::fail("{}: expected auto, off, or 1..16 (got '{}')", flag_name, v);
+  return n;
+}
+
+// Parses `--tp [1|2|4]`. Returns explicit width (1/2/4) if provided, or 0 for bare `--tp`.
+int parse_tp_cli_flag(int& i, int argc, char** argv, axd::plan::ParallelPref& pref) {
+  if (i + 1 < argc) {
+    const std::string_view nxt = argv[i + 1];
+    if (!nxt.empty() && nxt[0] >= '0' && nxt[0] <= '9') {
+      const int w = axd::cli::parse_strict_int_flag(nxt, "--tp");
+      if (w != 1 && w != 2 && w != 4) {
+        vx::fail("--tp: expected 1, 2, or 4 (got {})", w);
+      }
+      ++i;
+      pref = (w > 1) ? axd::plan::ParallelPref::TensorParallel : axd::plan::ParallelPref::Auto;
+      return w;
+    }
+  }
+  pref = axd::plan::ParallelPref::TensorParallel;
+  return 0;
+}
+
+void materialize_tp_devices(int tp_world_req, axd::plan::ParallelPref pref,
+                            std::vector<int>& devices_list, const char* cmd_label) {
+  if (pref != axd::plan::ParallelPref::TensorParallel) return;
+  if (devices_list.empty()) {
+    const int n = (tp_world_req > 1) ? tp_world_req : 2;
+    for (int r = 0; r < n; ++r) devices_list.push_back(r);
+    return;
+  }
+  if (tp_world_req > 1 && static_cast<int>(devices_list.size()) != tp_world_req) {
+    vx::fail("{}: --tp {} requires {} device(s), but --devices specified {}",
+             cmd_label, tp_world_req, tp_world_req, devices_list.size());
   }
 }
 
@@ -287,54 +495,209 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
 #endif
 
 void print_usage() {
+#ifdef CX_BRAND_NAME
+  const char* brand = CX_BRAND_NAME;
+#else
+  const char* brand = "AmpereXceed-Dense";
+#endif
+#ifdef VX_VERSION_STR
+  const char* ver = VX_VERSION_STR;
+#else
+  const char* ver = "1.0.0";
+#endif
   std::printf(
-      "AmpereXceed-Dense (`axd` v0.7.0) - Ampere sm_86/sm_80 Extreme 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + FITQ 1.0/FITQ-128 + DFlash-2 + Vision + LoRA Engine\n"
+      "%s (v%s) - Adaptive Full-VRAM + 3-Way Offload + Continuous Batching + Paged/Radix KV + FP4-KV + NVFP4/FP8/VTQ/FITQ + DFlash-2 + Vision + LoRA Engine\n",
+      brand, ver);
+  std::printf(
+      "\n"
+      "Quick Start:\n"
+      "  vx dense pull hf:org/repo[:quant]           Download & SHA-256 verify a model bundle into local cache\n"
+      "  vx dense serve ./my_model_dir               Auto-discovers GGUF/FITQ + DFlash + Vision + --ctx auto\n"
+      "  vx dense serve --models-dir ./models        Router Mode: on-demand multi-model hot-swap\n"
+      "  vx dense chat  ./my_model_dir               Interactive streaming terminal chat REPL\n"
       "\n"
       "Commands:\n"
-      "  axd probe\n"
-      "      Measure local GPU (sm_86/sm_80), GDDR6/HBM2e BW, PCIe H2D/D2H BW, and Per-NUMA AVX2 RAM BW.\n"
-      "  axd plan [--model <file.fitq|file.gguf> | --preset muse-glimmer-30b|gemma4-31b|gemma4-12b|qwen3-32b|llama3-70b]\n"
-      "           [--card live|rtx3060-12g|rtx3090-24g|rtx4090-24g|rtx5090-32g|a100-80g|v100-16g|cardA,cardB|all-sm86|all-volta]\n"
-      "           [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5] [--global-ffn-type FITQ_T3P5]\n"
-      "           [--ctx 32768] [--spec-m 16] [--max-slots 1] [--paged-kv-tokens 0] [--devices 0,1] [--gpu-share 70:30]\n"
-      "           [--drafter-mib 1380] [--vram-margin-mb 640] [--geglu-skip 0.0] [--kv-mode auto|fp16|int8|fp4]\n"
+      "  vx dense --version | -v | version           Show version and build architecture ID.\n"
+      "  vx dense pull <hf:org/repo[:quant]> [--cache-dir <dir>] [--token <tok>] [--no-verify] [--force]\n"
+      "      Download & SHA-256 verify a HuggingFace model bundle (GGUF/FITQ + DFlash + Vision) into local cache.\n"
+      "  vx dense list [--models-dir <dir>] [--cache-dir <dir>] [--json]\n"
+      "      List all locally cached and discovered runnable dense model bundles.\n"
+      "  vx dense rm <model_id|org/repo> [--cache-dir <dir>]\n"
+      "      Remove a cached model bundle from the local cache directory.\n"
+      "  vx dense probe\n"
+      "      Measure local GPU(s), VRAM BW, PCIe H2D/D2H BW, and Per-NUMA AVX2 RAM BW.\n"
+      "  vx dense plan [<model|dir> | --model <file.fitq|file.gguf|dir> | --preset <slug>]\n"
+      "                [--card live|rtx3060-12g|rtx3090-24g|rtx4090-24g|rtx5090-32g|a100-80g|v100-16g|cardA,cardB]\n"
+      "                [--ctx auto|32768] [--spec-m 16] [--max-slots 1] [--devices 0,1] [--tensor-split auto|70:30]\n"
+      "                [--kv-mode auto|fp16|int8|fp4]\n"
       "      Compute exact Full-VRAM, Multi-GPU Pipeline, or 3-Way Hybrid Offload + DFlash-2 split & roofline tok/s.\n"
-      "  axd kcheck [--device 0]\n"
-      "      Run Ampere sm_86/sm_80 IMMA/dp4a/FITQ-128/FITQ 1.0/Batched Paged FlashAttn/FP4-KV/LoRA/PLE/Pipeline checks.\n"
-      "  axd vision-check --mmproj <vision.gguf> --image <img.png|https://...> [--allow-remote-images] [--device 0]\n"
-      "                   [--vision-mode auto|vram|hybrid|stream] [--dump-f32 <out.bin>]\n"
-      "      Encode an image with the Vision Encoder, inspect VRAM/RAM tier placement & stats, or dump FP32 features.\n"
-      "  axd speedbench [--preset muse-glimmer-30b] [--ffn-type FITQ_T3P5] [--steps 16] [--device 0]\n"
-      "      Live physical full-footprint throughput benchmark on hardware.\n"
-      "  axd quantize <input.gguf> <output_fitq.gguf> [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5]\n"
-      "               [--global-ffn-type FITQ_T3P5] [--head-type FITQ_T4] [--device 0]\n"
-      "      Native GPU-accelerated mixed-tier FITQ-128/VTQ-128 GGUF converter.\n"
-      "  axd run --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "          [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--image <img.png>] [--allow-remote-images]\n"
-      "          [--prompt \"...\" | --prompt-file <sparkdash.json>] [--chat|--no-chat]\n"
-      "          [--reasoning-effort auto|low|medium|high|xhigh|none] [--max-tokens 128] [--ctx 4096]\n"
-      "          [--temp 0.0] [--spec-m auto|16|32] [--vram-margin-mb 640] [--reps 1] [--cooldown-temp 0] [--cooldown-sec 0]\n"
-      "          [--relax 0.0] [--relax-prose 0.0] [--no-relax] [--kv-mode auto|fp16|int8|fp4]\n"
-      "          [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
-      "      Run end-to-end Full-VRAM / Multi-GPU / 3-Way Hybrid Offload + DFlash-2 + Vision inference / sparkDash benchmark.\n"
-      "  axd bench-serve --model <file.fitq|file.gguf> --prompt-file <structured_c16.json|code_c16.json>\n"
-      "                  [--drafter <dflash2.gguf|none>] [--concurrency 1,4,8,16] [--max-slots 16]\n"
-      "                  [--paged-kv-tokens 0] [--prefill-chunk 512] [--max-tokens 256] [--ctx 4096]\n"
-      "                  [--temp 0.0] [--reps 3] [--kv-mode auto|fp16|int8|fp4] [--verify-parity]\n"
-      "                  [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
-      "      Benchmark Continuous Batching + Chunked Prefill + Paged/Radix KV + Lossless Batched DFlash-2.\n"
-      "  axd chat --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>] [--system \"...\"]\n"
-      "           [--temp 0.7] [--max-tokens 1024] [--ctx 8192] [--kv-mode auto|fp16|int8|fp4]\n"
-      "           [--reasoning-effort auto|low|medium|high|none] [--lora <adapter.gguf>[:scale]] [--device 0 | --devices 0,1]\n"
-      "      Interactive streaming terminal chat REPL with multi-turn KV prefix reuse and /clear,/stats,/temp,/save commands.\n"
-      "  axd serve --model <file.fitq|file.gguf> [--drafter <dflash2.gguf|suffix|none>]\n"
-      "            [--mmproj <vision.gguf>] [--vision-mode auto|vram|hybrid|stream] [--allow-local-images] [--allow-remote-images]\n"
-      "            [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--max-slots 16] [--paged-kv-tokens 0] [--prefill-chunk 512]\n"
-      "            [--spec-m auto|16|32] [--vram-margin-mb 640] [--relax 0.0] [--relax-prose 0.0] [--no-relax]\n"
-      "            [--kv-mode auto|fp16|int8|fp4] [--lora <adapter.gguf>[:scale]]\n"
-      "            [--model-id <name>] [--api-key <token>] [--geglu-skip 0.0] [--device 0 | --devices 0,1]\n"
-      "      Start OpenAI-compatible HTTP/1.1 Keep-Alive + SSE Continuous Batching server\n"
-      "      (/v1/chat/completions, /v1/completions, /v1/embeddings, /v1/models, /tokenize, /detokenize, /slots, /metrics + Web UI).\n");
+      "  vx dense kcheck [--device 0]\n"
+      "      Run CUDA kernel, Paged FlashAttn, FP4-KV, LoRA, PLE, and Pipeline verification checks.\n"
+      "  vx dense vision-check --mmproj <vision.gguf> --image <img.png|https://...> [--allow-remote-images] [--device 0]\n"
+      "  vx dense speedbench [--preset muse-glimmer-30b] [--ffn-type FITQ_T3P5] [--steps 16] [--device 0]\n"
+      "  vx dense quantize <input.gguf> <output_fitq.gguf> [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5] [--device 0]\n"
+      "  vx dense run [<model|dir|hf:...>] [--config <file.toml|.json>] [--drafter <path|suffix|none>] [--no-drafter]\n"
+      "               [--mmproj <vision.gguf>] [--no-vision] [--prompt \"...\" | --prompt-file <sparkdash.json>]\n"
+      "               [--ctx auto|4096] [--max-tokens 128] [--temp 0.0] [--devices 0,1] [--tensor-split auto|70:30]\n"
+      "  vx dense bench-serve --model <file.fitq|file.gguf> --prompt-file <c16.json> [--concurrency 1,4,8,16]\n"
+      "  vx dense chat [<model|dir|hf:...>] [--config <file.toml|.json>] [--no-drafter] [--no-vision] [--system \"...\"]\n"
+      "                [--ctx auto|8192] [--temp 0.7] [--max-tokens 1024] [--devices 0,1] [--tensor-split auto|70:30]\n"
+      "  vx dense serve [<model|dir|hf:...>] [--alias <id>] [--config <file.toml|.json>] [--models-dir <dir>]\n"
+      "                 [--host 127.0.0.1] [--port 8080] [--api-key <key>] [--cors-origin <origin>]\n"
+      "                 [--ctx auto|4096] [--max-slots 16] [--no-drafter] [--no-vision] [--devices 0,1] [--tensor-split 70:30]\n"
+      "      Start multi-protocol local server: OpenAI (/v1/chat/completions, /v1/responses, /v1/completions,\n"
+      "      /v1/embeddings), Anthropic (/v1/messages), Ollama (/api/chat, /api/generate, /api/tags, /api/show, /api/ps),\n"
+      "      Router Mode (/v1/models/load|unload), Telemetry (/health 503->200, /props, /slots, /metrics), and KO/EN WebUI.\n"
+      "\n"
+      "Run `vx dense <command> --help` for per-command options.\n");
+}
+
+int cmd_pull(int argc, char** argv) {
+  std::string target;
+  axd::cli::PullOptions popts;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf("Usage: vx dense pull <hf:org/repo[:quant]> [--cache-dir <dir>] [--token <tok>] [--no-verify] [--force] [--quiet]\n"
+                  "Environment: HF_TOKEN (private repos), VX_CACHE_DIR / AXD_CACHE_DIR (override cache root)\n");
+      return 0;
+    }
+    auto next = [&]() -> std::string_view {
+      if (i + 1 >= argc) vx::fail("Missing value after {}", a);
+      return argv[++i];
+    };
+    if (a == "--no-verify") popts.verify_sha256 = false;
+    else if (a == "--force") popts.force_redownload = true;
+    else if (a == "--quiet" || a == "-q") popts.quiet = true;
+    else if (a == "--token") popts.hf_token = std::string(next());
+    else if (a == "--cache-dir") popts.cache_dir = vx::platform::utf8_path(std::string(next()));
+    else if (!a.empty() && a[0] != '-' && target.empty()) target = std::string(a);
+    else {
+      static const std::vector<std::string> kPullFlags = {
+          "--cache-dir", "--token", "--no-verify", "--force", "--quiet", "--help"};
+      fail_unknown_flag("vx dense pull", a, kPullFlags);
+    }
+  }
+  if (target.empty()) {
+    vx::fail("vx dense pull: specify a HuggingFace repo (e.g. `vx dense pull hf:org/repo[:quant]`)");
+  }
+  const auto res = axd::cli::pull_hf_model(target, popts);
+  if (!res.ok) vx::fail("vx dense pull: {}", res.error);
+  std::printf("[PULL] Ready: %s (%s)\n",
+              vx::platform::path_to_utf8(res.bundle.model_path).c_str(),
+              axd::cli::format_bytes(res.bundle.total_bytes).c_str());
+  if (!res.bundle.drafter_path.empty()) {
+    std::printf("       Drafter: %s\n", vx::platform::path_to_utf8(res.bundle.drafter_path).c_str());
+  }
+  if (!res.bundle.vision_path.empty()) {
+    std::printf("       Vision : %s\n", vx::platform::path_to_utf8(res.bundle.vision_path).c_str());
+  }
+  std::printf("       Serve  : vx dense serve %s\n",
+              vx::platform::path_to_utf8(res.bundle_dir).c_str());
+  return 0;
+}
+
+int cmd_list(int argc, char** argv) {
+  std::vector<std::filesystem::path> dirs;
+  std::filesystem::path cache_dir;
+  bool as_json = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf("Usage: vx dense list [--models-dir <dir>] [--cache-dir <dir>] [--json]\n");
+      return 0;
+    }
+    auto next = [&]() -> std::string_view {
+      if (i + 1 >= argc) vx::fail("Missing value after {}", a);
+      return argv[++i];
+    };
+    if (a == "--models-dir") dirs.push_back(vx::platform::utf8_path(std::string(next())));
+    else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
+    else if (a == "--json") as_json = true;
+    else if (!a.empty() && a[0] != '-') dirs.push_back(vx::platform::utf8_path(std::string(a)));
+    else {
+      static const std::vector<std::string> kListFlags = {"--models-dir", "--cache-dir", "--json", "--help"};
+      fail_unknown_flag("vx dense list", a, kListFlags);
+    }
+  }
+
+  std::vector<axd::cli::DiscoveredBundle> bundles;
+  if (dirs.empty()) {
+    const auto cached = axd::cli::list_cached_bundles(cache_dir);
+    for (const auto& c : cached) bundles.push_back(c.bundle);
+  } else {
+    for (const auto& d : dirs) {
+      auto found = axd::cli::scan_models_dir(d);
+      bundles.insert(bundles.end(), found.begin(), found.end());
+    }
+  }
+
+  if (as_json) {
+    vx::JsonWriter jw;
+    jw.begin_array();
+    for (const auto& b : bundles) {
+      jw.begin_object();
+      jw.key("id").value(b.model_id);
+      jw.key("quant").value(b.quant_tag);
+      jw.key("format").value(b.is_fitq ? "fitq" : "gguf");
+      jw.key("size_bytes").value(static_cast<int64_t>(b.total_bytes));
+      jw.key("shards").value(static_cast<int64_t>(b.shard_count));
+      jw.key("has_drafter").value(!b.drafter_path.empty());
+      jw.key("has_vision").value(!b.vision_path.empty());
+      jw.key("path").value(vx::platform::path_to_utf8(b.model_path));
+      jw.end_object();
+    }
+    jw.end_array();
+    std::printf("%s\n", jw.str().c_str());
+    return 0;
+  }
+
+  if (bundles.empty()) {
+    const auto root = dirs.empty() ? axd::cli::resolve_cache_dir(cache_dir) : dirs.front();
+    std::printf("No dense models found in %s\n", vx::platform::path_to_utf8(root).c_str());
+    std::printf("Pull a model with: vx dense pull hf:<org>/<repo>\n");
+    return 0;
+  }
+  std::printf("%-36s  %-10s  %-10s  %-7s  %-6s  %s\n",
+              "MODEL ID", "QUANT", "SIZE", "DRAFTER", "VISION", "PATH");
+  for (const auto& b : bundles) {
+    std::printf("%-36s  %-10s  %-10s  %-7s  %-6s  %s\n",
+                b.model_id.c_str(),
+                b.quant_tag.empty() ? "-" : b.quant_tag.c_str(),
+                axd::cli::format_bytes(b.total_bytes).c_str(),
+                b.drafter_path.empty() ? "no" : "yes",
+                b.vision_path.empty() ? "no" : "yes",
+                vx::platform::path_to_utf8(b.model_path).c_str());
+  }
+  return 0;
+}
+
+int cmd_rm(int argc, char** argv) {
+  std::string query;
+  std::filesystem::path cache_dir;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf("Usage: vx dense rm <model_id|org/repo> [--cache-dir <dir>]\n");
+      return 0;
+    }
+    if (a == "--cache-dir") {
+      if (i + 1 >= argc) vx::fail("Missing value after --cache-dir");
+      cache_dir = vx::platform::utf8_path(argv[++i]);
+    } else if (!a.empty() && a[0] != '-' && query.empty()) {
+      query = std::string(a);
+    } else {
+      static const std::vector<std::string> kRmFlags = {"--cache-dir", "--help"};
+      fail_unknown_flag("vx dense rm", a, kRmFlags);
+    }
+  }
+  if (query.empty()) vx::fail("vx dense rm: specify a cached model name (see `vx dense list`)");
+  std::string removed_id, err;
+  if (!axd::cli::remove_cached_bundle(query, removed_id, err, cache_dir)) {
+    vx::fail("vx dense rm: {}", err.empty() ? ("no cached bundle matched '" + query + "'") : err);
+  }
+  std::printf("[RM] Removed cached bundle '%s'\n", removed_id.c_str());
+  return 0;
 }
 
 int cmd_probe() {
@@ -359,9 +722,23 @@ int cmd_plan(int argc, char** argv) {
   uint32_t head_type = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   axd::plan::PlanOptions popts;
   popts.drafter_vram_bytes = 1380ull * 1024 * 1024;  // Official 5L DFlash-2 FITQ_T3P5 + Q8_0 Selector (~1.35 GiB)
+  bool auto_ctx = false;
+  bool cli_positional_model_seen = false;
+
+  bool force_paged_kv = false;
+  bool unlock_concurrency = false;
+  int tp_world_req = 0;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf("Usage: vx dense plan [<model.gguf|file.fitq|dir>] [--model <path>] [--preset <slug>]\n"
+                  "                     [--card live|rtx3060-12g|rtx3090-24g|rtx4090-24g|rtx5090-32g|a100-80g|v100-16g|cardA,cardB]\n"
+                  "                     [--ctx auto|32768] [--spec-m 16] [--max-slots 1] [--paged-kv] [--kv-pool-tokens 0]\n"
+                  "                     [--devices 0,1] [--pp|--tp 1|2|4] [--tensor-split auto|70:30] [--gpu-share 70:30]\n"
+                  "                     [--drafter-mib 1380] [--vram-margin-mb 640] [--kv-q8|--kv-q4|--kv-nvfp4|--kv-f16|--kv-mode <m>]\n");
+      return 0;
+    }
     auto next = [&]() -> std::string_view {
       if (i + 1 >= argc) vx::fail("Missing value after {}", a);
       return argv[++i];
@@ -373,32 +750,72 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--ffn-type" || a == "--local-ffn-type") ffn_type = parse_type_name(next());
     else if (a == "--global-ffn-type") global_ffn_type = parse_type_name(next());
     else if (a == "--head-type") head_type = parse_type_name(next());
-    else if (a == "--ctx") popts.max_context = std::stoi(std::string(next()));
-    else if (a == "--spec-m") popts.spec_window_m = std::stoi(std::string(next()));
+    else if (a == "--ctx") {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(next(), popts.max_context, auto_ctx, err)) vx::fail("vx dense plan: {}", err);
+    }
+    else if (a == "--spec-m") popts.spec_window_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
     else if (a == "--drafter-mib") popts.drafter_vram_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
-    else if (a == "--geglu-skip") popts.cpu_geglu_skip_ratio = std::stod(std::string(next()));
+    else if (a == "--geglu-skip") popts.cpu_geglu_skip_ratio = axd::cli::parse_strict_double_flag(next(), "--geglu-skip");
     else if (a == "--kv-q8") { popts.kv_fp8_or_q8 = true; popts.kv_fp4 = false; }
     else if (a == "--kv-f16") { popts.kv_fp8_or_q8 = false; popts.kv_fp4 = false; }
-    else if (a == "--kv-fp4") { popts.kv_fp8_or_q8 = true; popts.kv_fp4 = true; }
+    else if (a == "--kv-fp4" || a == "--kv-q4" || a == "--kv-nvfp4" || a == "--kv-nvfp4-raw") {
+      popts.kv_fp8_or_q8 = true; popts.kv_fp4 = true;
+    }
     else if (a == "--kv-mode") apply_kv_mode_str(next(), popts.kv_fp8_or_q8, popts.kv_fp4);
-    else if (a == "--max-slots") popts.max_slots = std::max(1, std::stoi(std::string(next())));
-    else if (a == "--paged-kv-tokens") popts.paged_kv_pool_tokens = std::max(0, std::stoi(std::string(next())));
+    else if (a == "--max-slots") popts.max_slots = std::max(1, axd::cli::parse_strict_int_flag(next(), "--max-slots"));
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
+    else if (a == "--paged-kv") force_paged_kv = true;
+    else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") {
+      popts.paged_kv_pool_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
+    }
     else if (a == "--devices") popts.devices = parse_int_csv(next());
-    else if (a == "--gpu-share") popts.gpu_share = parse_double_csv(next());
+    else if (a == "--parallel") popts.parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--pp") popts.parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, popts.parallel_pref);
+    else if (a == "--tp-link") popts.tp_link_mode = axd::plan::parse_tp_link_mode(next());
+    else if (a == "--gpu-share" || a == "--tensor-split") popts.gpu_share = parse_double_csv(next());
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
-    else if (a == "--dma-ratio") popts.dma_share_override = std::stod(std::string(next()));
+    else if (a == "--dma-ratio") popts.dma_share_override = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       popts.wddm_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     }
-    else vx::fail("axd plan: unknown argument '{}'", a);
+    else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
+    else {
+      static const std::vector<std::string> kPlanFlags = {
+          "--model", "--preset", "--card", "--attn-type", "--ffn-type", "--local-ffn-type",
+          "--global-ffn-type", "--head-type", "--ctx", "--spec-m", "--drafter-mib", "--geglu-skip",
+          "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw", "--kv-mode",
+          "--max-slots", "--unlock-concurrency", "--max-slots-unlock", "--paged-kv",
+          "--paged-kv-tokens", "--kv-pool-tokens", "--devices", "--parallel", "--pp", "--tp", "--tp-link",
+          "--gpu-share", "--tensor-split", "--no-dma", "--no-cpu", "--dma-ratio",
+          "--vram-margin-mb", "--wddm-margin-mib", "--help"};
+      fail_unknown_flag("vx dense plan", a, kPlanFlags);
+    }
   }
-  if (popts.max_context < 128) vx::fail("axd plan: --ctx must be >= 128");
-  if (popts.spec_window_m < 1 || popts.spec_window_m > 32) vx::fail("axd plan: --spec-m must be in [1, 32]");
+  (void)unlock_concurrency;
+  if (force_paged_kv && popts.paged_kv_pool_tokens == 0) {
+    popts.paged_kv_pool_tokens = std::max(1, popts.max_context * std::max(1, popts.max_slots));
+  }
+  if (card.find(',') == std::string::npos) {
+    materialize_tp_devices(tp_world_req, popts.parallel_pref, popts.devices, "vx dense plan");
+  }
+  if (popts.parallel_pref == axd::plan::ParallelPref::TensorParallel && tp_world_req > 1) {
+    popts.tp_world = tp_world_req;
+  }
+  if (!auto_ctx && popts.max_context < 128) vx::fail("vx dense plan: --ctx must be >= 128");
+  if (popts.spec_window_m < 1 || popts.spec_window_m > 32) vx::fail("vx dense plan: --spec-m must be in [1, 32]");
 
   axd::model::DenseModelSpec mspec;
   if (!model_path.empty()) {
-    const auto mfs = vx::platform::utf8_path(model_path);
+    auto mfs = vx::platform::utf8_path(model_path);
+    std::error_code ec;
+    if (std::filesystem::is_directory(mfs, ec)) {
+      const auto b = axd::cli::discover_local_bundle(mfs);
+      if (b.model_path.empty()) vx::fail("vx dense plan: no runnable .gguf or .fitq found in '{}'", model_path);
+      mfs = b.model_path;
+    }
     if (vx::fitq::FitqFile::is_fitq_path(mfs)) {
       mspec = axd::fitq::bind_dense_fitq(mfs).spec;
     } else {
@@ -471,7 +888,14 @@ int cmd_plan(int argc, char** argv) {
   }
 
   for (const auto& hw : cards) {
-    const auto sp = axd::plan::build_split_plan(mspec, hw, popts);
+    axd::plan::PlanOptions card_popts = popts;
+    if (auto_ctx) {
+      const auto rec = axd::plan::recommend_auto_context_length(mspec, hw, card_popts);
+      card_popts.max_context = rec.recommended_context;
+      std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
+                  rec.recommended_context, hw.gpu_name.c_str(), rec.reason.c_str());
+    }
+    const auto sp = axd::plan::build_split_plan(mspec, hw, card_popts);
     const std::string txt = axd::plan::format_split_plan(mspec, sp);
     std::fwrite(txt.data(), 1, txt.size(), stdout);
   }
@@ -759,66 +1183,15 @@ int cmd_speedbench(int argc, char** argv) {
   return 0;
 }
 
-void write_u32(std::ofstream& out, uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); }
-void write_u64(std::ofstream& out, uint64_t v) { out.write(reinterpret_cast<const char*>(&v), 8); }
-void write_str(std::ofstream& out, std::string_view s) {
-  write_u64(out, s.size());
-  out.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-void write_gguf_val(std::ofstream& out, const vx::gguf::Value& v) {
-  using VT = vx::gguf::ValueType;
-  write_u32(out, static_cast<uint32_t>(v.type));
-  switch (v.type) {
-    case VT::U8:  { uint8_t x = static_cast<uint8_t>(v.i); out.write(reinterpret_cast<char*>(&x), 1); break; }
-    case VT::I8:  { int8_t x = static_cast<int8_t>(v.i); out.write(reinterpret_cast<char*>(&x), 1); break; }
-    case VT::U16: { uint16_t x = static_cast<uint16_t>(v.i); out.write(reinterpret_cast<char*>(&x), 2); break; }
-    case VT::I16: { int16_t x = static_cast<int16_t>(v.i); out.write(reinterpret_cast<char*>(&x), 2); break; }
-    case VT::U32: { uint32_t x = static_cast<uint32_t>(v.i); out.write(reinterpret_cast<char*>(&x), 4); break; }
-    case VT::I32: { int32_t x = static_cast<int32_t>(v.i); out.write(reinterpret_cast<char*>(&x), 4); break; }
-    case VT::U64: { uint64_t x = static_cast<uint64_t>(v.i); out.write(reinterpret_cast<char*>(&x), 8); break; }
-    case VT::I64: { int64_t x = v.i; out.write(reinterpret_cast<char*>(&x), 8); break; }
-    case VT::BOOL:{ uint8_t x = v.i ? 1 : 0; out.write(reinterpret_cast<char*>(&x), 1); break; }
-    case VT::F32: { float x = static_cast<float>(v.f); out.write(reinterpret_cast<char*>(&x), 4); break; }
-    case VT::F64: { double x = v.f; out.write(reinterpret_cast<char*>(&x), 8); break; }
-    case VT::STRING: write_str(out, v.s); break;
-    case VT::ARRAY: {
-      write_u32(out, static_cast<uint32_t>(v.elem));
-      write_u64(out, v.count);
-      for (uint64_t idx = 0; idx < v.count; ++idx) {
-        vx::gguf::Value ev;
-        ev.type = v.elem;
-        if (v.elem == VT::STRING) ev.s = v.strings[idx];
-        else if (v.elem == VT::F32 || v.elem == VT::F64) ev.f = v.floats[idx];
-        else ev.i = v.ints[idx];
-        switch (ev.type) {
-          case VT::U8:  { uint8_t x = static_cast<uint8_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 1); break; }
-          case VT::I8:  { int8_t x = static_cast<int8_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 1); break; }
-          case VT::U16: { uint16_t x = static_cast<uint16_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 2); break; }
-          case VT::I16: { int16_t x = static_cast<int16_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 2); break; }
-          case VT::U32: { uint32_t x = static_cast<uint32_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 4); break; }
-          case VT::I32: { int32_t x = static_cast<int32_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 4); break; }
-          case VT::U64: { uint64_t x = static_cast<uint64_t>(ev.i); out.write(reinterpret_cast<char*>(&x), 8); break; }
-          case VT::I64: { int64_t x = ev.i; out.write(reinterpret_cast<char*>(&x), 8); break; }
-          case VT::BOOL:{ uint8_t x = ev.i ? 1 : 0; out.write(reinterpret_cast<char*>(&x), 1); break; }
-          case VT::F32: { float x = static_cast<float>(ev.f); out.write(reinterpret_cast<char*>(&x), 4); break; }
-          case VT::F64: { double x = ev.f; out.write(reinterpret_cast<char*>(&x), 8); break; }
-          case VT::STRING: write_str(out, ev.s); break;
-          default: vx::fail("Unsupported nested GGUF array element");
-        }
-      }
-      break;
-    }
-  }
-}
-
 int cmd_quantize(int argc, char** argv) {
-  if (argc < 4) vx::fail("Usage: axd quantize <input.gguf> <output_fitq.gguf> [--attn-type FITQ_T4] [--ffn-type FITQ_T3] [--global-ffn-type FITQ_T4]");
+  if (argc < 4) vx::fail("Usage: axd quantize <input.gguf> <output_fitq.gguf> [--attn-type FITQ_T4] [--ffn-type FITQ_T3] [--global-ffn-type FITQ_T4] [--head-type FITQ_T4] [--split-max-size 20G]");
   const std::string in_path = argv[2];
   const std::string out_path = argv[3];
   uint32_t attn_t = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
   uint32_t ffn_t = static_cast<uint32_t>(vx::GgmlType::FITQ_T3);
   uint32_t global_ffn_t = 0;
   uint32_t head_t = static_cast<uint32_t>(vx::GgmlType::FITQ_T4);
+  uint64_t split_max_bytes = 0;
   int dev = 0;
 
   for (int i = 4; i < argc; ++i) {
@@ -831,6 +1204,7 @@ int cmd_quantize(int argc, char** argv) {
     else if (a == "--ffn-type" || a == "--local-ffn-type") ffn_t = parse_type_name(next());
     else if (a == "--global-ffn-type") global_ffn_t = parse_type_name(next());
     else if (a == "--head-type") head_t = parse_type_name(next());
+    else if (a == "--split-max-size" || a == "--split-size") split_max_bytes = vx::gguf::parse_split_size_bytes(next());
     else if (a == "--device") dev = std::stoi(std::string(next()));
     else vx::fail("axd quantize: unknown argument '{}'", a);
   }
@@ -892,23 +1266,33 @@ int cmd_quantize(int argc, char** argv) {
     return t.type;
   };
 
+  std::unordered_set<std::string> requantized_parents;
+  for (const auto* ti : all_tensors) {
+    if (classify_target_type(*ti) != ti->type) requantized_parents.insert(ti->name);
+  }
+
   struct OutTensorPlan {
     const vx::gguf::TensorInfo* src;
     uint32_t dst_type;
     uint64_t dst_bytes;
-    uint64_t dst_offset;
   };
   std::vector<OutTensorPlan> plans;
   plans.reserve(all_tensors.size());
-  uint64_t cur_off = 0;
-  auto align_up = [&](uint64_t v) { return (v + align - 1) & ~(align - 1); };
+  uint64_t total_tensor_bytes = 0;
 
   for (const auto* ti : all_tensors) {
+    auto strip_suffix = [&](std::string_view suf) -> bool {
+      if (ti->name.size() > suf.size() && ti->name.ends_with(suf)) {
+        const std::string parent = ti->name.substr(0, ti->name.size() - suf.size());
+        return requantized_parents.count(parent) > 0;
+      }
+      return false;
+    };
+    if (strip_suffix(".scale2") || strip_suffix(".input_scale")) continue;
     const uint32_t dt = classify_target_type(*ti);
     const uint64_t db = (dt == ti->type) ? ti->nbytes : vx::ggml_tensor_bytes(dt, ti->n_elems).value();
-    cur_off = align_up(cur_off);
-    plans.push_back(OutTensorPlan{ti, dt, db, cur_off});
-    cur_off += db;
+    plans.push_back(OutTensorPlan{ti, dt, db});
+    total_tensor_bytes += db;
   }
 
   std::vector<std::pair<std::string, vx::gguf::Value>> kvs;
@@ -921,100 +1305,93 @@ int cmd_quantize(int argc, char** argv) {
     }
   }
 
-  std::ofstream out(vx::platform::utf8_path(out_path), std::ios::binary);
-  if (!out) vx::fail("axd quantize: cannot open '{}' for writing", out_path);
-
-  out.write("GGUF", 4);
-  write_u32(out, 3);
-  write_u64(out, plans.size());
-  write_u64(out, kvs.size());
-  for (const auto& [k, v] : kvs) {
-    write_str(out, k);
-    write_gguf_val(out, v);
-  }
-  for (const auto& p : plans) {
-    write_str(out, p.src->name);
-    write_u32(out, static_cast<uint32_t>(p.src->shape.size()));
-    for (uint64_t d : p.src->shape) write_u64(out, d);
-    write_u32(out, p.dst_type);
-    write_u64(out, p.dst_offset);
-  }
-
-  const uint64_t hdr_end = static_cast<uint64_t>(out.tellp());
-  const uint64_t data_start = align_up(hdr_end);
-  if (data_start > hdr_end) {
-    std::vector<char> zeros(static_cast<size_t>(data_start - hdr_end), 0);
-    out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
-  }
-
-  uint64_t written_off = 0;
-  for (size_t idx = 0; idx < plans.size(); ++idx) {
-    const auto& p = plans[idx];
-    if (p.dst_offset > written_off) {
-      std::vector<char> pad(static_cast<size_t>(p.dst_offset - written_off), 0);
-      out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
-      written_off = p.dst_offset;
-    }
-
+  const size_t total_plans = plans.size();
+  std::vector<vx::gguf::OutTensorSlice> slices;
+  slices.reserve(total_plans);
+  for (size_t idx = 0; idx < total_plans; ++idx) {
+    const auto p = plans[idx];
+    vx::gguf::OutTensorSlice sl;
+    sl.name = p.src->name;
+    sl.shape = p.src->shape;
+    sl.type = p.dst_type;
+    sl.nbytes = p.dst_bytes;
     const uint8_t* src_ptr = mf.tensor_data(*p.src);
     if (p.dst_type == p.src->type) {
-      out.write(reinterpret_cast<const char*>(src_ptr), static_cast<std::streamsize>(p.dst_bytes));
+      sl.raw_data = src_ptr;
     } else {
-      const int ncols = static_cast<int>(p.src->shape[0]);
-      const int nrows = static_cast<int>(p.src->shape[1]);
-      const size_t src_rb = vx::quant::row_bytes(p.src->type, ncols);
-      const size_t dst_rb = vx::quant::row_bytes(p.dst_type, ncols);
-      const int row_chunk = std::max(1, std::min(nrows, 2048));
-      std::vector<float> f32_buf;
-      std::vector<uint8_t> out_buf;
-      double last_sqnr = 0.0;
-      for (int r0 = 0; r0 < nrows; r0 += row_chunk) {
-        const int rn = std::min(row_chunk, nrows - r0);
-        const int64_t n_blks = (static_cast<int64_t>(rn) * ncols) / 128;
-        out_buf.resize(static_cast<size_t>(rn) * dst_rb);
-        int rc = 0;
-        const bool dst_is_vtq = vx::quant::vtq::is_vtq(static_cast<int>(p.dst_type));
-        if (p.src->type == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
-          rc = dst_is_vtq
-                   ? vtq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
-                                        src_ptr + static_cast<size_t>(r0) * src_rb,
-                                        n_blks, out_buf.data(), &last_sqnr)
-                   : fitq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
-                                         src_ptr + static_cast<size_t>(r0) * src_rb,
-                                         n_blks, out_buf.data(), &last_sqnr);
-        } else if (dst_is_vtq && p.src->type == static_cast<uint32_t>(vx::GgmlType::BF16)) {
-          rc = vtq128_encode_bf16(dev, static_cast<int>(p.dst_type),
-                                  reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
-                                  n_blks, out_buf.data(), &last_sqnr);
-        } else if (dst_is_vtq && p.src->type == static_cast<uint32_t>(vx::GgmlType::F16)) {
-          rc = vtq128_encode_f16(dev, static_cast<int>(p.dst_type),
-                                 reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
-                                 n_blks, out_buf.data(), &last_sqnr);
-        } else {
-          f32_buf.resize(static_cast<size_t>(rn) * ncols);
-          for (int r = 0; r < rn; ++r) {
-            vx::quant::dequant_row(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
-                                   ncols, f32_buf.data() + static_cast<size_t>(r) * ncols);
+      sl.stream_writer = [&mf, src_ptr, p, idx, total_plans, dev](std::ostream& out) {
+        const int ncols = static_cast<int>(p.src->shape[0]);
+        const int nrows = static_cast<int>(p.src->shape[1]);
+        const size_t src_rb = vx::quant::row_bytes(p.src->type, ncols);
+        const size_t dst_rb = vx::quant::row_bytes(p.dst_type, ncols);
+        const int row_chunk = std::max(1, std::min(nrows, 2048));
+        std::vector<float> f32_buf;
+        std::vector<uint8_t> out_buf;
+        double last_sqnr = 0.0;
+        for (int r0 = 0; r0 < nrows; r0 += row_chunk) {
+          const int rn = std::min(row_chunk, nrows - r0);
+          const int64_t n_blks = (static_cast<int64_t>(rn) * ncols) / 128;
+          out_buf.resize(static_cast<size_t>(rn) * dst_rb);
+          int rc = 0;
+          const bool dst_is_vtq = vx::quant::vtq::is_vtq(static_cast<int>(p.dst_type));
+          if (p.src->type == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
+            rc = dst_is_vtq
+                     ? vtq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
+                                          src_ptr + static_cast<size_t>(r0) * src_rb,
+                                          n_blks, out_buf.data(), &last_sqnr)
+                     : fitq128_encode_q8_0(dev, static_cast<int>(p.dst_type),
+                                           src_ptr + static_cast<size_t>(r0) * src_rb,
+                                           n_blks, out_buf.data(), &last_sqnr);
+          } else if (dst_is_vtq && p.src->type == static_cast<uint32_t>(vx::GgmlType::BF16)) {
+            rc = vtq128_encode_bf16(dev, static_cast<int>(p.dst_type),
+                                    reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
+                                    n_blks, out_buf.data(), &last_sqnr);
+          } else if (dst_is_vtq && p.src->type == static_cast<uint32_t>(vx::GgmlType::F16)) {
+            rc = vtq128_encode_f16(dev, static_cast<int>(p.dst_type),
+                                   reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
+                                   n_blks, out_buf.data(), &last_sqnr);
+          } else {
+            float src_scale2 = 1.0f;
+            if (p.src->type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
+              if (const auto* s2_ti = mf.tensor(p.src->name + ".scale2")) {
+                if (s2_ti->n_elems >= 1) {
+                  std::vector<float> s2_vals(static_cast<size_t>(s2_ti->n_elems));
+                  vx::quant::dequant_row(s2_ti->type, mf.tensor_data(*s2_ti),
+                                         static_cast<int>(s2_ti->n_elems), s2_vals.data());
+                  src_scale2 = s2_vals[0];
+                }
+              }
+            }
+            f32_buf.resize(static_cast<size_t>(rn) * ncols);
+            for (int r = 0; r < rn; ++r) {
+              vx::quant::dequant_row_scaled(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
+                                            ncols, src_scale2, f32_buf.data() + static_cast<size_t>(r) * ncols);
+            }
+            rc = dst_is_vtq
+                     ? vtq128_encode_f32(dev, static_cast<int>(p.dst_type),
+                                         f32_buf.data(), n_blks, out_buf.data(), &last_sqnr)
+                     : fitq128_encode_f32(dev, static_cast<int>(p.dst_type),
+                                          f32_buf.data(), n_blks, out_buf.data(), &last_sqnr);
           }
-          rc = dst_is_vtq
-                   ? vtq128_encode_f32(dev, static_cast<int>(p.dst_type),
-                                       f32_buf.data(), n_blks, out_buf.data(), &last_sqnr)
-                   : fitq128_encode_f32(dev, static_cast<int>(p.dst_type),
-                                        f32_buf.data(), n_blks, out_buf.data(), &last_sqnr);
+          if (rc != 0) vx::fail("trellis128_encode failed on '{}' with rc={}", p.src->name, rc);
+          out.write(reinterpret_cast<const char*>(out_buf.data()), static_cast<std::streamsize>(out_buf.size()));
         }
-        if (rc != 0) vx::fail("trellis128_encode failed on '{}' with rc={}", p.src->name, rc);
-        out.write(reinterpret_cast<const char*>(out_buf.data()), static_cast<std::streamsize>(out_buf.size()));
-      }
-      std::printf(" [%4zu/%4zu] %-36s %s -> %-9s (%6.2f MiB, SQNR=%5.2f dB)\n",
-                  idx + 1, plans.size(), p.src->name.c_str(),
-                  std::string(vx::ggml_type_name(p.src->type)).c_str(),
-                  std::string(vx::ggml_type_name(p.dst_type)).c_str(),
-                  p.dst_bytes / 1048576.0, last_sqnr);
+        std::printf(" [%4zu/%4zu] %-36s %s -> %-9s (%6.2f MiB, SQNR=%5.2f dB)\n",
+                    idx + 1, total_plans, p.src->name.c_str(),
+                    std::string(vx::ggml_type_name(p.src->type)).c_str(),
+                    std::string(vx::ggml_type_name(p.dst_type)).c_str(),
+                    p.dst_bytes / 1048576.0, last_sqnr);
+      };
     }
-    written_off += p.dst_bytes;
+    slices.push_back(std::move(sl));
   }
-  out.close();
-  std::printf("Saved FITQ-128 GGUF to '%s' (%.2f GiB)\n", out_path.c_str(), (data_start + written_off) / 1073741824.0);
+
+  const auto written_files = vx::gguf::write_gguf_file_or_shards(
+      vx::platform::utf8_path(out_path), kvs, slices, split_max_bytes, align);
+  std::printf("Saved quantized GGUF (%zu file%s, %.2f GiB tensor payload) -> '%s'\n",
+              written_files.size(), written_files.size() == 1 ? "" : "s",
+              total_tensor_bytes / 1073741824.0,
+              vx::platform::path_to_utf8(written_files.front()).c_str());
   return 0;
 }
 
@@ -1138,12 +1515,90 @@ int cmd_vision_check(int argc, char** argv) {
   return 0;
 }
 
+std::unique_ptr<axd::spec::DFlashDrafter> maybe_create_dflash_drafter(
+    const char* cmd_name,
+    axd::plan::ParallelPref parallel_pref,
+    std::unique_ptr<vx::gguf::ModelFiles>& draft_mf,
+    axd::engine::HybridDenseEngine& target_eng,
+    int device,
+    int max_ctx,
+    int max_slots,
+    uint64_t drafter_vram_reserve,
+    bool& use_dflash,
+    int* spec_window_to_reset_ar = nullptr,
+    const std::string& svd_head_path = {}) {
+  if (!use_dflash || !draft_mf) return nullptr;
+  if (!target_eng.supports_dflash()) {
+    if (parallel_pref == axd::plan::ParallelPref::Pipeline) {
+      vx::fail(
+          "{}: DFlash drafter is not supported with multi-GPU Pipeline Parallelism (--parallel pp); "
+          "use single-GPU, --parallel tp, or --drafter none",
+          cmd_name);
+    }
+    std::printf(
+        "[DFLASH] WARNING (%s): active target backend does not support DFlash target-layer taps "
+        "(e.g. multi-GPU Pipeline Parallelism); disabling DFlash and falling back to Pure AR\n",
+        cmd_name);
+    use_dflash = false;
+    draft_mf.reset();
+    if (spec_window_to_reset_ar) *spec_window_to_reset_ar = 1;
+    return nullptr;
+  }
+  const auto td0 = std::chrono::steady_clock::now();
+  auto dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots, svd_head_path);
+  draft_mf.reset();
+  const auto td1 = std::chrono::steady_clock::now();
+  std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, svd_head=%s, reserve=%.1f MiB) in %.2f s\n",
+              dflash_eng->spec().name.c_str(),
+              dflash_eng->spec().n_layer,
+              dflash_eng->block_size(),
+              dflash_eng->max_slots(),
+              dflash_eng->spec().mask_token_id,
+              dflash_eng->has_svd_draft_head() ? "on" : "off",
+              drafter_vram_reserve / 1048576.0,
+              std::chrono::duration<double>(td1 - td0).count());
+  return dflash_eng;
+}
+
 int cmd_run(int argc, char** argv) {
+  std::string config_path;
+  if (const char* ec = getenv_vx_axd_vxd("VX_CONFIG", "AXD_CONFIG", "VXD_CONFIG")) config_path = ec;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf(
+          "Usage: vx dense run [<model.fitq|model.gguf|dir|hf:org/repo[:quant]>] [options]\n"
+          "  --model <path|dir|hf:...>    Model file, directory bundle, or HuggingFace repo\n"
+          "  --config <file.toml|.json>   Load defaults from config file (CLI flags override)\n"
+          "  --cache-dir <dir>            Override local model cache directory\n"
+          "  --drafter <path|suffix|none> Speculative drafter (auto-discovered unless --no-drafter)\n"
+          "  --draft-svd-head <bin|off>   Optional SVD low-rank shortlist head for DFlash drafter\n"
+          "  --no-drafter                 Disable drafter auto-discovery & speculative decoding\n"
+          "  --mmproj <vision.gguf>       Vision projector (auto-discovered unless --no-vision)\n"
+          "  --no-vision                  Disable vision auto-discovery\n"
+          "  --prompt <text> | --prompt-file <sparkdash.json> | --prefill-only <len>\n"
+          "  --ctx <auto|N>               Context length (integer or 'auto')\n"
+          "  --max-tokens <N>             Max generated tokens (default: 128)\n"
+          "  --temp <float>               Sampling temperature (repeatable, default: 0.0)\n"
+          "  --device <idx> | --devices <0,1> [--tensor-split|--gpu-share auto|70:30]\n"
+          "  --kv-q8|--kv-f16|--kv-fp4|--kv-mode <mode>  --lora <adapter.gguf[:scale]>  --engram-adapter <file.vxeg>\n");
+      return 0;
+    }
+    if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+  }
+
   std::string model_path;
   std::string drafter_arg = "suffix";
+  std::string draft_svd_head_arg;
+  bool explicit_drafter = false;
+  bool no_drafter = false;
   std::string mmproj_path;
+  bool explicit_mmproj = false;
+  bool no_vision = false;
+  std::filesystem::path cache_dir;
   axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
   int vision_vram_layers = -1;
+  int vision_tokens = 0;
   std::vector<std::string> image_paths;
   std::string prompt_text = "Write a fast binary search function in C++:";
   std::vector<std::string> prompt_files;
@@ -1151,10 +1606,15 @@ int cmd_run(int argc, char** argv) {
   std::vector<float> temps;
   int max_tokens = 128;
   int max_ctx = 4096;
+  bool auto_ctx = false;
   int device = 0;
   std::vector<int> devices_list;
+  int tp_world_req = 0;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
+  std::string engram_adapter_path;
   bool allow_remote_images = false;
   int threads = 0;
   int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
@@ -1170,6 +1630,12 @@ int cmd_run(int argc, char** argv) {
   bool explicit_relax_prose = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
+  bool force_paged_kv = false;
+  int paged_kv_tokens = 0;
+  int dflash_slots_req = 0;
+  int prefill_chunk = axd::engine::kPrefillChunkSize;
+  bool unlock_concurrency = false;
+  bool cli_positional_model_seen = false;
   int chat_mode = -1;  // -1 = auto (ON for MuseGlimmer & Gemma4 instruct), 0 = raw prompt, 1 = wrap chat template
   std::string reasoning_effort = "auto";  // MuseGlimmer default: `auto` (to=user for structured/code/JSON, to=self low for prose/Q&A)
   if (const char* env_re = getenv_axd_vxd("AXD_REASONING_EFFORT", "VXD_REASONING_EFFORT")) {
@@ -1178,50 +1644,125 @@ int cmd_run(int argc, char** argv) {
     reasoning_effort = (std::atoi(env_th) != 0) ? "low" : "none";
   }
 
+  if (!config_path.empty()) {
+    std::map<std::string, std::string> kv;
+    std::string cfg_err;
+    if (!axd::cli::load_config_file(vx::platform::utf8_path(config_path), kv, cfg_err)) {
+      vx::fail("vx dense run: {}", cfg_err);
+    }
+    auto get_k = [&](const char* k) -> std::string {
+      auto it = kv.find(k);
+      return (it != kv.end()) ? it->second : std::string();
+    };
+    if (auto v = get_k("model"); !v.empty()) model_path = v;
+    if (auto v = get_k("drafter"); !v.empty()) { drafter_arg = v; explicit_drafter = true; no_drafter = (v == "none"); }
+    if (auto v = get_k("no-drafter"); v == "true" || v == "1") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    if (auto v = get_k("mmproj"); !v.empty()) { mmproj_path = v; explicit_mmproj = true; no_vision = false; }
+    if (auto v = get_k("no-vision"); v == "true" || v == "1") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
+    if (auto v = get_k("ctx"); !v.empty()) {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(v, max_ctx, auto_ctx, err)) vx::fail("config:ctx: {}", err);
+    }
+    if (auto v = get_k("kv-mode"); !v.empty()) apply_kv_mode_str(v, kv_q8, kv_fp4);
+    if (auto v = get_k("device"); !v.empty()) { device = axd::cli::parse_strict_int_flag(v, "config:device"); devices_list.clear(); }
+    if (auto v = get_k("devices"); !v.empty()) devices_list = parse_int_csv(v);
+    if (auto v = get_k("gpu-share"); !v.empty()) gpu_share = parse_double_csv(v);
+    if (auto v = get_k("tensor-split"); !v.empty()) gpu_share = parse_double_csv(v);
+  }
+  if (const char* v = getenv_vx_axd_vxd("VX_CTX", "AXD_CTX", "VXD_CTX")) {
+    std::string err;
+    if (!axd::cli::parse_ctx_flag(v, max_ctx, auto_ctx, err)) vx::fail("VX_CTX: {}", err);
+  }
+
   for (int i = 2; i < argc; ++i) {
     std::string_view a = argv[i];
     auto next = [&]() -> std::string_view {
       if (i + 1 >= argc) vx::fail("Missing value after {}", a);
       return argv[++i];
     };
-    if (a == "--model") model_path = std::string(next());
-    else if (a == "--drafter") drafter_arg = std::string(next());
-    else if (a == "--mmproj") mmproj_path = std::string(next());
+    if (a == "--config") { (void)next(); }
+    else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
+    else if (a == "--model") model_path = std::string(next());
+    else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
+    else if (a == "--draft-svd-head") draft_svd_head_arg = std::string(next());
+    else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    else if (a == "--mmproj") { mmproj_path = std::string(next()); explicit_mmproj = true; no_vision = mmproj_path.empty(); }
+    else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
     else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
-    else if (a == "--vision-vram-layers") vision_vram_layers = std::stoi(std::string(next()));
+    else if (a == "--vision-vram-layers") vision_vram_layers = axd::cli::parse_strict_int_flag(next(), "--vision-vram-layers");
+    else if (a == "--vision-tokens" || a == "--max-soft-tokens") vision_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), "--vision-tokens"));
     else if (a == "--image") image_paths.push_back(std::string(next()));
     else if (a == "--prompt") prompt_text = std::string(next());
     else if (a == "--prompt-file") prompt_files.push_back(std::string(next()));
-    else if (a == "--max-tokens") max_tokens = std::stoi(std::string(next()));
-    else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
-    else if (a == "--device") device = std::stoi(std::string(next()));
+    else if (a == "--max-tokens") max_tokens = axd::cli::parse_strict_int_flag(next(), "--max-tokens");
+    else if (a == "--ctx") {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(next(), max_ctx, auto_ctx, err)) vx::fail("vx dense run: {}", err);
+    }
+    else if (a == "--device") { device = axd::cli::parse_strict_int_flag(next(), "--device"); devices_list.clear(); }
     else if (a == "--devices") devices_list = parse_int_csv(next());
-    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
+    else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
+    else if (a == "--paged-kv") force_paged_kv = true;
+    else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") {
+      paged_kv_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
+    }
+    else if (a == "--chunked-prefill" || a == "--prefill-chunk") {
+      prefill_chunk = std::clamp(axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()), 32, axd::engine::kPrefillChunkSize);
+    }
+    else if (a == "--dflash-slots") dflash_slots_req = parse_dflash_slots_arg(next(), "--dflash-slots");
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
     else if (a == "--allow-remote-images") allow_remote_images = true;
-    else if (a == "--threads") threads = std::stoi(std::string(next()));
-    else if (a == "--prefill-only") prefill_only_lens.push_back(std::stoi(std::string(next())));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
-    else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
-    else if (a == "--cooldown-temp") cooldown_temp = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--cooldown-sec") cooldown_sec = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--temp") temps.push_back(std::stof(std::string(next())));
-    else if (a == "--relax") { relax_r = std::stof(std::string(next())); no_relax = (relax_r <= 0.0f); }
-    else if (a == "--relax-prose") { relax_r_prose = std::stof(std::string(next())); explicit_relax_prose = true; }
+    else if (a == "--threads") threads = axd::cli::parse_strict_int_flag(next(), "--threads");
+    else if (a == "--prefill-only") prefill_only_lens.push_back(axd::cli::parse_strict_int_flag(next(), "--prefill-only"));
+    else if (a == "--spec-m") spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
+    else if (a == "--reps") reps = std::max(1, axd::cli::parse_strict_int_flag(next(), "--reps"));
+    else if (a == "--cooldown-temp") cooldown_temp = std::max(0, axd::cli::parse_strict_int_flag(next(), "--cooldown-temp"));
+    else if (a == "--cooldown-sec") cooldown_sec = std::max(0, axd::cli::parse_strict_int_flag(next(), "--cooldown-sec"));
+    else if (a == "--temp") temps.push_back(static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--temp")));
+    else if (a == "--relax") { relax_r = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax")); no_relax = (relax_r <= 0.0f); }
+    else if (a == "--relax-prose") { relax_r_prose = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax-prose")); explicit_relax_prose = true; }
     else if (a == "--no-relax") { no_relax = true; relax_r = 0.0f; relax_r_prose = 0.0f; }
-    else if (a == "--geglu-skip") geglu_skip = std::stod(std::string(next()));
-    else if (a == "--dma-ratio") dma_ratio = std::stod(std::string(next()));
+    else if (a == "--geglu-skip") geglu_skip = axd::cli::parse_strict_double_flag(next(), "--geglu-skip");
+    else if (a == "--dma-ratio") dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     }
     else if (a == "--kv-q8") { kv_q8 = true; kv_fp4 = false; }
     else if (a == "--kv-f16") { kv_q8 = false; kv_fp4 = false; }
-    else if (a == "--kv-fp4") { kv_q8 = true; kv_fp4 = true; }
+    else if (a == "--kv-fp4" || a == "--kv-q4" || a == "--kv-nvfp4" || a == "--kv-nvfp4-raw") {
+      kv_q8 = true; kv_fp4 = true;
+    }
     else if (a == "--kv-mode") apply_kv_mode_str(next(), kv_q8, kv_fp4);
     else if (a == "--chat") chat_mode = 1;
     else if (a == "--no-chat") chat_mode = 0;
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
-    else vx::fail("axd run: unknown argument '{}'", a);
+    else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
+    else {
+      static const std::vector<std::string> kRunFlags = {
+          "--model", "--config", "--cache-dir", "--drafter", "--draft-svd-head", "--no-drafter", "--mmproj", "--no-vision",
+          "--vision-mode", "--vision-vram-layers", "--vision-tokens", "--max-soft-tokens", "--image", "--prompt", "--prompt-file", "--max-tokens",
+          "--ctx", "--device", "--devices", "--parallel", "--pp", "--tp", "--tp-link", "--gpu-share", "--tensor-split",
+          "--paged-kv", "--paged-kv-tokens", "--kv-pool-tokens", "--chunked-prefill", "--prefill-chunk",
+          "--dflash-slots", "--unlock-concurrency", "--max-slots-unlock", "--lora", "--engram-adapter", "--allow-remote-images",
+          "--threads", "--prefill-only", "--spec-m", "--reps", "--cooldown-temp", "--cooldown-sec", "--temp",
+          "--relax", "--relax-prose", "--no-relax", "--geglu-skip", "--dma-ratio", "--vram-margin-mb",
+          "--wddm-margin-mib", "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw",
+          "--kv-mode", "--chat", "--no-chat", "--reasoning-effort", "--help"};
+      fail_unknown_flag("vx dense run", a, kRunFlags);
+    }
+  }
+  (void)prefill_chunk;
+  (void)unlock_concurrency;
+  if (dflash_slots_req < 0) {
+    no_drafter = true;
+    drafter_arg = "none";
+    explicit_drafter = true;
   }
   if (const char* nr = getenv_axd_vxd("AXD_NO_RELAX", "VXD_NO_RELAX"); nr && std::atoi(nr) != 0) {
     no_relax = true;
@@ -1234,14 +1775,21 @@ int cmd_run(int argc, char** argv) {
   } else if (!explicit_relax_prose && relax_r <= 0.0f) {
     relax_r_prose = 0.0f;
   }
-  if (model_path.empty()) vx::fail("axd run: --model <file.fitq|file.gguf> is required");
-  if (max_ctx < 128) vx::fail("axd run: --ctx must be >= 128");
-  if (max_tokens < 1) vx::fail("axd run: --max-tokens must be >= 1");
-  if (spec_m < 0 || spec_m > 32) vx::fail("axd run: --spec-m must be 0 (auto) or in [1, 32]");
-  if (device < 0) vx::fail("axd run: --device must be >= 0");
+  if (model_path.empty()) vx::fail("vx dense run: specify a model path, directory, hf:org/repo, or --model <path>");
+  if (!auto_ctx && max_ctx < 128) vx::fail("vx dense run: --ctx must be >= 128");
+  if (max_tokens < 1) vx::fail("vx dense run: --max-tokens must be >= 1");
+  if (spec_m < 0 || spec_m > 32) vx::fail("vx dense run: --spec-m must be 0 (auto) or in [1, 32]");
+  if (device < 0) vx::fail("vx dense run: --device must be >= 0");
   if (temps.empty()) temps.push_back(0.0f);
+
+  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
+                                mmproj_path, explicit_mmproj, no_vision, cache_dir);
+
   for (int pf_len : prefill_only_lens) {
-    if (pf_len > 0 && max_ctx < pf_len + 64) max_ctx = pf_len + 64;
+    if (pf_len > 0 && max_ctx < pf_len + 64) {
+      max_ctx = pf_len + 64;
+      auto_ctx = false;
+    }
   }
 
   std::vector<LoadedPrompt> cases;
@@ -1251,6 +1799,7 @@ int cmd_run(int argc, char** argv) {
     cases.push_back(LoadedPrompt{"inline", prompt_text, ""});
   }
 
+  materialize_tp_devices(tp_world_req, parallel_pref, devices_list, "vx dense run");
   if (!devices_list.empty()) device = devices_list[0];
   vx::probe::Options po;
   po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
@@ -1308,6 +1857,8 @@ int cmd_run(int argc, char** argv) {
   bool use_dflash = false;
 
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
@@ -1315,6 +1866,8 @@ int cmd_run(int argc, char** argv) {
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
+      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
       if (d_bound.spec.n_vocab != model_spec.n_vocab) {
@@ -1334,22 +1887,47 @@ int cmd_run(int argc, char** argv) {
     if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
   }
 
+  auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
+
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
+  popts.paged_kv_pool_tokens = (force_paged_kv && paged_kv_tokens == 0) ? max_ctx : paged_kv_tokens;
   popts.spec_window_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
+  popts.parallel_pref = parallel_pref;
+  if (parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (devices_list.size() == 2 || devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(devices_list.size());
+  }
+  popts.tp_link_mode = tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((devices_list.size() == 2 || devices_list.size() == 4) &&
+       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
+  if (auto_ctx) {
+    const auto rec = axd::plan::recommend_auto_context_length(model_spec, hw, popts);
+    max_ctx = rec.recommended_context;
+    popts.max_context = max_ctx;
+    if (use_dflash && draft_mf) {
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1) + svd_head_vram_extra;
+      popts.drafter_vram_bytes = drafter_vram_reserve;
+    }
+    std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
+                max_ctx, hw.gpu_name.c_str(), rec.reason.c_str());
+  }
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
-                              ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   const int eff_spec_m = (drafter_arg == "none") ? 1 : (auto_wide_spec ? 32 : ((spec_m > 0) ? spec_m : 16));
   if (auto_wide_spec) {
     popts.spec_window_m = eff_spec_m;
@@ -1362,10 +1940,15 @@ int cmd_run(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
+  ecfg.paged_kv_pool_tokens = (force_paged_kv && paged_kv_tokens == 0) ? max_ctx : paged_kv_tokens;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
   if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
     std::error_code ec;
@@ -1387,10 +1970,17 @@ int cmd_run(int argc, char** argv) {
   }
   auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d",
               std::chrono::duration<double>(t_load1 - t_load0).count(),
               target_eng.stats().pf_pinned_layers, model_spec.n_layer,
               target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
+  if (target_eng.tp_world() > 1) {
+    std::printf(", tp=%d[%s]", target_eng.tp_world(), target_eng.tp_link_label().c_str());
+  }
+  if (const int ds = axd::spec::parse_decode_split_env(); ds > 0) {
+    std::printf(", decode_split=%d", ds);
+  }
+  std::printf(")\n");
 
   if (!prefill_only_lens.empty()) {
     std::vector<int32_t> warm(256, 101);
@@ -1416,22 +2006,14 @@ int cmd_run(int argc, char** argv) {
   }
 
   if (use_dflash && draft_mf) {
-    const auto td0 = std::chrono::steady_clock::now();
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, 1);
-    draft_mf.reset();
-    const auto td1 = std::chrono::steady_clock::now();
-    std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
-                dflash_eng->spec().name.c_str(),
-                dflash_eng->spec().n_layer,
-                dflash_eng->block_size(),
-                dflash_eng->max_slots(),
-                dflash_eng->spec().mask_token_id,
-                drafter_vram_reserve / 1048576.0,
-                std::chrono::duration<double>(td1 - td0).count());
+    dflash_eng = maybe_create_dflash_drafter(
+        "vx dense run", parallel_pref, draft_mf, target_eng, device, max_ctx, 1,
+        drafter_vram_reserve, use_dflash, nullptr, resolved_svd_head);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
         draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
+    decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
     draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
     draft_rw.reset();
@@ -1446,6 +2028,8 @@ int cmd_run(int argc, char** argv) {
     vcfg.device = device;
     vcfg.offload_mode = vision_mode;
     vcfg.explicit_vram_layers = vision_vram_layers;
+    vcfg.max_soft_tokens = vision_tokens;
+    vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
     vcfg.vram_margin_bytes = vram_margin_bytes;
     vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
@@ -1674,111 +2258,121 @@ int cmd_run(int argc, char** argv) {
   return 0;
 }
 
-axd::server::OpenAIServer* g_active_server = nullptr;
+std::atomic<axd::server::OpenAIServer*> g_active_server{nullptr};
+std::atomic<bool> g_chat_generating{false};
+std::atomic<bool> g_chat_cancel{false};
+std::atomic<bool> g_chat_exit{false};
 void handle_shutdown_signal(int) {
-  if (g_active_server) g_active_server->request_stop();
+  if (auto* s = g_active_server.load(std::memory_order_acquire)) s->request_stop();
+}
+void handle_chat_signal(int) {
+  if (g_chat_generating.load(std::memory_order_acquire)) {
+    g_chat_cancel.store(true, std::memory_order_release);
+  } else {
+    g_chat_exit.store(true, std::memory_order_release);
+  }
 }
 #if defined(_WIN32)
 BOOL WINAPI handle_win_ctrl(DWORD ctrl_type) {
-  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
-    if (g_active_server) g_active_server->request_stop();
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
+      ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    if (auto* s = g_active_server.load(std::memory_order_acquire)) s->request_stop();
+    return TRUE;
+  }
+  return FALSE;
+}
+BOOL WINAPI handle_chat_win_ctrl(DWORD ctrl_type) {
+  if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) {
+    if (g_chat_generating.load(std::memory_order_acquire)) {
+      g_chat_cancel.store(true, std::memory_order_release);
+    } else {
+      g_chat_exit.store(true, std::memory_order_release);
+    }
+    return TRUE;
+  }
+  if (ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+    g_chat_cancel.store(true, std::memory_order_release);
+    g_chat_exit.store(true, std::memory_order_release);
     return TRUE;
   }
   return FALSE;
 }
 #endif
 
-int cmd_serve(int argc, char** argv) {
-  std::string model_path;
-  std::string drafter_arg = "suffix";
-  std::string mmproj_path;
-  axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
-  int vision_vram_layers = -1;
-  axd::server::ServerConfig srv_cfg;
-  srv_cfg.host = "127.0.0.1";
-  srv_cfg.port = 8080;
-  srv_cfg.model_id.clear();
-  int port_int = 8080;
-  int max_ctx = 4096;
-  int max_slots = 1;
-  int paged_kv_tokens = 0;
-  int prefill_chunk = axd::engine::kPrefillChunkSize;
+bool read_chat_line_utf8(std::string& out) {
+  out.clear();
+#if defined(_WIN32)
+  HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD cmode = 0;
+  if (h_in != nullptr && h_in != INVALID_HANDLE_VALUE && GetConsoleMode(h_in, &cmode)) {
+    std::wstring wbuf;
+    wchar_t chunk[512];
+    while (true) {
+      DWORD nread = 0;
+      if (!ReadConsoleW(h_in, chunk, static_cast<DWORD>(std::size(chunk)), &nread, nullptr) || nread == 0) {
+        if (wbuf.empty()) return false;
+        break;
+      }
+      wbuf.append(chunk, nread);
+      if (wbuf.back() == L'\n') break;
+    }
+    while (!wbuf.empty() && (wbuf.back() == L'\r' || wbuf.back() == L'\n')) wbuf.pop_back();
+    if (!wbuf.empty()) {
+      const int need = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(wbuf.size()),
+                                           nullptr, 0, nullptr, nullptr);
+      if (need > 0) {
+        out.resize(static_cast<size_t>(need));
+        WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), static_cast<int>(wbuf.size()),
+                            out.data(), need, nullptr, nullptr);
+      }
+    }
+    return true;
+  }
+#endif
+  if (!std::getline(std::cin, out)) return false;
+  while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
+  return true;
+}
+
+struct DenseServeLoadParams {
   int device = 0;
   std::vector<int> devices_list;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
-  std::vector<std::string> lora_specs;
+  int max_ctx = 4096;
+  bool auto_ctx = true;
+  int max_slots = 1;
+  int paged_kv_tokens = 0;
+  bool force_paged_kv = false;
+  int dflash_slots = 0;
+  bool unlock_concurrency = false;
   int threads = 0;
-  int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
+  int spec_m = 0;
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
-  bool explicit_relax_prose = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
+  std::vector<std::string> lora_specs;
+  std::string draft_svd_head_arg;
+  std::string engram_adapter_path;
+  axd::vision::VisionOffloadMode vision_mode = axd::vision::VisionOffloadMode::Auto;
+  int vision_vram_layers = -1;
+  int vision_tokens = 0;
+};
 
-  for (int i = 2; i < argc; ++i) {
-    std::string_view a = argv[i];
-    auto next = [&]() -> std::string_view {
-      if (i + 1 >= argc) vx::fail("Missing value after {}", a);
-      return argv[++i];
-    };
-    if (a == "--model") model_path = std::string(next());
-    else if (a == "--drafter") drafter_arg = std::string(next());
-    else if (a == "--mmproj") mmproj_path = std::string(next());
-    else if (a == "--vision-mode") vision_mode = axd::vision::parse_vision_offload_mode(next());
-    else if (a == "--vision-vram-layers") vision_vram_layers = std::stoi(std::string(next()));
-    else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
-    else if (a == "--allow-remote-images") srv_cfg.allow_remote_images = true;
-    else if (a == "--host") srv_cfg.host = std::string(next());
-    else if (a == "--port") port_int = std::stoi(std::string(next()));
-    else if (a == "--model-id") srv_cfg.model_id = std::string(next());
-    else if (a == "--api-key") srv_cfg.api_key = std::string(next());
-    else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
-    else if (a == "--max-slots") max_slots = std::clamp(std::stoi(std::string(next())), 1, axd::engine::kMaxBatchSlots);
-    else if (a == "--paged-kv-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--prefill-chunk") prefill_chunk = std::clamp(std::stoi(std::string(next())), 32, axd::engine::kPrefillChunkSize);
-    else if (a == "--device") device = std::stoi(std::string(next()));
-    else if (a == "--devices") devices_list = parse_int_csv(next());
-    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
-    else if (a == "--lora") lora_specs.push_back(std::string(next()));
-    else if (a == "--threads") threads = std::stoi(std::string(next()));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
-    else if (a == "--relax") {
-      srv_cfg.default_relax_r = std::stof(std::string(next()));
-      if (!explicit_relax_prose && srv_cfg.default_relax_r <= 0.0f) srv_cfg.default_relax_r_prose = 0.0f;
-    } else if (a == "--relax-prose") {
-      srv_cfg.default_relax_r_prose = std::stof(std::string(next()));
-      explicit_relax_prose = true;
-    } else if (a == "--no-relax") {
-      srv_cfg.default_relax_r = 0.0f;
-      srv_cfg.default_relax_r_prose = 0.0f;
-    }
-    else if (a == "--geglu-skip") geglu_skip = std::stod(std::string(next()));
-    else if (a == "--dma-ratio") dma_ratio = std::stod(std::string(next()));
-    else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
-      vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
-    }
-    else if (a == "--kv-q8") { kv_q8 = true; kv_fp4 = false; }
-    else if (a == "--kv-f16") { kv_q8 = false; kv_fp4 = false; }
-    else if (a == "--kv-fp4") { kv_q8 = true; kv_fp4 = true; }
-    else if (a == "--kv-mode") apply_kv_mode_str(next(), kv_q8, kv_fp4);
-    else vx::fail("axd serve: unknown argument '{}'", a);
-  }
-  srv_cfg.prefill_chunk_size = prefill_chunk;
-  if (model_path.empty()) vx::fail("axd serve: --model <file.fitq|file.gguf> is required");
-  if (port_int < 1 || port_int > 65535) vx::fail("axd serve: --port {} out of range [1, 65535]", port_int);
-  if (max_ctx < 128) vx::fail("axd serve: --ctx must be >= 128");
-  if (spec_m < 0 || spec_m > 32) vx::fail("axd serve: --spec-m must be 0 (auto) or in [1, 32]");
-  if (device < 0) vx::fail("axd serve: --device must be >= 0");
-  srv_cfg.port = static_cast<uint16_t>(port_int);
-
-  if (!devices_list.empty()) device = devices_list[0];
-  vx::probe::Options po;
-  po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
-  auto pr = vx::probe::probe_host(po);
-  vx::probe::probe_gpus(pr, po);
-  const auto hw = axd::plan::envelope_from_probe(pr, device);
-
+std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
+    const std::string& model_path,
+    const std::string& drafter_arg,
+    const std::string& mmproj_path,
+    const std::string& explicit_model_id,
+    const std::string& quant_hint,
+    uint64_t file_size_bytes,
+    const vx::probe::Result& pr,
+    const axd::plan::HardwareEnvelope& hw,
+    const DenseServeLoadParams& lp) {
+  auto rt = std::make_unique<axd::server::LoadedModelRuntime>();
   const auto model_fs_path = vx::platform::utf8_path(model_path);
   const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
 
@@ -1791,7 +2385,7 @@ int cmd_serve(int argc, char** argv) {
     fitq1_weights = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(model_fs_path));
     model_spec = fitq1_weights->spec;
     if (fitq1_weights->tokenizer_json_path.empty()) {
-      vx::fail("axd serve: missing companion tokenizer.json for FITQ 1.0 model '{}'", model_path);
+      vx::fail("vx dense serve: missing companion tokenizer.json for FITQ 1.0 model '{}'", model_path);
     }
     vocab_cfg = axd::tok::load_vocab_from_hf_tokenizer_json(
         fitq1_weights->tokenizer_json_path, fitq1_weights->bos_id, fitq1_weights->eos_id, fitq1_weights->pad_id);
@@ -1801,28 +2395,31 @@ int cmd_serve(int argc, char** argv) {
     model_spec = gguf_bound->spec;
     vocab_cfg = axd::tok::load_vocab_from_gguf(*mf_holder);
   }
-  axd::tok::Tokenizer tok(std::move(vocab_cfg));
+  rt->tokenizer = std::make_unique<axd::tok::Tokenizer>(std::move(vocab_cfg));
 
-  if (srv_cfg.model_id.empty()) {
-    srv_cfg.model_id = is_fitq1_model ? model_spec.name : vx::platform::path_to_utf8(model_fs_path.stem());
+  std::string resolved_id = explicit_model_id;
+  if (resolved_id.empty()) {
+    resolved_id = is_fitq1_model ? model_spec.name : vx::platform::path_to_utf8(model_fs_path.stem());
   }
-  srv_cfg.max_context = max_ctx;
-  srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
+
+  int max_ctx = lp.max_ctx;
+  int eff_spec_w = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
 
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;
-  std::unique_ptr<axd::engine::HybridDenseEngine> draft_eng;
-  std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   bool use_dflash = false;
-
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   const bool use_companion = (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none");
   if (use_companion) {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(
         vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
-      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, max_slots);
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots);
+      resolved_svd_head = resolve_draft_svd_head_path(lp.draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     } else {
       const auto d_bound = axd::model::bind_dense_gguf(*draft_mf);
       if (d_bound.spec.n_vocab != model_spec.n_vocab) {
@@ -1836,32 +2433,71 @@ int cmd_serve(int argc, char** argv) {
   }
 
   uint64_t vision_vram_reserve = 0;
-  if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
+  if (!mmproj_path.empty()) {
     std::error_code ec;
     const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    if (lp.vision_mode == axd::vision::VisionOffloadMode::Vram) {
+      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    } else if (lp.vision_mode != axd::vision::VisionOffloadMode::Stream) {
+      vision_vram_reserve = (model_spec.family == axd::model::Family::MuseGlimmer)
+                                ? (384ull * 1024 * 1024)
+                                : (320ull * 1024 * 1024);
+      if (!ec && mm_sz > 0) {
+        vision_vram_reserve = std::min<uint64_t>(std::max<uint64_t>(vision_vram_reserve, mm_sz + (128ull << 20)), 512ull << 20);
+      }
+    }
   }
 
+  auto engram_adapter = load_cli_engram_adapter(lp.engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
+
+  const int eff_paged_kv_tokens =
+      (lp.force_paged_kv && lp.paged_kv_tokens == 0)
+          ? std::max(1, max_ctx * std::max(1, lp.max_slots))
+          : lp.paged_kv_tokens;
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
-  popts.max_slots = max_slots;
-  popts.paged_kv_pool_tokens = paged_kv_tokens;
-  popts.spec_window_m = srv_cfg.default_spec_window;
-  popts.kv_fp8_or_q8 = kv_q8;
-  popts.kv_fp4 = kv_fp4;
-  popts.devices = devices_list;
-  popts.gpu_share = gpu_share;
+  popts.max_slots = lp.max_slots;
+  popts.paged_kv_pool_tokens = eff_paged_kv_tokens;
+  popts.spec_window_m = eff_spec_w;
+  popts.kv_fp8_or_q8 = lp.kv_q8;
+  popts.kv_fp4 = lp.kv_fp4;
+  popts.devices = lp.devices_list;
+  popts.parallel_pref = lp.parallel_pref;
+  if (lp.parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (lp.devices_list.size() == 2 || lp.devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(lp.devices_list.size());
+  }
+  popts.tp_link_mode = lp.tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((lp.devices_list.size() == 2 || lp.devices_list.size() == 4) &&
+       lp.parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
+  popts.gpu_share = lp.gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
-  popts.wddm_margin_bytes = vram_margin_bytes;
-  popts.cpu_geglu_skip_ratio = geglu_skip;
-  popts.dma_share_override = dma_ratio;
+  popts.wddm_margin_bytes = lp.vram_margin_bytes;
+  popts.cpu_geglu_skip_ratio = lp.geglu_skip;
+  popts.dma_share_override = lp.dma_ratio;
+
+  if (lp.auto_ctx) {
+    const auto rec = axd::plan::recommend_auto_context_length(model_spec, hw, popts);
+    max_ctx = rec.recommended_context;
+    popts.max_context = max_ctx;
+    if (use_dflash && draft_mf) {
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, lp.max_slots) + svd_head_vram_extra;
+      popts.drafter_vram_bytes = drafter_vram_reserve;
+    }
+    std::printf("[CTX] Auto-selected --ctx %d for '%s' on %s (%s)\n",
+                max_ctx, resolved_id.c_str(), hw.gpu_name.c_str(), rec.reason.c_str());
+  }
+
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
-  const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
-                              ((splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  const bool auto_wide_spec = (drafter_arg != "none") && (lp.spec_m <= 0) &&
+                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
   if (auto_wide_spec) {
-    srv_cfg.default_spec_window = 32;
+    eff_spec_w = 32;
     popts.spec_window_m = 32;
     splan = axd::plan::build_split_plan(model_spec, hw, popts);
   }
@@ -1870,84 +2506,521 @@ int cmd_serve(int argc, char** argv) {
 
   const auto t_load0 = std::chrono::steady_clock::now();
   axd::engine::EngineConfig ecfg;
-  ecfg.device = device;
-  ecfg.devices = devices_list;
+  ecfg.device = lp.device;
+  ecfg.devices = lp.devices_list;
+  ecfg.parallel_pref = lp.parallel_pref;
+  ecfg.tp_link_mode = lp.tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
-  ecfg.max_slots = max_slots;
-  ecfg.paged_kv_pool_tokens = paged_kv_tokens;
-  ecfg.kv_fp4 = kv_fp4;
-  ecfg.cpu_threads = threads;
-  ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.max_slots = lp.max_slots;
+  ecfg.paged_kv_pool_tokens = (lp.force_paged_kv && lp.paged_kv_tokens == 0)
+                                  ? std::max(1, max_ctx * std::max(1, lp.max_slots))
+                                  : lp.paged_kv_tokens;
+  ecfg.kv_fp4 = lp.kv_fp4;
+  ecfg.cpu_threads = lp.threads;
+  ecfg.lora_adapters = load_lora_specs(lp.lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve + vision_vram_reserve;
-  if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
-    std::error_code ec;
-    const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
-  }
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
     ecfg.exact_fp32_fitq = true;
   }
-  std::unique_ptr<axd::engine::HybridDenseEngine> target_eng_ptr;
   if (is_fitq1_model) {
-    target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
+    rt->target = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
     fitq1_weights.reset();
   } else {
     const auto raw_w = axd::ref::load_raw_weights_from_gguf(*mf_holder, *gguf_bound);
-    target_eng_ptr = std::make_unique<axd::engine::HybridDenseEngine>(raw_w, splan, ecfg);
+    rt->target = std::make_unique<axd::engine::HybridDenseEngine>(raw_w, splan, ecfg);
     gguf_bound.reset();
     mf_holder.reset();
   }
-  auto& target_eng = *target_eng_ptr;
   const auto t_load1 = std::chrono::steady_clock::now();
-  std::printf("[ENGINE] Ready in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d)\n",
+  std::printf("[ENGINE] Ready '%s' in %.2f s (pf_pinned=%d/%d, i8_unpacked=%d/%d",
+              resolved_id.c_str(),
               std::chrono::duration<double>(t_load1 - t_load0).count(),
-              target_eng.stats().pf_pinned_layers, model_spec.n_layer,
-              target_eng.stats().unpacked_i8_layers, model_spec.n_layer);
+              rt->target->stats().pf_pinned_layers, model_spec.n_layer,
+              rt->target->stats().unpacked_i8_layers, model_spec.n_layer);
+  if (rt->target->tp_world() > 1) {
+    std::printf(", tp=%d[%s]", rt->target->tp_world(), rt->target->tp_link_label().c_str());
+  }
+  if (const int ds = axd::spec::parse_decode_split_env(); ds > 0) {
+    std::printf(", decode_split=%d", ds);
+  }
+  std::printf(")\n");
 
-  if (use_dflash && draft_mf) {
-    const auto td0 = std::chrono::steady_clock::now();
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, target_eng, device, max_ctx, max_slots);
-    draft_mf.reset();
-    const auto td1 = std::chrono::steady_clock::now();
-    std::printf("[DFLASH] Ready '%s' (%dL, B=%d, slots=%d, mask=%d, reserve=%.1f MiB) in %.2f s\n",
-                dflash_eng->spec().name.c_str(),
-                dflash_eng->spec().n_layer,
-                dflash_eng->block_size(),
-                dflash_eng->max_slots(),
-                dflash_eng->spec().mask_token_id,
-                drafter_vram_reserve / 1048576.0,
-                std::chrono::duration<double>(td1 - td0).count());
+  if (use_dflash && draft_mf && lp.dflash_slots >= 0) {
+    const int eff_df_slots = (lp.dflash_slots > 0) ? std::min(lp.dflash_slots, lp.max_slots) : lp.max_slots;
+    rt->dflash_drafter = maybe_create_dflash_drafter(
+        "vx dense serve", lp.parallel_pref, draft_mf, *rt->target, lp.device, max_ctx, eff_df_slots,
+        drafter_vram_reserve, use_dflash, &eff_spec_w, resolved_svd_head);
   } else if (use_companion && draft_rw) {
     const auto dplan = build_companion_drafter_plan(
-        draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
+        draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
+    decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
-    draft_eng = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
+    rt->companion_drafter = std::make_unique<axd::engine::HybridDenseEngine>(*draft_rw, dplan, decfg);
     draft_rw.reset();
     draft_mf.reset();
   }
 
-  std::unique_ptr<axd::vision::VisionEncoder> vision_eng;
   if (!mmproj_path.empty()) {
     const auto tv0 = std::chrono::steady_clock::now();
     auto vmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(mmproj_path));
     axd::vision::VisionEncoderConfig vcfg;
-    vcfg.device = device;
-    vcfg.offload_mode = vision_mode;
-    vcfg.explicit_vram_layers = vision_vram_layers;
-    vcfg.vram_margin_bytes = vram_margin_bytes;
-    vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
-    if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
+    vcfg.device = lp.device;
+    vcfg.offload_mode = lp.vision_mode;
+    vcfg.explicit_vram_layers = lp.vision_vram_layers;
+    vcfg.max_soft_tokens = lp.vision_tokens;
+    vcfg.max_soft_tokens_cap = rt->target->stats().max_batch;
+    vcfg.vram_margin_bytes = lp.vram_margin_bytes;
+    rt->vision_encoder = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
+    if (rt->vision_encoder->spec().text_hidden_size != rt->target->spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
-               vision_eng->spec().text_hidden_size, target_eng.spec().n_embd);
+               rt->vision_encoder->spec().text_hidden_size, rt->target->spec().n_embd);
     }
     const auto tv1 = std::chrono::steady_clock::now();
-    std::printf("%s (%.2f s)\n", vision_eng->format_summary().c_str(),
+    std::printf("%s (%.2f s)\n", rt->vision_encoder->format_summary().c_str(),
                 std::chrono::duration<double>(tv1 - tv0).count());
   }
 
-  axd::server::OpenAIServer server(target_eng, draft_eng.get(), dflash_eng.get(), tok, srv_cfg, vision_eng.get());
-  g_active_server = &server;
+  rt->model_id = resolved_id;
+  rt->model_path = model_path;
+  rt->quant_tag = quant_hint.empty() ? std::string(vx::ggml_type_name(model_spec.ffn_type)) : quant_hint;
+  rt->family = axd::model::family_name(model_spec.family);
+  rt->size_bytes = file_size_bytes > 0 ? file_size_bytes : model_spec.total_model_bytes();
+  rt->vram_bytes = splan.total_vram_used_bytes;
+  rt->max_context = max_ctx;
+  rt->default_spec_window = eff_spec_w;
+  rt->sync_raw_ptrs();
+  return rt;
+}
+
+int cmd_serve(int argc, char** argv) {
+  std::string config_path;
+  if (const char* ec = getenv_vx_axd_vxd("VX_CONFIG", "AXD_CONFIG", "VXD_CONFIG")) config_path = ec;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf(
+          "Usage: vx dense serve [<model.fitq|model.gguf|dir|hf:org/repo[:quant]>] [options]\n"
+          "  Model & Router Mode:\n"
+          "    --model <path|dir|hf:...>    Primary model GGUF/FITQ, directory bundle, or HuggingFace repo\n"
+          "    --alias / --model-id <name>  Public API model identifier\n"
+          "    --drafter <path|suffix|none> Speculative drafter (auto-discovered unless --no-drafter)\n"
+          "    --draft-svd-head <bin|off>   Optional SVD low-rank shortlist head for DFlash drafter\n"
+          "    --no-drafter                 Disable drafter auto-discovery & speculative decoding\n"
+          "    --mmproj <vision.gguf>       Vision projector (auto-discovered unless --no-vision)\n"
+          "    --no-vision                  Disable vision encoder\n"
+          "    --lora <adapter.gguf[:scale]> Runtime LoRA adapter(s)\n"
+          "    --engram-adapter <file.vxeg> Post-hoc Conditional Memory Engram Adapter\n"
+          "    --models-dir <dir>           Router Mode: discover & hot-swap models on demand (repeatable)\n"
+          "    --models-max <N>             Max resident models in Router Mode (default: 1)\n"
+          "    --config <file.toml|.json>   Load defaults from config file (CLI flags override)\n"
+          "    --cache-dir <dir>            Override local model cache directory\n"
+          "  Server & Security:\n"
+          "    --host <addr>                Listen address (default: 127.0.0.1)\n"
+          "    --port <port>                Listen port (default: 8080)\n"
+          "    --api-key <key>              Require Bearer or x-api-key auth\n"
+          "    --cors-origin <origin>       Access-Control-Allow-Origin header (default: *, 'none' disables; alias: --cors-allow-origin)\n"
+          "    --reasoning-replay <mode>    Historical thinking replay policy: auto | all | last-turn | none (default: auto)\n"
+          "    --allow-local-images         Permit local filesystem image URLs\n"
+          "    --allow-remote-images        Permit remote HTTP(S) image fetches\n"
+          "  Engine & Multi-GPU:\n"
+          "    --ctx <auto|N>               Context length (default: auto up to 32768)\n"
+          "    --max-slots <N>              Concurrent continuous-batching slots (default: 1)\n"
+          "    --paged-kv-tokens <N>        Paged KV pool token budget\n"
+          "    --prefill-chunk <N>          Chunked prefill size\n"
+          "    --kv-q8|--kv-f16|--kv-fp4|--kv-mode <auto|fp16|int8|fp4>\n"
+          "    --device 0 | --devices 0,1 [--tensor-split|--gpu-share auto|70:30]\n"
+          "  Protocols served simultaneously: OpenAI (/v1/chat/completions, /v1/responses, /v1/completions,\n"
+          "    /v1/embeddings), Anthropic (/v1/messages, /v1/messages/count_tokens), Ollama (/api/chat,\n"
+          "    /api/generate, /api/tags, /api/show, /api/ps, /api/version), Router (/v1/models/load|unload),\n"
+          "    Ops (/health 503->200, /props, /slots, /metrics), and KO/EN WebUI (/, /ui).\n");
+      return 0;
+    }
+    if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+  }
+
+  std::string model_path;
+  std::string drafter_arg = "suffix";
+  bool explicit_drafter = false;
+  bool no_drafter = false;
+  std::string mmproj_path;
+  bool explicit_mmproj = false;
+  bool no_vision = false;
+  std::filesystem::path cache_dir;
+  std::vector<std::filesystem::path> models_dirs;
+
+  axd::server::ServerConfig srv_cfg;
+  srv_cfg.host = "127.0.0.1";
+  srv_cfg.port = 8080;
+  srv_cfg.model_id.clear();
+  srv_cfg.cors_origin = "*";
+  int port_int = 8080;
+  int prefill_chunk = axd::engine::kPrefillChunkSize;
+  int tp_world_req = 0;
+  DenseServeLoadParams lp;
+  lp.max_ctx = 4096;
+  lp.auto_ctx = true;
+  bool explicit_relax_prose = false;
+  bool explicit_alias = false;
+  bool cli_positional_model_seen = false;
+
+  // 1. Optional TOML/JSON config file (lowest priority: CLI > env > config)
+  if (!config_path.empty()) {
+    std::map<std::string, std::string> kv;
+    std::string cfg_err;
+    if (!axd::cli::load_config_file(vx::platform::utf8_path(config_path), kv, cfg_err)) {
+      vx::fail("vx dense serve: {}", cfg_err);
+    }
+    auto get_k = [&](const char* k) -> std::string {
+      auto it = kv.find(k);
+      return (it != kv.end()) ? it->second : std::string();
+    };
+    if (auto v = get_k("model"); !v.empty()) model_path = v;
+    if (auto v = get_k("drafter"); !v.empty()) { drafter_arg = v; explicit_drafter = true; no_drafter = (v == "none"); }
+    if (auto v = get_k("no-drafter"); v == "true" || v == "1") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    if (auto v = get_k("mmproj"); !v.empty()) { mmproj_path = v; explicit_mmproj = true; no_vision = false; }
+    if (auto v = get_k("no-vision"); v == "true" || v == "1") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
+    if (auto v = get_k("host"); !v.empty()) srv_cfg.host = v;
+    if (auto v = get_k("port"); !v.empty()) port_int = axd::cli::parse_strict_int_flag(v, "config:port");
+    if (auto v = get_k("alias"); !v.empty()) { srv_cfg.model_id = v; explicit_alias = true; }
+    if (auto v = get_k("model-id"); !v.empty()) { srv_cfg.model_id = v; explicit_alias = true; }
+    if (auto v = get_k("api-key"); !v.empty()) srv_cfg.api_key = v;
+    if (auto v = get_k("cors-origin"); !v.empty()) srv_cfg.cors_origin = v;
+    if (auto v = get_k("cors-allow-origin"); !v.empty()) srv_cfg.cors_origin = v;
+    if (auto v = get_k("reasoning-replay"); !v.empty()) srv_cfg.reasoning_replay = v;
+    if (auto v = get_k("ctx"); !v.empty()) {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(v, lp.max_ctx, lp.auto_ctx, err)) vx::fail("config:ctx: {}", err);
+    }
+    if (auto v = get_k("max-slots"); !v.empty()) {
+      lp.max_slots = std::clamp(axd::cli::parse_strict_int_flag(v, "config:max-slots"), 1, axd::engine::kMaxBatchSlots);
+    }
+    if (auto v = get_k("kv-mode"); !v.empty()) apply_kv_mode_str(v, lp.kv_q8, lp.kv_fp4);
+    if (auto v = get_k("device"); !v.empty()) { lp.device = axd::cli::parse_strict_int_flag(v, "config:device"); lp.devices_list.clear(); }
+    if (auto v = get_k("devices"); !v.empty()) lp.devices_list = parse_int_csv(v);
+    if (auto v = get_k("gpu-share"); !v.empty()) lp.gpu_share = parse_double_csv(v);
+    if (auto v = get_k("tensor-split"); !v.empty()) lp.gpu_share = parse_double_csv(v);
+    if (auto v = get_k("models-dir"); !v.empty()) models_dirs.push_back(vx::platform::utf8_path(v));
+  }
+
+  // 2. Environment variables (override config; CLI flags override env)
+  if (const char* v = getenv_vx_axd_vxd("VX_MODEL", "AXD_MODEL", "VXD_MODEL")) model_path = v;
+  if (const char* v = getenv_vx_axd_vxd("VX_HOST", "AXD_HOST", "VXD_HOST")) srv_cfg.host = v;
+  if (const char* v = getenv_vx_axd_vxd("VX_PORT", "AXD_PORT", "VXD_PORT")) port_int = axd::cli::parse_strict_int_flag(v, "VX_PORT");
+  if (const char* v = getenv_vx_axd_vxd("VX_API_KEY", "AXD_API_KEY", "VXD_API_KEY")) srv_cfg.api_key = v;
+  if (const char* v = getenv_vx_axd_vxd("VX_CORS_ORIGIN", "AXD_CORS_ORIGIN", "VXD_CORS_ORIGIN")) srv_cfg.cors_origin = v;
+  if (const char* v = getenv_vx_axd_vxd("VX_CTX", "AXD_CTX", "VXD_CTX")) {
+    std::string err;
+    if (!axd::cli::parse_ctx_flag(v, lp.max_ctx, lp.auto_ctx, err)) vx::fail("VX_CTX: {}", err);
+  }
+  if (const char* v = getenv_vx_axd_vxd("VX_MODELS_DIR", "AXD_MODELS_DIR", "VXD_MODELS_DIR")) {
+    models_dirs.push_back(vx::platform::utf8_path(v));
+  }
+
+  // 3. CLI arguments (highest priority)
+  for (int i = 2; i < argc; ++i) {
+    std::string_view a = argv[i];
+    auto next = [&]() -> std::string_view {
+      if (i + 1 >= argc) vx::fail("Missing value after {}", a);
+      return argv[++i];
+    };
+    if (a == "--config") { (void)next(); }
+    else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
+    else if (a == "--model") model_path = std::string(next());
+    else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
+    else if (a == "--draft-svd-head") lp.draft_svd_head_arg = std::string(next());
+    else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    else if (a == "--mmproj") { mmproj_path = std::string(next()); explicit_mmproj = true; no_vision = mmproj_path.empty(); }
+    else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
+    else if (a == "--models-dir") models_dirs.push_back(vx::platform::utf8_path(std::string(next())));
+    else if (a == "--models-max") {
+      const int mm = axd::cli::parse_strict_int_flag(next(), "--models-max");
+      if (mm != 1) {
+        vx::fail("vx dense serve: --models-max {} is unsupported (Router Mode currently supports 1 resident GPU model at a time with automatic VRAM drain/hot-swap)", mm);
+      }
+      srv_cfg.models_max = 1;
+    }
+    else if (a == "--vision-mode") lp.vision_mode = axd::vision::parse_vision_offload_mode(next());
+    else if (a == "--vision-vram-layers") lp.vision_vram_layers = axd::cli::parse_strict_int_flag(next(), "--vision-vram-layers");
+    else if (a == "--vision-tokens" || a == "--max-soft-tokens") lp.vision_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), "--vision-tokens"));
+    else if (a == "--allow-local-images") srv_cfg.allow_local_images = true;
+    else if (a == "--allow-remote-images") srv_cfg.allow_remote_images = true;
+    else if (a == "--host") srv_cfg.host = std::string(next());
+    else if (a == "--port") port_int = axd::cli::parse_strict_int_flag(next(), "--port");
+    else if (a == "--model-id" || a == "--alias") { srv_cfg.model_id = std::string(next()); explicit_alias = true; }
+    else if (a == "--api-key") srv_cfg.api_key = std::string(next());
+    else if (a == "--cors-origin" || a == "--cors-allow-origin") srv_cfg.cors_origin = std::string(next());
+    else if (a == "--reasoning-replay") srv_cfg.reasoning_replay = std::string(next());
+    else if (a == "--ctx") {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(next(), lp.max_ctx, lp.auto_ctx, err)) vx::fail("vx dense serve: {}", err);
+    }
+    else if (a == "--max-slots") lp.max_slots = std::clamp(axd::cli::parse_strict_int_flag(next(), "--max-slots"), 1, axd::engine::kMaxBatchSlots);
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") lp.unlock_concurrency = true;
+    else if (a == "--paged-kv") lp.force_paged_kv = true;
+    else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") {
+      lp.paged_kv_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
+    }
+    else if (a == "--prefill-chunk" || a == "--chunked-prefill") {
+      prefill_chunk = std::clamp(axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()), 32, axd::engine::kPrefillChunkSize);
+    }
+    else if (a == "--dflash-slots") {
+      lp.dflash_slots = parse_dflash_slots_arg(next(), "--dflash-slots");
+      if (lp.dflash_slots < 0) { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    }
+    else if (a == "--device") { lp.device = axd::cli::parse_strict_int_flag(next(), "--device"); lp.devices_list.clear(); }
+    else if (a == "--devices") lp.devices_list = parse_int_csv(next());
+    else if (a == "--parallel") lp.parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--pp") lp.parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, lp.parallel_pref);
+    else if (a == "--tp-link") lp.tp_link_mode = axd::plan::parse_tp_link_mode(next());
+    else if (a == "--gpu-share" || a == "--tensor-split") lp.gpu_share = parse_double_csv(next());
+    else if (a == "--lora") lp.lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") lp.engram_adapter_path = std::string(next());
+    else if (a == "--threads") lp.threads = axd::cli::parse_strict_int_flag(next(), "--threads");
+    else if (a == "--spec-m") lp.spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
+    else if (a == "--relax") {
+      srv_cfg.default_relax_r = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax"));
+      if (!explicit_relax_prose && srv_cfg.default_relax_r <= 0.0f) srv_cfg.default_relax_r_prose = 0.0f;
+    } else if (a == "--relax-prose") {
+      srv_cfg.default_relax_r_prose = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--relax-prose"));
+      explicit_relax_prose = true;
+    } else if (a == "--no-relax") {
+      srv_cfg.default_relax_r = 0.0f;
+      srv_cfg.default_relax_r_prose = 0.0f;
+    }
+    else if (a == "--geglu-skip") lp.geglu_skip = axd::cli::parse_strict_double_flag(next(), "--geglu-skip");
+    else if (a == "--dma-ratio") lp.dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
+    else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
+      lp.vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+    }
+    else if (a == "--kv-q8") { lp.kv_q8 = true; lp.kv_fp4 = false; }
+    else if (a == "--kv-f16") { lp.kv_q8 = false; lp.kv_fp4 = false; }
+    else if (a == "--kv-fp4" || a == "--kv-q4" || a == "--kv-nvfp4" || a == "--kv-nvfp4-raw") {
+      lp.kv_q8 = true; lp.kv_fp4 = true;
+    }
+    else if (a == "--kv-mode") apply_kv_mode_str(next(), lp.kv_q8, lp.kv_fp4);
+    else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
+    else {
+      static const std::vector<std::string> kServeFlags = {
+          "--model", "--alias", "--model-id", "--drafter", "--draft-svd-head", "--no-drafter", "--mmproj", "--no-vision",
+          "--models-dir", "--models-max", "--config", "--cache-dir", "--vision-mode", "--vision-vram-layers",
+          "--vision-tokens", "--max-soft-tokens",
+          "--allow-local-images", "--allow-remote-images", "--host", "--port", "--api-key", "--cors-origin",
+          "--cors-allow-origin", "--reasoning-replay",
+          "--ctx", "--max-slots", "--unlock-concurrency", "--max-slots-unlock", "--paged-kv",
+          "--paged-kv-tokens", "--kv-pool-tokens", "--prefill-chunk", "--chunked-prefill", "--dflash-slots",
+          "--device", "--devices", "--parallel", "--pp", "--tp", "--tp-link",
+          "--gpu-share", "--tensor-split", "--lora", "--engram-adapter", "--threads", "--spec-m", "--relax", "--relax-prose",
+          "--no-relax", "--geglu-skip", "--dma-ratio", "--vram-margin-mb", "--wddm-margin-mib",
+          "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw", "--kv-mode", "--help"};
+      fail_unknown_flag("vx dense serve", a, kServeFlags);
+    }
+  }
+  srv_cfg.prefill_chunk_size = prefill_chunk;
+  if (port_int < 1 || port_int > 65535) vx::fail("vx dense serve: --port {} out of range [1, 65535]", port_int);
+  if (!lp.auto_ctx && lp.max_ctx < 128) vx::fail("vx dense serve: --ctx must be >= 128");
+  if (lp.spec_m < 0 || lp.spec_m > 32) vx::fail("vx dense serve: --spec-m must be 0 (auto) or in [1, 32]");
+  if (lp.device < 0) vx::fail("vx dense serve: --device must be >= 0");
+  if (srv_cfg.reasoning_replay != "auto" && srv_cfg.reasoning_replay != "all" &&
+      srv_cfg.reasoning_replay != "last-turn" && srv_cfg.reasoning_replay != "none") {
+    vx::fail("vx dense serve: --reasoning-replay '{}' must be auto, all, last-turn, or none", srv_cfg.reasoning_replay);
+  }
+  srv_cfg.port = static_cast<uint16_t>(port_int);
+  srv_cfg.max_context = lp.max_ctx;
+  srv_cfg.default_spec_window = (drafter_arg == "none") ? 1 : ((lp.spec_m > 0) ? lp.spec_m : 16);
+
+  // Auto-enter Router Mode if zero model args given and local cache has downloaded models
+  if (model_path.empty() && models_dirs.empty()) {
+    const auto cached = axd::cli::list_cached_bundles(cache_dir);
+    if (!cached.empty()) {
+      models_dirs.push_back(axd::cli::resolve_cache_dir(cache_dir));
+    }
+  }
+  if (model_path.empty() && models_dirs.empty()) {
+    vx::fail("vx dense serve: specify a model path, directory, hf:org/repo, or --models-dir <dir> (or run `vx dense pull hf:org/repo`)");
+  }
+
+  materialize_tp_devices(tp_world_req, lp.parallel_pref, lp.devices_list, "vx dense serve");
+  if (!lp.devices_list.empty()) lp.device = lp.devices_list[0];
+  vx::probe::Options po;
+  po.devices = lp.devices_list.empty() ? std::vector<int>{lp.device} : lp.devices_list;
+  auto pr = vx::probe::probe_host(po);
+  vx::probe::probe_gpus(pr, po);
+  const auto hw = axd::plan::envelope_from_probe(pr, lp.device);
+
+  // Discover Router Mode catalog (if --models-dir active)
+  std::vector<axd::cli::DiscoveredBundle> router_bundles;
+  if (!models_dirs.empty()) {
+    for (const auto& d : models_dirs) {
+      auto found = axd::cli::scan_models_dir(d, no_drafter, no_vision);
+      router_bundles.insert(router_bundles.end(), found.begin(), found.end());
+    }
+    if (router_bundles.empty() && model_path.empty()) {
+      vx::fail("vx dense serve: no runnable .gguf or .fitq bundles found in --models-dir");
+    }
+    srv_cfg.router_mode = true;
+  }
+
+  auto canon_model_key = [](const std::filesystem::path& p) -> std::string {
+    std::error_code cec;
+    const auto cp = std::filesystem::canonical(p, cec);
+    if (!cec && !cp.empty()) return vx::platform::path_to_utf8(cp);
+    const auto wp = std::filesystem::weakly_canonical(p, cec);
+    return vx::platform::path_to_utf8(cec ? p : wp);
+  };
+
+  axd::cli::DiscoveredBundle primary_bundle;
+  if (!model_path.empty()) {
+    primary_bundle = resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
+                                             mmproj_path, explicit_mmproj, no_vision, cache_dir);
+    // AXD P1-7: In Router Mode, match positional/default model against catalog by canonical path FIRST
+    // so `serve models/b/m.gguf --models-dir models` reuses catalog ID `b/m` instead of shadowing `m`!
+    if (srv_cfg.router_mode && !explicit_alias) {
+      const std::string pkey = canon_model_key(vx::platform::utf8_path(model_path));
+      for (const auto& rb : router_bundles) {
+        if (canon_model_key(rb.model_path) == pkey) {
+          srv_cfg.model_id = rb.model_id;
+          break;
+        }
+      }
+    }
+    if (srv_cfg.model_id.empty()) srv_cfg.model_id = primary_bundle.model_id;
+    primary_bundle.model_id = srv_cfg.model_id;
+  } else if (!router_bundles.empty() && srv_cfg.model_id.empty()) {
+    srv_cfg.model_id = router_bundles[0].model_id;
+  }
+
+  axd::server::OpenAIServer server(srv_cfg);
+
+  struct RouterEntry {
+    axd::cli::DiscoveredBundle b;
+    std::string drafter_arg;
+    std::string mmproj_path;
+  };
+  std::unordered_map<std::string, RouterEntry> bundle_map;
+  if (srv_cfg.router_mode) {
+    std::vector<axd::server::ModelCatalogInfo> cat;
+    for (const auto& rb : router_bundles) {
+      if (bundle_map.find(rb.model_id) != bundle_map.end()) continue;
+      RouterEntry re;
+      re.b = rb;
+      re.drafter_arg = no_drafter ? std::string("none")
+                                  : (rb.drafter_path.empty() ? std::string("suffix")
+                                                             : vx::platform::path_to_utf8(rb.drafter_path));
+      re.mmproj_path = no_vision ? std::string() : vx::platform::path_to_utf8(rb.vision_path);
+      bundle_map[rb.model_id] = re;
+      axd::server::ModelCatalogInfo mi;
+      mi.id = rb.model_id;
+      mi.path = vx::platform::path_to_utf8(rb.model_path);
+      mi.drafter_path = (re.drafter_arg != "suffix" && re.drafter_arg != "none") ? re.drafter_arg : std::string();
+      mi.vision_path = re.mmproj_path;
+      mi.size_bytes = rb.total_bytes;
+      mi.quantization = rb.quant_tag;
+      mi.context_length = lp.max_ctx;
+      mi.loaded = false;
+      cat.push_back(std::move(mi));
+    }
+    if (!model_path.empty()) {
+      const std::string pkey = canon_model_key(vx::platform::utf8_path(model_path));
+      auto existing_it = bundle_map.find(primary_bundle.model_id);
+      if (existing_it != bundle_map.end() &&
+          canon_model_key(existing_it->second.b.model_path) != pkey) {
+        vx::fail("vx dense serve: model ID '{}' for '{}' collides with catalog entry pointing to '{}'; "
+                 "specify a distinct --alias",
+                 primary_bundle.model_id, model_path,
+                 vx::platform::path_to_utf8(existing_it->second.b.model_path));
+      }
+      RouterEntry pre;
+      pre.b = primary_bundle;
+      pre.b.model_path = vx::platform::utf8_path(model_path);
+      pre.drafter_arg = drafter_arg;
+      pre.mmproj_path = mmproj_path;
+      const bool existed = (existing_it != bundle_map.end());
+      bundle_map[primary_bundle.model_id] = pre;
+      axd::server::ModelCatalogInfo mi;
+      mi.id = primary_bundle.model_id;
+      mi.path = model_path;
+      mi.drafter_path = (drafter_arg != "suffix" && drafter_arg != "none") ? drafter_arg : std::string();
+      mi.vision_path = mmproj_path;
+      mi.size_bytes = primary_bundle.total_bytes;
+      mi.quantization = primary_bundle.quant_tag;
+      mi.context_length = lp.max_ctx;
+      mi.loaded = false;
+      if (existed) {
+        for (auto& existing_mi : cat) {
+          if (existing_mi.id == primary_bundle.model_id) {
+            existing_mi = mi;
+            break;
+          }
+        }
+      } else {
+        cat.insert(cat.begin(), std::move(mi));
+      }
+    }
+    server.set_model_catalog(std::move(cat));
+    server.set_model_loader([&bundle_map, &pr, &hw, &lp](
+                                const std::string& req_id, std::string& err_out)
+                                -> std::unique_ptr<axd::server::LoadedModelRuntime> {
+      try {
+        auto it = bundle_map.find(req_id);
+        if (it == bundle_map.end()) {
+          err_out = "Router Mode: unknown model '" + req_id + "'";
+          return nullptr;
+        }
+        const auto& re = it->second;
+        const std::string m_path = vx::platform::path_to_utf8(re.b.model_path);
+        std::printf("[ROUTER] Loading dense model '%s' on demand...\n", req_id.c_str());
+        return load_dense_server_runtime(m_path, re.drafter_arg, re.mmproj_path, re.b.model_id,
+                                         re.b.quant_tag, re.b.total_bytes, pr, hw, lp);
+      } catch (const std::exception& e) {
+        err_out = e.what();
+        return nullptr;
+      }
+    });
+  } else if (!model_path.empty()) {
+    // P1-6: Register single-model catalog & reload callback so POST /v1/models/unload + /v1/models/load
+    // works cleanly instead of permanently bricking a single-model server!
+    axd::server::ModelCatalogInfo mi;
+    mi.id = srv_cfg.model_id;
+    mi.path = model_path;
+    mi.drafter_path = (drafter_arg != "suffix" && drafter_arg != "none") ? drafter_arg : std::string();
+    mi.vision_path = mmproj_path;
+    mi.size_bytes = primary_bundle.total_bytes;
+    mi.quantization = primary_bundle.quant_tag;
+    mi.context_length = lp.max_ctx;
+    mi.loaded = false;
+    server.set_model_catalog({std::move(mi)});
+    const std::string configured_id = srv_cfg.model_id;
+    server.set_model_loader([configured_id, model_path, drafter_arg, mmproj_path, primary_bundle, &pr, &hw, &lp](
+                                const std::string& req_id, std::string& err_out)
+                                -> std::unique_ptr<axd::server::LoadedModelRuntime> {
+      try {
+        if (req_id != configured_id) {
+          err_out = "Unknown model '" + req_id + "' (configured model is '" + configured_id + "')";
+          return nullptr;
+        }
+        std::printf("[SERVE] Reloading dense model '%s'...\n", configured_id.c_str());
+        return load_dense_server_runtime(model_path, drafter_arg, mmproj_path, configured_id,
+                                         primary_bundle.quant_tag, primary_bundle.total_bytes, pr, hw, lp);
+      } catch (const std::exception& e) {
+        err_out = e.what();
+        return nullptr;
+      }
+    });
+  }
+
+  // Bind HTTP socket EARLY so `/health` immediately answers `503 {"status":"loading"}` while weights load!
+  if (!model_path.empty()) {
+    server.set_loading_state(true, srv_cfg.model_id);
+  }
+  if (!server.bind_listening_socket()) {
+    vx::fail("vx dense serve: failed to bind {}:{}", srv_cfg.host, srv_cfg.port);
+  }
+
+  g_active_server.store(&server, std::memory_order_release);
   std::signal(SIGINT, handle_shutdown_signal);
 #if defined(SIGTERM)
   std::signal(SIGTERM, handle_shutdown_signal);
@@ -1955,31 +3028,133 @@ int cmd_serve(int argc, char** argv) {
 #if defined(_WIN32)
   SetConsoleCtrlHandler(handle_win_ctrl, TRUE);
 #endif
+
+  std::string async_load_error;
+  std::thread loader_thread;
+  if (!model_path.empty()) {
+    loader_thread = std::thread([&]() {
+      const bool ok = server.load_initial_runtime(
+          srv_cfg.model_id,
+          [&]() {
+            return load_dense_server_runtime(
+                model_path, drafter_arg, mmproj_path, srv_cfg.model_id,
+                primary_bundle.quant_tag, primary_bundle.total_bytes, pr, hw, lp);
+          },
+          async_load_error);
+      if (!ok) {
+        if (!srv_cfg.router_mode) {
+          server.request_stop();
+        } else {
+          std::fprintf(stderr,
+                       "[ROUTER] Initial load of '%s' failed: %s (server stays ready for other catalog models)\n",
+                       srv_cfg.model_id.c_str(), async_load_error.c_str());
+          async_load_error.clear();
+        }
+      }
+    });
+  }
+
   server.serve_forever();
+  if (loader_thread.joinable()) loader_thread.join();
+
 #if defined(_WIN32)
   SetConsoleCtrlHandler(handle_win_ctrl, FALSE);
 #endif
-  g_active_server = nullptr;
+  g_active_server.store(nullptr, std::memory_order_release);
+  if (!async_load_error.empty()) {
+    vx::fail("{}", async_load_error);
+  }
   return 0;
 }
 
 int cmd_chat(int argc, char** argv) {
+  std::string config_path;
+  if (const char* ec = getenv_vx_axd_vxd("VX_CONFIG", "AXD_CONFIG", "VXD_CONFIG")) config_path = ec;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view a = argv[i];
+    if (a == "--help" || a == "-h") {
+      std::printf(
+          "Usage: vx dense chat [<model.fitq|model.gguf|dir|hf:org/repo[:quant]>] [options]\n"
+          "  --model <path|dir|hf:...>    Primary model file, directory bundle, or HuggingFace repo\n"
+          "  --config <file.toml|.json>   Load defaults from config file (CLI flags override)\n"
+          "  --cache-dir <dir>            Override local model cache directory\n"
+          "  --drafter <path|suffix|none> Speculative drafter (auto-discovered unless --no-drafter)\n"
+          "  --draft-svd-head <bin|off>   Optional SVD low-rank shortlist head for DFlash drafter\n"
+          "  --no-drafter                 Disable drafter auto-discovery\n"
+          "  --no-vision                  Disable vision auto-discovery\n"
+          "  --system <text>              System prompt\n"
+          "  --ctx <auto|N>               Context length (default: auto up to 32768)\n"
+          "  --temp <float>               Sampling temperature (default: 0.7)\n"
+          "  --max-tokens <N>             Max generated tokens per turn (default: 1024)\n"
+          "  --reasoning-effort <mode>    auto|low|medium|high|none\n"
+          "  --device 0 | --devices 0,1 [--tensor-split|--gpu-share auto|70:30]\n"
+          "  --kv-q8|--kv-f16|--kv-fp4|--kv-mode <mode>  --lora <adapter.gguf[:scale]>  --engram-adapter <file.vxeg>\n");
+      return 0;
+    }
+    if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+  }
+
   std::string model_path;
   std::string drafter_arg = "suffix";
+  std::string draft_svd_head_arg;
+  bool explicit_drafter = false;
+  bool no_drafter = false;
+  std::string mmproj_path;
+  bool explicit_mmproj = false;
+  bool no_vision = false;
+  std::filesystem::path cache_dir;
   std::string system_prompt;
   std::string reasoning_effort = "auto";
   int max_ctx = 8192;
+  bool auto_ctx = true;
   int max_tokens = 1024;
   float temperature = 0.7f;
   int device = 0;
   std::vector<int> devices_list;
+  int tp_world_req = 0;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
+  std::string engram_adapter_path;
   int threads = 0;
   int spec_m = 0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
   bool kv_q8 = true;
   bool kv_fp4 = false;
+  bool force_paged_kv = false;
+  int paged_kv_tokens = 0;
+  bool cli_positional_model_seen = false;
+
+  if (!config_path.empty()) {
+    std::map<std::string, std::string> kv;
+    std::string cfg_err;
+    if (!axd::cli::load_config_file(vx::platform::utf8_path(config_path), kv, cfg_err)) {
+      vx::fail("vx dense chat: {}", cfg_err);
+    }
+    auto get_k = [&](const char* k) -> std::string {
+      auto it = kv.find(k);
+      return (it != kv.end()) ? it->second : std::string();
+    };
+    if (auto v = get_k("model"); !v.empty()) model_path = v;
+    if (auto v = get_k("drafter"); !v.empty()) { drafter_arg = v; explicit_drafter = true; no_drafter = (v == "none"); }
+    if (auto v = get_k("no-drafter"); v == "true" || v == "1") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    if (auto v = get_k("mmproj"); !v.empty()) { mmproj_path = v; explicit_mmproj = true; no_vision = false; }
+    if (auto v = get_k("no-vision"); v == "true" || v == "1") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
+    if (auto v = get_k("ctx"); !v.empty()) {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(v, max_ctx, auto_ctx, err)) vx::fail("config:ctx: {}", err);
+    }
+    if (auto v = get_k("kv-mode"); !v.empty()) apply_kv_mode_str(v, kv_q8, kv_fp4);
+    if (auto v = get_k("device"); !v.empty()) { device = axd::cli::parse_strict_int_flag(v, "config:device"); devices_list.clear(); }
+    if (auto v = get_k("devices"); !v.empty()) devices_list = parse_int_csv(v);
+    if (auto v = get_k("gpu-share"); !v.empty()) gpu_share = parse_double_csv(v);
+    if (auto v = get_k("tensor-split"); !v.empty()) gpu_share = parse_double_csv(v);
+  }
+  if (const char* v = getenv_vx_axd_vxd("VX_CTX", "AXD_CTX", "VXD_CTX")) {
+    std::string err;
+    if (!axd::cli::parse_ctx_flag(v, max_ctx, auto_ctx, err)) vx::fail("VX_CTX: {}", err);
+  }
 
   for (int i = 2; i < argc; ++i) {
     std::string_view a = argv[i];
@@ -1987,30 +3162,64 @@ int cmd_chat(int argc, char** argv) {
       if (i + 1 >= argc) vx::fail("Missing value after {}", a);
       return argv[++i];
     };
-    if (a == "--model") model_path = std::string(next());
-    else if (a == "--drafter") drafter_arg = std::string(next());
+    if (a == "--config") { (void)next(); }
+    else if (a == "--cache-dir") cache_dir = vx::platform::utf8_path(std::string(next()));
+    else if (a == "--model") model_path = std::string(next());
+    else if (a == "--drafter") { drafter_arg = std::string(next()); explicit_drafter = true; no_drafter = (drafter_arg == "none"); }
+    else if (a == "--draft-svd-head") draft_svd_head_arg = std::string(next());
+    else if (a == "--no-drafter") { no_drafter = true; drafter_arg = "none"; explicit_drafter = true; }
+    else if (a == "--mmproj") { mmproj_path = std::string(next()); explicit_mmproj = true; no_vision = mmproj_path.empty(); }
+    else if (a == "--no-vision") { no_vision = true; mmproj_path.clear(); explicit_mmproj = true; }
     else if (a == "--system") system_prompt = std::string(next());
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
-    else if (a == "--temp") temperature = std::stof(std::string(next()));
-    else if (a == "--max-tokens") max_tokens = std::max(1, std::stoi(std::string(next())));
-    else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
-    else if (a == "--device") device = std::stoi(std::string(next()));
+    else if (a == "--temp") temperature = static_cast<float>(axd::cli::parse_strict_double_flag(next(), "--temp"));
+    else if (a == "--max-tokens") max_tokens = std::max(1, axd::cli::parse_strict_int_flag(next(), "--max-tokens"));
+    else if (a == "--ctx") {
+      std::string err;
+      if (!axd::cli::parse_ctx_flag(next(), max_ctx, auto_ctx, err)) vx::fail("vx dense chat: {}", err);
+    }
+    else if (a == "--device") { device = axd::cli::parse_strict_int_flag(next(), "--device"); devices_list.clear(); }
     else if (a == "--devices") devices_list = parse_int_csv(next());
-    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
+    else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
+    else if (a == "--paged-kv") force_paged_kv = true;
+    else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") {
+      paged_kv_tokens = std::max(0, axd::cli::parse_strict_int_flag(next(), std::string(a).c_str()));
+    }
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
-    else if (a == "--threads") threads = std::stoi(std::string(next()));
-    else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
+    else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
+    else if (a == "--threads") threads = axd::cli::parse_strict_int_flag(next(), "--threads");
+    else if (a == "--spec-m") spec_m = axd::cli::parse_strict_int_flag(next(), "--spec-m");
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     }
     else if (a == "--kv-q8") { kv_q8 = true; kv_fp4 = false; }
     else if (a == "--kv-f16") { kv_q8 = false; kv_fp4 = false; }
-    else if (a == "--kv-fp4") { kv_q8 = true; kv_fp4 = true; }
+    else if (a == "--kv-fp4" || a == "--kv-q4" || a == "--kv-nvfp4" || a == "--kv-nvfp4-raw") {
+      kv_q8 = true; kv_fp4 = true;
+    }
     else if (a == "--kv-mode") apply_kv_mode_str(next(), kv_q8, kv_fp4);
-    else vx::fail("axd chat: unknown argument '{}'", a);
+    else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
+    else {
+      static const std::vector<std::string> kChatFlags = {
+          "--model", "--config", "--cache-dir", "--drafter", "--draft-svd-head", "--no-drafter", "--mmproj", "--no-vision",
+          "--system", "--reasoning-effort", "--temp", "--max-tokens", "--ctx", "--device", "--devices",
+          "--parallel", "--pp", "--tp", "--tp-link",
+          "--gpu-share", "--tensor-split", "--paged-kv", "--paged-kv-tokens", "--kv-pool-tokens",
+          "--lora", "--engram-adapter", "--threads", "--spec-m", "--vram-margin-mb",
+          "--wddm-margin-mib", "--kv-q8", "--kv-f16", "--kv-fp4", "--kv-q4", "--kv-nvfp4", "--kv-nvfp4-raw",
+          "--kv-mode", "--help"};
+      fail_unknown_flag("vx dense chat", a, kChatFlags);
+    }
   }
-  if (model_path.empty()) vx::fail("axd chat: --model <file.fitq|file.gguf> is required");
+  if (model_path.empty()) vx::fail("vx dense chat: specify a model path, directory, hf:org/repo, or --model <path>");
+  materialize_tp_devices(tp_world_req, parallel_pref, devices_list, "vx dense chat");
   if (!devices_list.empty()) device = devices_list[0];
+  (void)resolve_cli_model_input(model_path, drafter_arg, explicit_drafter, no_drafter,
+                                mmproj_path, explicit_mmproj, no_vision, cache_dir);
 
   vx::probe::Options po;
   po.devices = devices_list.empty() ? std::vector<int>{device} : devices_list;
@@ -2041,35 +3250,78 @@ int cmd_chat(int argc, char** argv) {
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   bool use_dflash = false;
   if (!drafter_arg.empty() && drafter_arg != "suffix" && drafter_arg != "none") {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1);
+      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     }
   }
 
+  auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
+
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
+  popts.paged_kv_pool_tokens = (force_paged_kv && paged_kv_tokens == 0) ? max_ctx : paged_kv_tokens;
   popts.spec_window_m = (drafter_arg == "none") ? 1 : ((spec_m > 0) ? spec_m : 16);
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
+  popts.parallel_pref = parallel_pref;
+  if (parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (devices_list.size() == 2 || devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(devices_list.size());
+  }
+  popts.tp_link_mode = tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((devices_list.size() == 2 || devices_list.size() == 4) &&
+       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
+  if (auto_ctx) {
+    const auto rec = axd::plan::recommend_auto_context_length(model_spec, hw, popts);
+    max_ctx = rec.recommended_context;
+    popts.max_context = max_ctx;
+    if (use_dflash && draft_mf) {
+      drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, 1) + svd_head_vram_extra;
+      popts.drafter_vram_bytes = drafter_vram_reserve;
+    }
+    std::printf("[CTX] Auto-selected --ctx %d for %s (%s)\n",
+                max_ctx, hw.gpu_name.c_str(), rec.reason.c_str());
+  }
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  const bool auto_wide_spec = (drafter_arg != "none") && (spec_m <= 0) &&
+                              (use_dflash || (splan.host_pinned_dma_bytes + splan.host_avx2_ram_bytes) > 0);
+  if (auto_wide_spec) {
+    popts.spec_window_m = 32;
+    splan = axd::plan::build_split_plan(model_spec, hw, popts);
+  }
 
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
+  ecfg.paged_kv_pool_tokens = (force_paged_kv && paged_kv_tokens == 0) ? max_ctx : paged_kv_tokens;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    ecfg.exact_fp32_fitq = true;
+  }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng;
   if (is_fitq1_model) {
     target_eng = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
@@ -2081,8 +3333,9 @@ int cmd_chat(int argc, char** argv) {
     mf_holder.reset();
   }
   if (use_dflash && draft_mf) {
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *target_eng, device, max_ctx, 1);
-    draft_mf.reset();
+    dflash_eng = maybe_create_dflash_drafter(
+        "vx dense chat", parallel_pref, draft_mf, *target_eng, device, max_ctx, 1,
+        drafter_vram_reserve, use_dflash, &popts.spec_window_m, resolved_svd_head);
   }
 
   axd::spec::ContinuousBatchScheduler sched(*target_eng, nullptr, dflash_eng.get());
@@ -2102,17 +3355,51 @@ int cmd_chat(int argc, char** argv) {
   double total_gen_ms = 0.0;
 
   std::printf("\n================================================================================\n");
-  std::printf(" AmpereXceed-Dense Interactive Chat REPL (`axd chat` v0.7.0)\n");
+#ifdef CX_BRAND_NAME
+  const char* chat_brand = CX_BRAND_NAME;
+#else
+  const char* chat_brand = "AmpereXceed-Dense";
+#endif
+#ifdef VX_VERSION_STR
+  const char* chat_ver = VX_VERSION_STR;
+#else
+  const char* chat_ver = "0.7.0";
+#endif
+  std::printf(" %s Interactive Chat REPL (v%s)\n", chat_brand, chat_ver);
   std::printf(" Model: %s | ctx=%d | kv=%s | temp=%.2f | commands: /clear /system /temp /max-tokens /reasoning /stats /save /exit\n",
               model_spec.name.c_str(), max_ctx, kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16"), temperature);
   std::printf("================================================================================\n");
 
+  g_chat_generating.store(false, std::memory_order_release);
+  g_chat_cancel.store(false, std::memory_order_release);
+  g_chat_exit.store(false, std::memory_order_release);
+  struct ScopedChatSignalGuard {
+    ScopedChatSignalGuard() {
+      std::signal(SIGINT, handle_chat_signal);
+#if defined(SIGTERM)
+      std::signal(SIGTERM, handle_chat_signal);
+#endif
+#if defined(_WIN32)
+      SetConsoleCtrlHandler(handle_chat_win_ctrl, TRUE);
+#endif
+    }
+    ~ScopedChatSignalGuard() {
+#if defined(_WIN32)
+      SetConsoleCtrlHandler(handle_chat_win_ctrl, FALSE);
+#endif
+      std::signal(SIGINT, SIG_DFL);
+#if defined(SIGTERM)
+      std::signal(SIGTERM, SIG_DFL);
+#endif
+    }
+  } chat_sig_guard;
+
   std::string line;
-  while (true) {
+  while (!g_chat_exit.load(std::memory_order_acquire)) {
     std::printf("\nYou> ");
     std::fflush(stdout);
-    if (!std::getline(std::cin, line)) break;
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (!read_chat_line_utf8(line)) break;
+    if (g_chat_exit.load(std::memory_order_acquire)) break;
     if (line.empty()) continue;
 
     if (line == "/exit" || line == "/quit") break;
@@ -2134,13 +3421,37 @@ int cmd_chat(int argc, char** argv) {
       continue;
     }
     if (line.starts_with("/temp ")) {
-      temperature = std::clamp(std::stof(line.substr(6)), 0.0f, 2.0f);
-      std::printf("[CHAT] temperature = %.2f\n", temperature);
+      try {
+        size_t idx = 0;
+        const std::string arg = line.substr(6);
+        const float parsed = std::stof(arg, &idx);
+        while (idx < arg.size() && std::isspace(static_cast<unsigned char>(arg[idx]))) ++idx;
+        if (idx != arg.size() || !std::isfinite(parsed)) {
+          std::printf("[CHAT] Invalid /temp value '%s' (expected finite number in [0, 2]).\n", arg.c_str());
+          continue;
+        }
+        temperature = std::clamp(parsed, 0.0f, 2.0f);
+        std::printf("[CHAT] temperature = %.2f\n", temperature);
+      } catch (const std::exception&) {
+        std::printf("[CHAT] Invalid /temp value '%s' (expected finite number in [0, 2]).\n", line.substr(6).c_str());
+      }
       continue;
     }
     if (line.starts_with("/max-tokens ")) {
-      max_tokens = std::max(1, std::stoi(line.substr(12)));
-      std::printf("[CHAT] max_tokens = %d\n", max_tokens);
+      try {
+        size_t idx = 0;
+        const std::string arg = line.substr(12);
+        const int parsed = std::stoi(arg, &idx);
+        while (idx < arg.size() && std::isspace(static_cast<unsigned char>(arg[idx]))) ++idx;
+        if (idx != arg.size() || parsed < 1) {
+          std::printf("[CHAT] Invalid /max-tokens value '%s' (expected integer >= 1).\n", arg.c_str());
+          continue;
+        }
+        max_tokens = parsed;
+        std::printf("[CHAT] max_tokens = %d\n", max_tokens);
+      } catch (const std::exception&) {
+        std::printf("[CHAT] Invalid /max-tokens value '%s' (expected integer >= 1).\n", line.substr(12).c_str());
+      }
       continue;
     }
     if (line.starts_with("/reasoning ")) {
@@ -2239,7 +3550,15 @@ int cmd_chat(int argc, char** argv) {
     breq.cfg.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     breq.cfg.extra_eos_ids = extra_eos;
     breq.cfg.tokenizer = &tok;
+    g_chat_cancel.store(false, std::memory_order_release);
+    g_chat_generating.store(true, std::memory_order_release);
+    breq.is_cancelled = []() -> bool {
+      return g_chat_cancel.load(std::memory_order_acquire) || g_chat_exit.load(std::memory_order_acquire);
+    };
     breq.on_token = [&](int32_t tid, const axd::spec::TokenLogprobInfo*) -> bool {
+      if (g_chat_cancel.load(std::memory_order_acquire) || g_chat_exit.load(std::memory_order_acquire)) {
+        return false;
+      }
       if (mparser) {
         axd::server::MuseParsedChunk ch;
         mparser->push_token(tid, ch);
@@ -2264,6 +3583,10 @@ int cmd_chat(int argc, char** argv) {
     };
 
     const auto job_res = sched.run(std::move(breq));
+    g_chat_generating.store(false, std::memory_order_release);
+    if (g_chat_cancel.exchange(false, std::memory_order_acq_rel)) {
+      std::printf("\n[CHAT] Generation interrupted.\n");
+    }
     if (!job_res.error.empty()) {
       std::printf("\n[ERROR] %s\n", job_res.error.c_str());
       history.pop_back();
@@ -2301,6 +3624,7 @@ int cmd_chat(int argc, char** argv) {
 int cmd_bench_serve(int argc, char** argv) {
   std::string model_path;
   std::string drafter_arg = "none";
+  std::string draft_svd_head_arg;
   std::string prompt_file;
   std::vector<int> concurrencies = {1, 4, 8, 16};
   int max_slots = 0;
@@ -2309,16 +3633,23 @@ int cmd_bench_serve(int argc, char** argv) {
   int max_tokens = 256;
   int max_ctx = 4096;
   int reps = 3;
-  int spec_m = 16;
+  int spec_m = 0;  // 0 = auto (M=32 DDTree for C=1, capped to block_size=16 per slot for C>=2)
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
+  int tp_world_req = 0;
+  axd::plan::ParallelPref parallel_pref = axd::plan::ParallelPref::Auto;
+  axd::plan::TpLinkMode tp_link_mode = axd::plan::TpLinkMode::Auto;
   std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
+  std::string engram_adapter_path;
   int threads = 0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
   bool kv_q8 = true;
   bool kv_fp4 = false;
+  bool force_paged_kv = false;
+  int dflash_slots_req = 0;
+  bool unlock_concurrency = false;
   bool verify_parity = false;
   bool use_chat = true;
   int shared_prefix_repeats = 0;
@@ -2332,42 +3663,63 @@ int cmd_bench_serve(int argc, char** argv) {
     };
     if (a == "--model") model_path = std::string(next());
     else if (a == "--drafter") drafter_arg = std::string(next());
+    else if (a == "--draft-svd-head") draft_svd_head_arg = std::string(next());
     else if (a == "--prompt-file") prompt_file = std::string(next());
     else if (a == "--concurrency") concurrencies = parse_int_csv(next());
     else if (a == "--max-slots") max_slots = std::clamp(std::stoi(std::string(next())), 1, axd::engine::kMaxBatchSlots);
-    else if (a == "--paged-kv-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--prefill-chunk") prefill_chunk = std::clamp(std::stoi(std::string(next())), 32, axd::engine::kPrefillChunkSize);
+    else if (a == "--unlock-concurrency" || a == "--max-slots-unlock") unlock_concurrency = true;
+    else if (a == "--paged-kv") force_paged_kv = true;
+    else if (a == "--paged-kv-tokens" || a == "--kv-pool-tokens") paged_kv_tokens = std::max(0, std::stoi(std::string(next())));
+    else if (a == "--prefill-chunk" || a == "--chunked-prefill") prefill_chunk = std::clamp(std::stoi(std::string(next())), 32, axd::engine::kPrefillChunkSize);
+    else if (a == "--dflash-slots") {
+      dflash_slots_req = parse_dflash_slots_arg(next(), "--dflash-slots");
+      if (dflash_slots_req < 0) drafter_arg = "none";
+    }
     else if (a == "--max-tokens") max_tokens = std::max(1, std::stoi(std::string(next())));
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--reps") reps = std::max(1, std::stoi(std::string(next())));
-    else if (a == "--spec-m") spec_m = std::clamp(std::stoi(std::string(next())), 1, 32);
+    else if (a == "--spec-m") {
+      auto sv = next();
+      spec_m = (sv == "auto") ? 0 : std::clamp(std::stoi(std::string(sv)), 1, 32);
+    }
     else if (a == "--temp") temperature = std::stof(std::string(next()));
     else if (a == "--no-relax") {}  // ContinuousBatchScheduler is always 100% strict lossless
+    else if (a == "--no-vision") {}  // Text-only serve bench never loads vision mmproj
     else if (a == "--verify-parity") verify_parity = true;
     else if (a == "--chat") use_chat = true;
     else if (a == "--no-chat") use_chat = false;
     else if (a == "--reasoning-effort") reasoning_effort = std::string(next());
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
-    else if (a == "--device") device = std::stoi(std::string(next()));
+    else if (a == "--device") { device = std::stoi(std::string(next())); devices_list.clear(); }
     else if (a == "--devices") devices_list = parse_int_csv(next());
-    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
+    else if (a == "--parallel") parallel_pref = axd::plan::parse_parallel_pref(next());
+    else if (a == "--pp") parallel_pref = axd::plan::ParallelPref::Pipeline;
+    else if (a == "--tp") tp_world_req = parse_tp_cli_flag(i, argc, argv, parallel_pref);
+    else if (a == "--tp-link") tp_link_mode = axd::plan::parse_tp_link_mode(next());
+    else if (a == "--gpu-share" || a == "--tensor-split") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
+    else if (a == "--engram-adapter") engram_adapter_path = std::string(next());
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
     }
     else if (a == "--kv-q8") { kv_q8 = true; kv_fp4 = false; }
     else if (a == "--kv-f16") { kv_q8 = false; kv_fp4 = false; }
-    else if (a == "--kv-fp4") { kv_q8 = true; kv_fp4 = true; }
+    else if (a == "--kv-fp4" || a == "--kv-q4" || a == "--kv-nvfp4" || a == "--kv-nvfp4-raw") {
+      kv_q8 = true; kv_fp4 = true;
+    }
     else if (a == "--kv-mode") apply_kv_mode_str(next(), kv_q8, kv_fp4);
     else vx::fail("axd bench-serve: unknown argument '{}'", a);
   }
+  (void)unlock_concurrency;
   if (model_path.empty()) vx::fail("axd bench-serve: --model is required");
   if (prompt_file.empty()) vx::fail("axd bench-serve: --prompt-file is required");
   if (concurrencies.empty()) concurrencies = {1, 4, 8, 16};
   int max_c = 1;
   for (int c : concurrencies) max_c = std::max(max_c, c);
   if (max_slots <= 0) max_slots = std::min(axd::engine::kMaxBatchSlots, max_c);
+  if (force_paged_kv && paged_kv_tokens == 0) paged_kv_tokens = std::max(1, max_ctx * max_slots);
+  materialize_tp_devices(tp_world_req, parallel_pref, devices_list, "vx dense bench-serve");
   if (!devices_list.empty()) device = devices_list[0];
 
   const auto items = load_prompt_items(prompt_file);
@@ -2402,26 +3754,44 @@ int cmd_bench_serve(int argc, char** argv) {
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
   uint64_t drafter_vram_reserve = 0;
+  uint64_t svd_head_vram_extra = 0;
+  std::string resolved_svd_head;
   bool use_dflash = false;
   if (!drafter_arg.empty() && drafter_arg != "none" && drafter_arg != "suffix") {
     draft_mf = std::make_unique<vx::gguf::ModelFiles>(vx::gguf::ModelFiles::open(vx::platform::utf8_path(drafter_arg)));
     if (axd::spec::is_dflash_gguf(*draft_mf)) {
       use_dflash = true;
       drafter_vram_reserve = axd::spec::estimate_dflash_vram_bytes(*draft_mf, max_ctx, max_slots);
+      resolved_svd_head = resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &svd_head_vram_extra);
+      drafter_vram_reserve += svd_head_vram_extra;
     }
   }
 
+  auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
+  const uint64_t engram_vram_reserve = engram_adapter ? engram_adapter->estimate_vram_bytes(512) : 0ull;
+
+  const int eff_spec_m = use_dflash ? ((spec_m > 0) ? spec_m : 32) : 1;
   axd::plan::PlanOptions popts;
   popts.max_context = max_ctx;
   popts.max_slots = max_slots;
   popts.paged_kv_pool_tokens = paged_kv_tokens;
-  popts.spec_window_m = use_dflash ? spec_m : 1;
+  popts.spec_window_m = eff_spec_m;
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
+  popts.parallel_pref = parallel_pref;
+  if (parallel_pref == axd::plan::ParallelPref::TensorParallel &&
+      (devices_list.size() == 2 || devices_list.size() == 4)) {
+    popts.tp_world = static_cast<int>(devices_list.size());
+  }
+  popts.tp_link_mode = tp_link_mode;
+  popts.tp_keep_full_head_on_rank0 =
+      ((devices_list.size() == 2 || devices_list.size() == 4) &&
+       parallel_pref != axd::plan::ParallelPref::Pipeline && use_dflash);
   popts.gpu_share = gpu_share;
   populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
+  popts.lora_vram_bytes += engram_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
   const std::string plan_txt = axd::plan::format_split_plan(model_spec, splan);
@@ -2430,13 +3800,20 @@ int cmd_bench_serve(int argc, char** argv) {
   axd::engine::EngineConfig ecfg;
   ecfg.device = device;
   ecfg.devices = devices_list;
+  ecfg.parallel_pref = parallel_pref;
+  ecfg.tp_link_mode = tp_link_mode;
+  ecfg.tp_keep_full_head_on_rank0 = popts.tp_keep_full_head_on_rank0;
   ecfg.max_context = max_ctx;
   ecfg.max_slots = max_slots;
   ecfg.paged_kv_pool_tokens = paged_kv_tokens;
   ecfg.kv_fp4 = kv_fp4;
   ecfg.cpu_threads = threads;
   ecfg.lora_adapters = load_lora_specs(lora_specs, model_spec);
+  ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = drafter_vram_reserve;
+  if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
+    ecfg.exact_fp32_fitq = true;
+  }
   std::unique_ptr<axd::engine::HybridDenseEngine> target_eng;
   if (is_fitq1_model) {
     target_eng = std::make_unique<axd::engine::HybridDenseEngine>(*fitq1_weights, splan, ecfg);
@@ -2447,9 +3824,11 @@ int cmd_bench_serve(int argc, char** argv) {
     gguf_bound.reset();
     mf_holder.reset();
   }
-  if (use_dflash && draft_mf) {
-    dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(*draft_mf, *target_eng, device, max_ctx, max_slots);
-    draft_mf.reset();
+  if (use_dflash && draft_mf && dflash_slots_req >= 0) {
+    const int eff_df_slots = (dflash_slots_req > 0) ? std::min(dflash_slots_req, max_slots) : max_slots;
+    dflash_eng = maybe_create_dflash_drafter(
+        "vx dense bench-serve", parallel_pref, draft_mf, *target_eng, device, max_ctx, eff_df_slots,
+        drafter_vram_reserve, use_dflash, nullptr, resolved_svd_head);
   }
 
   // Encode all prompt items (optionally prepending a shared system prefix to exercise Radix Prefix Sharing)
@@ -2467,7 +3846,17 @@ int cmd_bench_serve(int argc, char** argv) {
       if (!shared_sys.empty()) msgs.push_back(axd::server::ChatMessage{"system", shared_sys, "", "", "", {}, {}});
       msgs.push_back(axd::server::ChatMessage{"user", it.text, "", "", "", {}, {}});
       axd::server::ChatFormatOptions fopts;
-      fopts.enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off" && reasoning_effort != "auto");
+      if (model_spec.family == axd::model::Family::MuseGlimmer) {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
+          fopts.enable_thinking = false;
+        } else if (reasoning_effort == "auto") {
+          fopts.enable_thinking = axd::server::should_use_muse_thinking_auto(msgs, false);
+        } else {
+          fopts.enable_thinking = true;
+        }
+      } else {
+        fopts.enable_thinking = (reasoning_effort != "none" && reasoning_effort != "off" && reasoning_effort != "auto");
+      }
       fopts.reasoning_effort = reasoning_effort;
       fopts.template_hint = model_spec.chat_template_hint;
       full_text = axd::server::format_chat_messages(model_spec.family, msgs, fopts);
@@ -2485,7 +3874,7 @@ int cmd_bench_serve(int argc, char** argv) {
     wreq.prompt_tokens = encoded_prompts[0];
     wreq.max_new_tokens = std::min(16, max_tokens);
     wreq.eos_id = tok.eos_id();
-    wreq.cfg.window_size = use_dflash ? spec_m : 1;
+    wreq.cfg.window_size = use_dflash ? eff_spec_m : 1;
     wreq.cfg.temperature = temperature;
     wreq.cfg.extra_eos_ids = extra_eos;
     wreq.allow_prefix_cache = (shared_prefix_repeats > 0);
@@ -2502,7 +3891,7 @@ int cmd_bench_serve(int argc, char** argv) {
       rreq.prompt_tokens = encoded_prompts[i];
       rreq.max_new_tokens = max_tokens;
       rreq.eos_id = tok.eos_id();
-      rreq.cfg.window_size = use_dflash ? spec_m : 1;
+      rreq.cfg.window_size = use_dflash ? eff_spec_m : 1;
       rreq.cfg.temperature = 0.0f;
       rreq.cfg.seed = 42 + i;
       rreq.cfg.extra_eos_ids = extra_eos;
@@ -2542,7 +3931,7 @@ int cmd_bench_serve(int argc, char** argv) {
         breq.prompt_tokens = encoded_prompts[pidx];
         breq.max_new_tokens = max_tokens;
         breq.eos_id = tok.eos_id();
-        breq.cfg.window_size = use_dflash ? spec_m : 1;
+        breq.cfg.window_size = use_dflash ? eff_spec_m : 1;
         breq.cfg.temperature = temperature;
         breq.cfg.seed = 42 + static_cast<uint64_t>(i);
         breq.cfg.extra_eos_ids = extra_eos;
@@ -2620,6 +4009,7 @@ bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
     std::string arch_lo = arch;
     for (char& c : arch_lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (arch_lo.empty() || arch_lo == "clip" || arch_lo == "qwen4exp" || arch_lo == "mistral5" ||
+        arch_lo == "hy_v4_flash" || arch_lo == "hy_v4_dfly" || arch_lo == "hy_v4_engram" ||
         arch_lo.rfind("deepseek_v41", 0) == 0 ||
         arch_lo.find("moe") != std::string::npos ||
         arch_lo.find("dflash") != std::string::npos ||
@@ -2790,6 +4180,17 @@ int run_dense_cli(int argc, char** argv) {
       print_usage();
       return 0;
     }
+    if (cmd == "--version" || cmd == "-v" || cmd == "-V" || cmd == "version") {
+#ifdef VX_VERSION_STR
+      std::printf("CUDAXceed Dense (vx dense) v%s (%s)\n", VX_VERSION_STR, vx::platform::build_id());
+#else
+      std::printf("CUDAXceed Dense (vx dense) v0.4.0 (%s)\n", vx::platform::build_id());
+#endif
+      return 0;
+    }
+    if (cmd == "pull") return cmd_pull(argc, argv);
+    if (cmd == "list" || cmd == "ls") return cmd_list(argc, argv);
+    if (cmd == "rm" || cmd == "remove") return cmd_rm(argc, argv);
     if (cmd == "probe") return cmd_probe();
     if (cmd == "plan" || cmd == "inspect") return cmd_plan(argc, argv);
 #if defined(AXD_HAVE_CUDA)
@@ -2808,6 +4209,14 @@ int run_dense_cli(int argc, char** argv) {
     if (cmd == "chat" || cmd == "repl") return cmd_chat(argc, argv);
     if (cmd == "serve" || cmd == "server") return cmd_serve(argc, argv);
 #endif
+    static const std::vector<std::string> kSubcommands = {
+        "pull", "list", "ls", "rm", "remove", "probe", "plan", "inspect",
+        "serve", "chat", "run", "bench", "bench-serve", "quantize", "speedbench",
+        "kcheck", "vision-check", "version", "help"};
+    const std::string sug = axd::cli::suggest_closest_flag(cmd, kSubcommands, 2);
+    if (!sug.empty()) {
+      vx::fail("Unknown dense command '{}' (did you mean '{}'?) — run `vx dense --help`", cmd, sug);
+    }
     vx::fail("Unknown dense command '{}' (run `vx dense --help`)", cmd);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "Error: %s\n", e.what());

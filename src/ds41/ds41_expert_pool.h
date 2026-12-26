@@ -23,6 +23,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -43,20 +44,43 @@ struct ExpertCacheStats {
   uint64_t s3_promotions = 0;
 };
 
-struct DeferredColdGroup {
-  int expert = 0;
-  const uint8_t* slab = nullptr;
-  const NumaStripedSlab* striped = nullptr;
-  DType dtype = DType::MXFP4_BLK32;
-  int n_inline = 0;
-  int32_t s_toks[16] = {};
-  float s_wts[16] = {};
-  std::vector<int32_t> toks;
-  std::vector<float> wts;
+// Cross-pool cold-RAM budget coordinator for parallel `GpuExpertPool::init()` (Codex R3 P1-03):
+// Synchronizes exact post-VRAM canonical cold requirements across sibling stage pools before any pool decides
+// whether to expand cold VTQ_T2/VTQ_T3 slabs into Vtq2Fast40/Vtq3Fast, preventing multi-pool RAM/cgroup OOM.
+struct ColdRamBudgetCoord {
+  std::mutex mu;
+  std::condition_variable cv;
+  int expected_participants = 0;
+  int arrived = 0;
+  bool aborted = false;
+  uint64_t pending_canon_bytes = 0ULL;
 
-  int n_tok() const { return toks.empty() ? n_inline : static_cast<int>(toks.size()); }
-  const int32_t* tok_data() const { return toks.empty() ? s_toks : toks.data(); }
-  const float* wt_data() const { return wts.empty() ? s_wts : wts.data(); }
+  void register_and_wait(uint64_t self_canon_bytes) {
+    std::unique_lock<std::mutex> lk(mu);
+    pending_canon_bytes += self_canon_bytes;
+    ++arrived;
+    if (arrived >= expected_participants) {
+      cv.notify_all();
+    } else {
+      cv.wait(lk, [&]() { return aborted || arrived >= expected_participants; });
+    }
+  }
+
+  void abort_waiters() {
+    std::lock_guard<std::mutex> lk(mu);
+    aborted = true;
+    cv.notify_all();
+  }
+
+  uint64_t other_pending_bytes(uint64_t self_canon_bytes) {
+    std::lock_guard<std::mutex> lk(mu);
+    return (pending_canon_bytes > self_canon_bytes) ? (pending_canon_bytes - self_canon_bytes) : 0ULL;
+  }
+
+  void release_self(uint64_t self_canon_bytes) {
+    std::lock_guard<std::mutex> lk(mu);
+    pending_canon_bytes = (pending_canon_bytes > self_canon_bytes) ? (pending_canon_bytes - self_canon_bytes) : 0ULL;
+  }
 };
 
 class GpuExpertPool {
@@ -88,9 +112,16 @@ class GpuExpertPool {
             const std::vector<uint8_t>* custom_owner_mask = nullptr,
             bool vram_only_aux = false,
             bool forbid_lossy_vram_pack = false,
-            uint64_t extra_live_reserve_bytes = 0);
+            uint64_t extra_live_reserve_bytes = 0,
+            ColdRamBudgetCoord* cold_ram_coord = nullptr,
+            const VxdsShard* overlay_shard = nullptr,
+            bool overlay_fit_vram = false,
+            uint64_t overlay_headroom_bytes = 0,
+            int init_max_chunk = 512);
 
   void shutdown();
+  void release_prefill_det_scratch();
+  void release_unused_all_vram_dispatch_scratch();
 
   // Execute all routed experts owned by this pool for `M` tokens at layer `layer_id`:
   //   x_dev: [M, dim] FP16 on device
@@ -111,13 +142,29 @@ class GpuExpertPool {
                           bool defer_gpu_cold = false,
                           int override_cpu_max_nt = -1,
                           bool skip_cpu_cold_dispatch = false,
-                          int force_gpu_cold_expert = -1);
+                          int force_gpu_cold_expert = -1,
+                          const uint8_t* force_gpu_cold_mask = nullptr);
 
   // Non-blocking poll of any completed background S3-FIFO promotion (freezes `vram_ptrs_` before early cold scan).
   void poll_s3_promo();
 
+  // Lightweight host-side S3-FIFO frequency tracking & async background promotion for CUDA-Graphed MoE paths
+  // (Zero-Cold Graph & Split-MoE Graph 2A). MUST be called AFTER the layer's CUDA Graph launch on `compute_stream`
+  // so `promo_compute_ev_` & `evict_one` order strictly after the active graph read!
+  void track_s3_for_graph(int layer_id, const int32_t* indices_host, const float* weights_host,
+                          int M, int topk, cudaStream_t compute_stream, bool allow_promote);
+
   // Reap any in-flight background S3-FIFO promotion synchronously (for accurate final stats before shutdown).
   void flush_s3_promo();
+
+  // Monotonic generation bumped on every S3-FIFO VRAM eviction or promotion (for CUDA Graph invalidation).
+  uint64_t s3_generation() const { return s3_gen_; }
+  uint64_t s3_layer_generation(int layer_idx) const {
+    if (layer_idx >= 0 && static_cast<size_t>(layer_idx) < s3_layer_gen_.size()) {
+      return s3_layer_gen_[static_cast<size_t>(layer_idx)];
+    }
+    return s3_gen_;
+  }
 
   // Optional binding of GPU-driven expert pointer & tier tables so S3-FIFO promotion/eviction keeps them synchronized.
   void bind_gpu_expert_tables(const std::vector<const uint8_t**>& d_ptrs,
@@ -134,6 +181,7 @@ class GpuExpertPool {
   // Stream & execute GPU cold experts deferred by `dispatch_layer_moe(..., defer_gpu_cold=true)`
   // concurrently while EPYC CPU executes `all_cpu_cold` on host DDR4!
   bool has_deferred_gpu_cold() const { return !deferred_gpu_cold_.empty(); }
+  size_t deferred_gpu_cold_count() const { return deferred_gpu_cold_.size(); }
   void run_deferred_gpu_cold();
 
   const ExpertCacheStats& stats() const { return stats_; }
@@ -241,6 +289,18 @@ class GpuExpertPool {
     }
     return false;
   }
+  void collect_raw_cold_ptrs(std::unordered_set<const uint8_t*>* out) const {
+    if (!out) return;
+    for (const uint8_t* p : raw_cold_w1_) {
+      if (p != nullptr) out->insert(p);
+    }
+    for (const uint8_t* p : raw_cold_w3_) {
+      if (p != nullptr) out->insert(p);
+    }
+    for (const uint8_t* p : raw_cold_w2_) {
+      if (p != nullptr) out->insert(p);
+    }
+  }
   cudaError_t last_error() const { return last_err_; }
   bool has_error() const { return last_err_ != cudaSuccess; }
   const std::string& last_error_msg() const { return last_err_msg_; }
@@ -251,6 +311,8 @@ class GpuExpertPool {
   int ep_size() const { return ep_size_; }
   bool use_custom_mask() const { return use_custom_mask_; }
   bool vram_only_aux() const { return vram_only_aux_; }
+  bool has_vtq2_fast() const { return has_vtq2_fast_; }
+  bool has_vtq3_fast() const { return has_vtq3_fast_; }
   bool s3_promo_enabled() const { return s3_promo_enabled_; }
   int vram_pinned_slots() const { return vram_pinned_cnt_; }
   size_t dyn_slot_stride() const { return dyn_slot_stride_; }
@@ -260,6 +322,23 @@ class GpuExpertPool {
   const std::vector<uint32_t>& idx_to_global_key() const { return idx_to_global_key_; }
   const std::vector<uint64_t>& expert_hits() const { return expert_hits_; }
   size_t expert_slab_bytes() const { return max_slab_bytes_; }
+  size_t expert_slab_bytes_of(int layer_id, int global_e) const {
+    if (!owns_expert(layer_id, global_e)) return max_slab_bytes_;
+    const int idx = key_to_idx(layer_id, global_e);
+    return (idx >= 0 && static_cast<size_t>(idx) < expert_slabs_.size() &&
+            expert_slabs_[static_cast<size_t>(idx)] > 0)
+               ? expert_slabs_[static_cast<size_t>(idx)]
+               : max_slab_bytes_;
+  }
+  bool has_vtq_fast_of(int layer_id, int global_e) const {
+    if (!owns_expert(layer_id, global_e)) return has_vtq2_fast_ || has_vtq3_fast_;
+    const int idx = key_to_idx(layer_id, global_e);
+    if (idx >= 0 && static_cast<size_t>(idx) < striped_slabs_.size()) {
+      const auto& ss = striped_slabs_[static_cast<size_t>(idx)];
+      return ss.vtq2_fast || ss.vtq3_fast;
+    }
+    return has_vtq2_fast_ || has_vtq3_fast_;
+  }
   DType expert_dtype() const { return dtype_; }
   const uint8_t* vram_ptr(int layer_id, int global_e) const {
     if (!owns_expert(layer_id, global_e)) return nullptr;
@@ -301,12 +380,17 @@ class GpuExpertPool {
                         int* out_slot, bool* out_to_ghost);
 
   int dev_ = 0;
+  int cc_major_ = 0;
+  int cc_minor_ = 0;
+  int gpu_numa_node_ = -1;
+  int stage_numa_node_ = -1;
   int l_begin_ = 0;
   int l_end_ = 0;
   int ep_rank_ = 0;
   int ep_size_ = 1;
   bool use_custom_mask_ = false;
   bool vram_only_aux_ = false;
+  bool strict_lossless_ = false;
   int global_experts_per_layer_ = Config::kNumRoutedExperts;
   int local_experts_per_layer_ = Config::kNumRoutedExperts;
   DType dtype_ = DType::MXFP4_BLK32;
@@ -318,6 +402,8 @@ class GpuExpertPool {
   int vram_nv3_cnt_ = 0;
   int vram_vtq_cnt_ = 0;
   bool mixed_vtq_tiers_ = false;
+  bool has_vtq2_fast_ = false;
+  bool has_vtq3_fast_ = false;
 
   std::vector<int32_t> key_to_idx_map_;     // [n_layers * global_experts_per_layer_] -> local idx or -1
   std::vector<uint32_t> idx_to_global_key_; // [total] -> global (layer * global_experts_per_layer_ + ge)
@@ -342,6 +428,8 @@ class GpuExpertPool {
   //   Region 0 [0 .. vram_pinned_cnt_): tightly packed 256B-aligned static-hot experts (0% padding waste)
   //   Region 1 [vram_pinned_cnt_ .. vram_cap_): uniform `dyn_slot_stride_` dynamic S3-FIFO slots starting at `dyn_arena_base_`)
   bool s3_promo_enabled_ = false;
+  uint64_t s3_gen_ = 0;
+  std::vector<uint64_t> s3_layer_gen_;
   size_t dyn_arena_off_ = 0;
   uint8_t* dyn_arena_base_ = nullptr;
   size_t dyn_slot_stride_ = 0;
@@ -398,6 +486,9 @@ class GpuExpertPool {
   cudaEvent_t stage_ready_[2] = {nullptr, nullptr};
   cudaEvent_t stage_done_[2] = {nullptr, nullptr};
   cudaEvent_t stage_h2d_done_[2] = {nullptr, nullptr};
+  bool stage_h2d_inflight_[2] = {false, false};
+  bool stage_dev_inflight_[2] = {false, false};
+  int stage_next_slot_ = 0;
   cudaEvent_t x_d2h_done_ = nullptr;
   cudaEvent_t y_h2d_done_ = nullptr;
   bool y_h2d_pending_ = false;
@@ -411,9 +502,16 @@ class GpuExpertPool {
   // Device scratch for batched expert execution
   float* scratch_inter_dev_ = nullptr;   // [max_tok_per_exp, moe_inter_dim]
   int32_t* tok_ids_dev_ = nullptr;
+  int32_t* tok_slots_dev_ = nullptr;
   float* tok_weights_dev_ = nullptr;
   int32_t* tok_ids_pin_ = nullptr;
+  int32_t* tok_slots_pin_ = nullptr;
   float* tok_weights_pin_ = nullptr;
+  float* det_y_slots_dev_ = nullptr;     // [det_y_slots_cap_, dim] FP32 compacted deterministic prefill MoE slots
+  size_t det_y_slots_cap_ = 0;
+  int32_t* det_slot_to_row_dev_ = nullptr;  // [det_slot_to_row_cap_] maps canonical (m*topk+k) -> compact row or -1
+  int32_t* det_slot_to_row_pin_ = nullptr;
+  size_t det_slot_to_row_cap_ = 0;
   void* hot_tasks_dev_ = nullptr;        // HotExpertTask[max_hot_tasks_]
   void* hot_tasks_pin_ = nullptr;
   int max_hot_tasks_ = 0;
@@ -427,9 +525,13 @@ class GpuExpertPool {
     DType dt = DType::VTQ_T3;
   };
   std::vector<DeferredGpuColdItem> deferred_gpu_cold_;
+  const __half* deferred_x_dev_ = nullptr;
   float* deferred_y_accum_dev_ = nullptr;
   double* deferred_d_imp_mid_dev_ = nullptr;
   cudaStream_t deferred_compute_stream_ = nullptr;
+  int deferred_layer_M_ = 0;
+  int deferred_topk_ = 0;
+  bool deferred_use_det_slots_ = false;
 
   std::vector<uint64_t> expert_hits_;
   ExpertCacheStats stats_;

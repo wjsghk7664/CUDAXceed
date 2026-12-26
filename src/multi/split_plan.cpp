@@ -1,3 +1,4 @@
+#include "plan/tp_shape.h"
 // S7 start-up planner (see split_plan.h).
 #include "multi/split_plan.h"
 
@@ -1054,25 +1055,6 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
   for (int l = 0; l < NL; ++l) in.layers[static_cast<size_t>(l)].qsa = mb.kinds[static_cast<size_t>(l)] == model::LayerKind::QSA;
   const char* env_shc_in = std::getenv("VX_TP_SHARD_HC");
   const bool shc_in = env_shc_in && *env_shc_in && std::atoi(env_shc_in) != 0;
-  auto is_tp_sharded_dense = [shc_in](const std::string& name) {
-    if (name.find("attn_qkv") != std::string::npos || name.find("attn_gate") != std::string::npos ||
-        name.find("ssm_alpha") != std::string::npos || name.find("ssm_beta") != std::string::npos ||
-        name.find("ssm_out") != std::string::npos || name.find("ssm_conv1d") != std::string::npos ||
-        name.find("attn_q.") != std::string::npos || name.find("attn_k.") != std::string::npos ||
-        name.find("attn_v.") != std::string::npos || name.find("attn_output") != std::string::npos ||
-        name.ends_with(".attn_q") || name.ends_with(".attn_k") || name.ends_with(".attn_v") ||
-        name.find("ffn_gate_shexp") != std::string::npos || name.find("ffn_up_shexp") != std::string::npos ||
-        name.find("ffn_down_shexp") != std::string::npos ||
-        name.find("ffn_up.") != std::string::npos || name.find("ffn_down.") != std::string::npos ||
-        name.ends_with(".ffn_up") || name.ends_with(".ffn_down") ||
-        name.find("ffn_routed_down") != std::string::npos || name.find("ffn_routed_up") != std::string::npos)
-      return true;
-    if (shc_in && (name.find("hc_attn_down") != std::string::npos || name.find("hc_attn_up") != std::string::npos ||
-                   name.find("hc_attn_inject") != std::string::npos || name.find("hc_ffn_down") != std::string::npos ||
-                   name.find("hc_ffn_up") != std::string::npos || name.find("hc_ffn_inject") != std::string::npos))
-      return true;
-    return false;
-  };
   in.has_hc_q8_info = true;
   auto hc_q8_bf16_savings = [&](const gguf::TensorInfo& ti) -> uint64_t {
     if (ti.type != static_cast<uint32_t>(vx::GgmlType::BF16) || ti.shape.size() < 2) return 0ull;
@@ -1099,7 +1081,7 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
       const uint64_t q8_save = hc_q8_bf16_savings(*t.info);
       if (t.layer >= 0 && t.layer < NL) {
         in.layers[static_cast<size_t>(t.layer)].dense += t.info->nbytes;
-        if (is_tp_sharded_dense(t.info->name)) in.layers[static_cast<size_t>(t.layer)].dense_sharded += t.info->nbytes;
+        if (vx::plan::tp_shardable_dense(t.info->name, shc_in)) in.layers[static_cast<size_t>(t.layer)].dense_sharded += t.info->nbytes;
         in.layers[static_cast<size_t>(t.layer)].hc_q8_save += q8_save;
       } else if (t.layer < 0) {
         in.head_bytes += t.info->nbytes;
@@ -1152,7 +1134,13 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   if (!base) {
     cfg.expert_vram_gb = parse_double_strict(get("expert-vram-gb", std::to_string(cfg.expert_vram_gb)), "--expert-vram-gb");
     cfg.expert_ram_gb = parse_double_strict(get("expert-ram-gb", std::to_string(cfg.expert_ram_gb)), "--expert-ram-gb");
-    cfg.ple_cache_gb = parse_double_strict(get("ple-cache-gb", std::to_string(cfg.ple_cache_gb)), "--ple-cache-gb");
+    const std::string ple_raw = get("ple-cache-gb", std::to_string(cfg.ple_cache_gb));
+    if (ple_raw == "auto" || ple_raw == "AUTO") {
+      cfg.ple_cache_gb = 0.5;
+      cfg.ple_cache_explicit = false;
+    } else {
+      cfg.ple_cache_gb = parse_double_strict(ple_raw, "--ple-cache-gb");
+    }
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
     if (options.count("mode")) {
       const kern::ModePreset mp = kern::parse_mode_preset(get("mode", "default"), "--mode");
@@ -1334,18 +1322,9 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   }
   const int NL_span = layer_end - layer_begin;
   const bool has_head = is_last && (layer_end == NL);
-  const char* env_tpd = std::getenv("VX_TP_DENSE");
   const char* env_shc_p = std::getenv("VX_TP_SHARD_HC");
   const bool shc_p = (is_first && has_head) && env_shc_p && *env_shc_p && std::atoi(env_shc_p) != 0;
-  const bool tp_dense_on =
-      (!env_tpd || !*env_tpd || std::atoi(env_tpd) != 0) &&
-      in.k_heads > 0 && in.k_heads % K == 0 && in.v_heads > 0 && in.v_heads % K == 0 &&
-      in.q_heads > 0 && in.q_heads % K == 0 &&
-      in.kv_heads > 0 && (in.kv_heads % K == 0 || K % in.kv_heads == 0) &&
-      (!in.vd || ((in.k_heads / K) * in.vd) % 256 == 0) &&
-      (!in.hd || ((in.q_heads / K) * in.hd) % 256 == 0) &&
-      (!shc_p || (in.hc_count > 0 && in.hc_count % K == 0)) &&
-      (!has_head || (in.vocab > 0 && in.vocab % K == 0 && (in.vocab / K) % 4 == 0));
+  const bool tp_dense_on = vx::plan::tp_dense_supported(in, K, shc_p, has_head);
   const bool has_ple = (in.ple_layer >= layer_begin && in.ple_layer < layer_end);
   uint64_t dense_repl = has_ple ? in.ple_bytes : 0;
   uint64_t dense_sh = 0;

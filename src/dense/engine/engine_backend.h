@@ -5,8 +5,10 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 
-#include "engine/hybrid_engine.h"
+#include "core/error.h"
+#include "dense/engine/hybrid_engine.h"
 
 namespace axd::engine {
 
@@ -58,19 +60,33 @@ class EngineBackend {
                                std::span<const MultimodalEmbedSpan> mm_spans,
                                bool keep_device_logits) = 0;
 
-  virtual int max_batch_tokens() const { return kPrefillChunkSize; }
+  virtual int max_batch_tokens() const {
+    const int mb = stats().max_batch;
+    return (mb > 0) ? mb : kPrefillChunkSize;
+  }
   virtual bool supports_batched_prefill() const { return false; }
 
   virtual int prefill_batch(std::span<const BatchPrefillSlice> slices,
                             int32_t* argmax_out,
                             bool keep_device_logits) {
     int n_fin = 0;
+    size_t last_fin = 0;
+    for (size_t i = 0; i < slices.size(); ++i) {
+      if (slices[i].compute_logits) {
+        ++n_fin;
+        last_fin = i;
+      }
+    }
+    // Base sequential fallback can only keep device logits when at most one slice requests them AND it runs last.
+    if (keep_device_logits && n_fin > 0 && (n_fin > 1 || last_fin + 1 != slices.size())) {
+      vx::fail("EngineBackend::prefill_batch: sequential fallback cannot preserve device logits for {} finished / {} slices",
+               n_fin, slices.size());
+    }
     for (size_t i = 0; i < slices.size(); ++i) {
       const auto& sl = slices[i];
       const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
                                        keep_device_logits && sl.compute_logits);
       if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
-      if (sl.compute_logits) ++n_fin;
     }
     return n_fin;
   }
@@ -132,22 +148,61 @@ class EngineBackend {
                                           const GpuSparseSub& sub, double u_rand,
                                           const uint64_t* row_mask, int mask_words) = 0;
 
+  virtual bool supports_gpu_dense_residual(int /*draft_device*/) const { return false; }
+
+  virtual int32_t sample_gpu_dense_residual_row(int /*row*/, const float* /*d_draft_row*/,
+                                                float /*draft_mult*/, float /*draft_softcap*/,
+                                                float /*draft_row_max*/, double /*draft_row_Z*/,
+                                                float /*temperature*/, float /*min_p*/,
+                                                float /*target_row_max*/, double /*target_row_Z*/,
+                                                double /*u_rand*/,
+                                                const uint64_t* /*row_mask*/, int /*mask_words*/) {
+    return 0;
+  }
+
   virtual void commit_tree_path(std::span<const int32_t> accepted_nodes) = 0;
 
   virtual void prefetch_layer0_dma() = 0;
 
   virtual void configure_target_taps(std::span<const int32_t> layer_ids,
-                                     PrefillTapCallback on_prefill_chunk) = 0;
+                                     PrefillTapCallback on_prefill_chunk,
+                                     int min_prefill_tap_pos = 0) = 0;
   virtual const uint16_t* tap_buffer_bf16() const = 0;
   virtual int tap_concat_dim() const = 0;
 
   virtual SharedHeadView shared_output_head() const = 0;
+  virtual SharedHeadView shared_output_head_rank(int rank) const {
+    return (rank == 0) ? shared_output_head() : SharedHeadView{};
+  }
+  virtual SharedHeadView shared_output_head_shard(int rank, int* out_v0 = nullptr) const {
+    if (out_v0) *out_v0 = 0;
+    return (rank == 0) ? shared_output_head() : SharedHeadView{};
+  }
   virtual void dequant_token_embedding(int32_t token_id, float* out_f32, float scale) const = 0;
+
+  virtual int tp_world() const { return 1; }
+  virtual int tp_device(int rank) const { return (rank == 0) ? device() : -1; }
+  virtual bool tp_p2p_active() const { return false; }
+  virtual std::string tp_link_label() const { return "single-gpu"; }
+  virtual DualRankExecutor* tp2_executor() const { return nullptr; }
+  virtual bool supports_dflash() const { return true; }
+  virtual const uint16_t* tap_buffer_bf16_rank(int rank) const {
+    return (rank == 0) ? tap_buffer_bf16() : nullptr;
+  }
 };
 
 std::unique_ptr<EngineBackend> make_fitq1_engine_backend(const fitq::Fitq1DenseWeights& weights,
                                                          const plan::SplitPlan& split_plan,
                                                          const EngineConfig& cfg,
                                                          StageSlice stage = {});
+
+bool can_use_fitq1_tp2(const fitq::Fitq1DenseWeights& weights,
+                       const plan::SplitPlan& split_plan,
+                       const EngineConfig& cfg,
+                       std::string* why_not = nullptr);
+
+std::unique_ptr<EngineBackend> make_fitq1_tp2_engine_backend(const fitq::Fitq1DenseWeights& weights,
+                                                             const plan::SplitPlan& split_plan,
+                                                             const EngineConfig& cfg);
 
 }  // namespace axd::engine

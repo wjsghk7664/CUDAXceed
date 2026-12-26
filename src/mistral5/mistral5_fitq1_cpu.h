@@ -14,14 +14,16 @@ namespace vx::mistral5::fitq1_cpu {
 enum class CpuIsa : uint8_t {
   Scalar = 0,
   Avx2 = 1,
+  AvxVnni = 2,
+  Avx512Vnni = 3,
 };
 
-// Runtime ISA selection (honors VX_CPU_ISA=auto|avx2|scalar and platform::cpu_info().isa).
+// Runtime ISA selection (honors VX_CPU_ISA=auto|vnni|avx512vnni|avxvnni|avx2|scalar and platform::isa_flags()).
 CpuIsa select_cpu_isa();
 const char* cpu_isa_name(CpuIsa isa);
 
 // Recommended physical-core worker count (honors VX_M5_CPU_THREADS; leaves 1 core for GPU driver on >= 6-core CPUs).
-int default_cpu_threads();
+int default_cpu_threads(bool include_e_cores = false);
 
 // Zero-copy host descriptor for one FITQ 1.0 routed MoE expert (Up [exp_ff, D_lat] + Down [D_lat, exp_ff]).
 struct HostExpertDesc {
