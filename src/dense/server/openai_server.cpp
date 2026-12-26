@@ -2405,8 +2405,8 @@ void MuseOutputStreamParser::emit_user_text(std::string_view text, MuseParsedChu
   }
 }
 
-void MuseOutputStreamParser::flush_segment_body(MuseParsedChunk& out) {
-  const std::string rem = dec_.flush();
+void MuseOutputStreamParser::flush_segment_body(MuseParsedChunk& out, bool truncated) {
+  const std::string rem = dec_.flush(truncated);
   if (mode_ == Mode::Header) {
     header_buf_ += rem;
     return;
@@ -2496,9 +2496,9 @@ void MuseOutputStreamParser::push_token(int32_t tok_id, MuseParsedChunk& out) {
   emit_user_text(piece, out, /*final_flush=*/false);
 }
 
-void MuseOutputStreamParser::finish(MuseParsedChunk& out) {
+void MuseOutputStreamParser::finish(MuseParsedChunk& out, bool truncated) {
   out = MuseParsedChunk{};
-  flush_segment_body(out);
+  flush_segment_body(out, truncated);
   header_buf_.clear();
 }
 
@@ -2804,10 +2804,10 @@ void Gemma4OutputStreamParser::push_text(std::string_view text, MuseParsedChunk&
   process(out, /*final_flush=*/false);
 }
 
-void Gemma4OutputStreamParser::finish(MuseParsedChunk& out) {
+void Gemma4OutputStreamParser::finish(MuseParsedChunk& out, bool truncated) {
   out = MuseParsedChunk{};
   if (dec_) {
-    const std::string rem = dec_->flush();
+    const std::string rem = dec_->flush(truncated);
     if (!rem.empty()) buf_.append(rem);
   }
   process(out, /*final_flush=*/true);
@@ -5297,18 +5297,22 @@ bool OpenAIServer::run_canonical_chat(
     return false;
   }
 
+  const int generated_total = static_cast<int>(job_res.spec.tokens.size());
+  const bool truncated = reached_generation_limit(
+      generated_total, requested_max_new_tokens, job_res.spec.hit_stop_token, stop_filter.hit_stop(),
+      stopped_on_single_tool, job_res.spec.stopped_by_callback);
   if (muse_parser) {
     MuseParsedChunk tail;
-    muse_parser->finish(tail);
+    muse_parser->finish(tail, truncated);
     (void)dispatch_muse_chunk_inline(
         tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
   } else if (gemma4_parser) {
     MuseParsedChunk tail;
-    gemma4_parser->finish(tail);
+    gemma4_parser->finish(tail, truncated);
     (void)dispatch_muse_chunk_inline(
         tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
   } else if (tag_parser) {
-    const std::string ctail = content_dec.flush();
+    const std::string ctail = content_dec.flush(truncated);
     if (!ctail.empty()) {
       MuseParsedChunk ch1;
       tag_parser->push_text(ctail, ch1);
@@ -5320,7 +5324,7 @@ bool OpenAIServer::run_canonical_chat(
     (void)dispatch_muse_chunk_inline(
         tail, stop_filter, fmt_opts.parallel_tool_calls, out_res, emit_pair, emit_tool, /*is_final_flush=*/true);
   } else {
-    const std::string ctail = content_dec.flush();
+    const std::string ctail = content_dec.flush(truncated);
     if (!ctail.empty()) {
       std::string safe;
       (void)stop_filter.push(ctail, safe);
@@ -5354,7 +5358,6 @@ bool OpenAIServer::run_canonical_chat(
   out_res.prompt_tokens = prompt_len;
   out_res.reused_prefix_tokens = std::max(0, job_res.spec.reused_prefix_tokens);
   out_res.matched_stop = stop_filter.matched_stop();
-  const int generated_total = static_cast<int>(job_res.spec.tokens.size());
   out_res.completion_tokens = std::max(0, generated_total - (job_res.spec.hit_stop_token ? 1 : 0));
   finalize_canonical_stop_reason(out_res, generated_total, requested_max_new_tokens,
                                  job_res.spec.hit_stop_token, stop_filter.hit_stop(),
@@ -6936,16 +6939,17 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       }
     };
 
+    const bool truncated = !res.hit_stop_token && !cs.stop_filter.hit_stop() && cs.acc_tool_calls.empty();
     if (cs.muse_parser) {
       MuseParsedChunk tail;
-      cs.muse_parser->finish(tail);
+      cs.muse_parser->finish(tail, truncated);
       flush_parsed_tail(tail, true);
     } else if (cs.gemma4_parser) {
       MuseParsedChunk tail;
-      cs.gemma4_parser->finish(tail);
+      cs.gemma4_parser->finish(tail, truncated);
       flush_parsed_tail(tail, true);
     } else if (cs.tag_parser) {
-      const std::string ctail = cs.content_dec.flush();
+      const std::string ctail = cs.content_dec.flush(truncated);
       if (!ctail.empty()) {
         MuseParsedChunk ch1;
         cs.tag_parser->push_text(ctail, ch1);
@@ -6955,7 +6959,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       cs.tag_parser->finish(tail);
       flush_parsed_tail(tail, true);
     } else {
-      const std::string ctail = cs.content_dec.flush();
+      const std::string ctail = cs.content_dec.flush(truncated);
       if (!ctail.empty()) {
         std::string emit_tail;
         (void)cs.stop_filter.push(ctail, emit_tail);
@@ -7420,7 +7424,8 @@ bool OpenAIServer::handle_text_completions(uintptr_t sock_handle, const std::str
   for (int i = 0; i < total_choices; ++i) {
     auto& ctx = *ctxs[static_cast<size_t>(i)];
     const auto& res = results[static_cast<size_t>(i)].spec;
-    const std::string ctail = ctx.dec.flush();
+    const bool truncated = !res.hit_stop_token && !ctx.stop_filter.hit_stop();
+    const std::string ctail = ctx.dec.flush(truncated);
     if (!ctail.empty()) {
       std::string emit_tail;
       (void)ctx.stop_filter.push(ctail, emit_tail);
