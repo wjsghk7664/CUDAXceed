@@ -91,3 +91,14 @@ All 10 derivative repositories are synced deterministically from `CUDAXceed v1.0
 | **`AdaXceed-Dense`** | Lean Dense/VLM | `sm_89` (`ada;ampere;portable`) | `adx` + `vx` | `v0.1.0` → **`v1.0.0`** |
 | **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a` (`blackwell;ampere;portable`) | `vx` (+ suite) | *(Initial)* → **`v1.0.0`** |
 | **`BlackwellXceed-Dense`** | Lean Dense/VLM | `sm_120a/121a` (`blackwell;ampere;portable`) | `bxd` + `vx` | `v0.4.0` → **`v1.0.0`** |
+
+---
+
+## 6. Community Contributors
+
+Thank you to the external contributors whose pull requests and hardware measurements helped strengthen the `v1.0.0` ecosystem:
+
+- **`@moamoa-code`**: `AmpereXceed-Dense#3` (`kWTiles=4` + `carveout=100` for `kCodeT6` & high-SM Split-K) and `AmpereXceed-Dense#4` (opt-in bit-exact GPU packed→scaled-plain8 unpack).
+- **`@roger-`**: `VoltaXceed-Dense#8` (Split-K Flash-Decoding gated by `VXD_DECODE_SPLIT`).
+- **`@canyn-8`**: `BlackwellXceed-Dense#4` (RTX 5070 Ti 16 GB Win16G benchmarks and reproduction guide in `docs/rtx5070ti-win16g.md`).
+- **`@USSUERNAME`**: `VoltaXceed#63` (sparse VTQ MoE prefill skip-cuBLAS optimization) and `VoltaXceed#58` (token logprobs).

@@ -91,3 +91,14 @@
 | **`AdaXceed-Dense`** | 轻量 Dense/VLM | `sm_89`（`ada;ampere;portable`） | `adx` + `vx` | `v0.1.0` → **`v1.0.0`** |
 | **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a`（`blackwell;ampere;portable`） | `vx`（+ 全套件） | *（首发）* → **`v1.0.0`** |
 | **`BlackwellXceed-Dense`** | 轻量 Dense/VLM | `sm_120a/121a`（`blackwell;ampere;portable`） | `bxd` + `vx` | `v0.4.0` → **`v1.0.0`** |
+
+---
+
+## 6. 社区贡献者致谢
+
+感谢以下外部贡献者的 Pull Request 与实机测试数据，进一步完善了 `v1.0.0` 全生态质量：
+
+- **`@moamoa-code`**：`AmpereXceed-Dense#3`（面向 `kCodeT6` 的 `kWTiles=4` + `carveout=100` 与高 SM 数 Split-K）以及 `AmpereXceed-Dense#4`（可选比特精确 GPU packed→scaled-plain8 解包）。
+- **`@roger-`**：`VoltaXceed-Dense#8`（由 `VXD_DECODE_SPLIT` 门控的 Split-K Flash-Decoding）。
+- **`@canyn-8`**：`BlackwellXceed-Dense#4`（RTX 5070 Ti 16 GB Win16G 实测基准与 `docs/rtx5070ti-win16g.md` 复现指南）。
+- **`@USSUERNAME`**：`VoltaXceed#63`（稀疏 VTQ MoE 预填充跳过 cuBLAS 优化）以及 `VoltaXceed#58`（Token logprobs）。

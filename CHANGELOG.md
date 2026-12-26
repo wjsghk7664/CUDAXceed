@@ -27,6 +27,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 - **Verified Benchmarks, 3-Lane E2E QA & Codex PR Review Gate (`P0=0 / P1=0`)**:
   - Verified across **12 physical full-TDP rigs / 13 master summary profiles** (`sparkDash` + `sparkDash-KO`, `CUPTI dropped=0`, `<2%` physical-roofline convergence).
   - Linux 6-arch (`70;75;80;86;89;120a`, GCC 13.3, `-DVX_WERROR=ON`) **247/247** targets & Windows MSVC 19.44 `/W4 /WX` **236/236** targets, **30/30 CTest**, **178/178** 3-Lane Real-World E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, 3 rounds + final 5 P1 closures → **`P0=0 / P1=0`**).
+- **Community Acknowledgements**: Thanks to `@moamoa-code` (`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K tuning & opt-in GPU packed→scaled-plain8 unpack), `@roger-` (`VoltaXceed-Dense#8` Split-K Flash-Decoding gated by `VXD_DECODE_SPLIT`), `@canyn-8` (`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G benchmarks & reproduction guide), and `@USSUERNAME` (`VoltaXceed#63` sparse VTQ MoE prefill skip-cuBLAS optimization & `VoltaXceed#58` token logprobs).
 - **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release across `CUDAXceed` and all 10 architecture forks.
 
 ### 한국어
@@ -44,6 +45,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 - **실측 벤치마크, 3-Lane E2E QA & Codex PR 리뷰 게이트 (`P0=0 / P1=0`)**:
   - **12대 정격 TDP 실장비 / 13개 마스터 요약 프로필**(`sparkDash` + `sparkDash-KO`, `CUPTI dropped=0`, `<2%` 물리 루프라인 수렴) 실측을 완료했습니다.
   - Linux 6-아키텍처(`70;75;80;86;89;120a`, GCC 13.3, `-DVX_WERROR=ON`) **247/247** 타겟 및 Windows MSVC 19.44 `/W4 /WX` **236/236** 타겟, **30/30 CTest**, **178/178** 3-Lane 실사용 E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, 3라운드 + 최종 P1 5건 종결 → **`P0=0 / P1=0`**)를 모두 통과했습니다.
+- **커뮤니티 기여자 감사**: `@moamoa-code`(`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K 튜닝 및 옵트인 GPU packed→scaled-plain8 언팩), `@roger-`(`VoltaXceed-Dense#8` `VXD_DECODE_SPLIT` 기반 Split-K Flash-Decoding), `@canyn-8`(`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G 벤치마크 및 재현 가이드), `@USSUERNAME`(`VoltaXceed#63` 희소 VTQ MoE 프리필 skip-cuBLAS 최적화 및 `VoltaXceed#58` 토큰 logprobs) 기여에 감사드립니다.
 - **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에서 `CUDAXceed` 및 10개 아키텍처 포크 전체에 반영될 예정입니다.
 
 ### 简体中文
@@ -61,6 +63,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 - **实测基准、3-Lane 端到端 QA 与 Codex PR 审查门禁（`P0=0 / P1=0`）**：
   - 完成 **12 套满 TDP 物理平台 / 13 份主汇总实测档案**（`sparkDash` + `sparkDash-KO`，`CUPTI dropped=0`，`<2%` 物理屋顶线收敛）。
   - 通过 Linux 6 架构（`70;75;80;86;89;120a`，GCC 13.3，`-DVX_WERROR=ON`）**247/247** 目标与 Windows MSVC 19.44 `/W4 /WX` **236/236** 目标、**30/30 CTest**、**178/178** 3-Lane 真实场景端到端 QA（`0 failed`），以及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，3 轮 + 最终 5 项 P1 闭环 → **`P0=0 / P1=0`**）。
+- **社区贡献者致谢**：感谢 `@moamoa-code`（`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K 调优与可选 GPU packed→scaled-plain8 解包）、`@roger-`（`VoltaXceed-Dense#8` 由 `VXD_DECODE_SPLIT` 门控的 Split-K Flash-Decoding）、`@canyn-8`（`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G 基准测试与复现指南）以及 `@USSUERNAME`（`VoltaXceed#63` 稀疏 VTQ MoE 预填充跳过 cuBLAS 优化与 `VoltaXceed#58` Token logprobs）。
 - **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中覆盖 `CUDAXceed` 与全部 10 个架构分支。
 
 ### 日本語
@@ -78,6 +81,7 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 - **検証済みベンチマーク・3-Lane E2E QA・Codex PR レビューゲート（`P0=0 / P1=0`）**：
   - **12 物理フル TDP リグ / 13 マスターサマリープロファイル**（`sparkDash` + `sparkDash-KO`、`CUPTI dropped=0`、`<2%` 物理ルーフライン収束）で実測検証を完了しました。
   - Linux 6 アーキテクチャ（`70;75;80;86;89;120a`、GCC 13.3、`-DVX_WERROR=ON`）**247/247** ターゲットおよび Windows MSVC 19.44 `/W4 /WX` **236/236** ターゲット、**30/30 CTest**、**178/178** 3-Lane 実運用 E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、3 ラウンド + 最終 5 件の P1 解消 → **`P0=0 / P1=0`**）を通過しました。
+- **コミュニティコントリビューターへの感謝**：`@moamoa-code`（`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K 最適化およびオプトイン GPU packed→scaled-plain8 アンパック）、`@roger-`（`VoltaXceed-Dense#8` `VXD_DECODE_SPLIT` 制御の Split-K Flash-Decoding）、`@canyn-8`（`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G 実測ベンチマークおよび再現ガイド）、`@USSUERNAME`（`VoltaXceed#63` スパース VTQ MoE プリフィルの cuBLAS スキップ最適化および `VoltaXceed#58` トークン logprobs）の各貢献に感謝いたします。
 - **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは、次期 **`v1.1`** パッチ/マイナーリリースにて `CUDAXceed` および全 10 アーキテクチャフォークへ導入予定です。
 
 ---

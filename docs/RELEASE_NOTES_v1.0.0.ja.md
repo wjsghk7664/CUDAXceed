@@ -91,3 +91,14 @@
 | **`AdaXceed-Dense`** | 軽量 Dense/VLM | `sm_89`（`ada;ampere;portable`） | `adx` + `vx` | `v0.1.0` → **`v1.0.0`** |
 | **`BlackwellXceed`** | MoE + Dense | `sm_100a/120a/121a`（`blackwell;ampere;portable`） | `vx`（+ スイート） | *（初回）* → **`v1.0.0`** |
 | **`BlackwellXceed-Dense`** | 軽量 Dense/VLM | `sm_120a/121a`（`blackwell;ampere;portable`） | `bxd` + `vx` | `v0.4.0` → **`v1.0.0`** |
+
+---
+
+## 6. コミュニティコントリビューターへの感謝
+
+`v1.0.0` エコシステムの品質向上に協力してくださった外部コントリビューターの皆様に感謝いたします：
+
+- **`@moamoa-code`**：`AmpereXceed-Dense#3`（`kCodeT6` 向け `kWTiles=4` + `carveout=100` および高 SM Split-K）および `AmpereXceed-Dense#4`（オプトイン・ビット完全一致 GPU packed→scaled-plain8 アンパック）。
+- **`@roger-`**：`VoltaXceed-Dense#8`（`VXD_DECODE_SPLIT` 制御の Split-K Flash-Decoding）。
+- **`@canyn-8`**：`BlackwellXceed-Dense#4`（RTX 5070 Ti 16 GB Win16G 実測ベンチマークおよび `docs/rtx5070ti-win16g.md` 再現ガイド）。
+- **`@USSUERNAME`**：`VoltaXceed#63`（スパース VTQ MoE プリフィルの cuBLAS スキップ最適化）および `VoltaXceed#58`（トークン logprobs）。
