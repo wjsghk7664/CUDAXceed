@@ -68,7 +68,7 @@
 | **真机 V100 MoE 与 Dense HTTP/SSE 压测** | Tesla V100（`sm_70`），`VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw` 与 Dense 服务 | `reasoning_effort="none"` 与 `"medium"` HTTP `200`，`SIGINT` 干净退出（`rc=0`），Dense HTTP/SSE 压测 **`11/11` PASS** |
 | **Windows MSVC + CUDA 12.9 构建与 CTest** | MSVC 19.44 `/W4 /WX` + CUDA 12.9（`sm_86`，`--compress-mode=size`，RTX 3060 12 GB WDDM） | **242/242 步骤**，`0` 错误，`0` MSVC 警告，压缩后 `vx.exe` = **`101.03 MiB`**，**30/30 CTest PASS**（`3,262` 项服务协议校验、`axd-host-tests` `0` 失败、`vx-pull-offline` PASS），独立运行 + Windows 多入口 `argv[0]` 分发 PASS |
 | **真机 Windows RTX 3060 功能验证** | Windows 11，RTX 3060 12 GB（`sm_86` WDDM） | `vx dense kcheck` **`0 failure(s)`**（`30/30` Suite 7a + `196/196` Fast-GEMV），`vx gpu-kcheck --synthetic` **`0 failure(s)`**，韩文 UTF-8 路径 `fopen_utf8` **PASS**（`0 \ufffd`），非回环 fail-closed **PASS**，PowerShell AST **`0` 错误** |
-| **发布前 PR 审查门禁** | Codex PR 审查门禁 v2.1（`gpt-6.3-astra`） | Round 1（`max`，`-s read-only`）已完成（**9/9** 已核实 P1 全部闭环）；Round 2（`resume`）将在分支同步后作为打标前最终合并门禁执行 |
+| **发布前 PR 审查门禁** | Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，上限 3 轮）+ 最终自审 | Round 1（`9/9` P1 闭环）· Round 2（`4/4` P1 闭环）· Round 3 全新会话（`1` P0 + `7` P1 + `2` P2 闭环 + 两阶段 Dense 委派简化）→ 最终 Linux/Windows `-Werror`/`/WX` + CTest + 逐行自审 **`P0=0 / P1=0`** |
 
 ---
 

@@ -87,6 +87,30 @@ std::string format_req_spec_diagnostic(int spec_window,
                                        bool constrained_tool_grammar,
                                        bool tools_active);
 }  // namespace axd::server
+namespace axd::cli {
+int plan_dense_delegation(std::string_view cmd,
+                          int argc,
+                          char** argv,
+                          std::vector<std::string>& out_dense_args,
+                          std::string& out_candidate_model,
+                          std::string& out_error);
+bool resolve_dense_serve_cli_for_test(const std::vector<std::string>& raw_args,
+                                      bool& out_allow_unauth,
+                                      bool& out_no_vision,
+                                      bool& out_no_drafter,
+                                      bool& out_exact_fp32,
+                                      bool& out_kv_q8,
+                                      bool& out_kv_fp4,
+                                      int& out_port,
+                                      std::string& out_error);
+}  // namespace axd::cli
+#if defined(AXD_HAVE_CUDA)
+namespace axd::spec {
+void softmax_sample_probs_single_slot(const float* logits, int V, float temp,
+                                      float top_p, int top_k, float min_p,
+                                      std::vector<float>& probs);
+}  // namespace axd::spec
+#endif
 #include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
@@ -4441,6 +4465,258 @@ void test_v101_codex_r1_fixes() {
   std::printf(" [PASS] v1.0.1 Codex R1/R2 Fixes (DFlash Paged-KV Clamp, BoundedStreamQueue, Gemma 4 Prefill, CWD Split GGUF)\n");
 }
 
+void test_v101_codex_r3_lane2_fixes() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / ("vx_r3_lane2_" + std::to_string(vx::platform::now_ns()));
+  std::error_code ec;
+  fs::create_directories(tmp_dir, ec);
+  struct TmpDirGuard {
+    fs::path dir;
+    ~TmpDirGuard() {
+      std::error_code gec;
+      fs::remove_all(dir, gec);
+    }
+  } guard{tmp_dir};
+
+  auto write_cfg = [&](const std::string& name, const std::string& json_body) -> std::string {
+    const fs::path p = tmp_dir / name;
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs << json_body;
+    return vx::platform::path_to_utf8(p);
+  };
+
+  auto run_plan = [](std::string_view cmd,
+                     std::vector<std::string> args,
+                     std::vector<std::string>& dense_args,
+                     std::string& cand_model,
+                     std::string& err) -> int {
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& s : args) argv.push_back(s.data());
+    argv.push_back(nullptr);
+    return axd::cli::plan_dense_delegation(
+        cmd, static_cast<int>(args.size()), argv.data(), dense_args, cand_model, err);
+  };
+
+  // 1. P1-1: Explicit `=false` CLI flags override `--config` `true` in BOTH delegation and axd_main.
+  {
+    const std::string cfg_bools = write_cfg(
+        "bools.json",
+        R"({"allow-unauthenticated": true, "no-vision": true, "no-drafter": true, "port": 8090})");
+
+    bool allow_unauth = false, no_vision = false, no_drafter = false;
+    bool exact_fp32 = false, kv_q8 = false, kv_fp4 = false;
+    int port = 0;
+    std::string err;
+
+    // Without CLI overrides, config `true` values apply.
+    const bool ok_cfg = axd::cli::resolve_dense_serve_cli_for_test(
+        {"vx", "serve", "m.gguf", "--config", cfg_bools},
+        allow_unauth, no_vision, no_drafter, exact_fp32, kv_q8, kv_fp4, port, err);
+    AXD_EXPECT(ok_cfg && allow_unauth && no_vision && no_drafter && port == 8090,
+               "R3 P1-1: --config truthy booleans apply when CLI does not override");
+
+    // Direct axd CLI with `=false` / `=0` / `=off` overrides config `true` (both before and after --config).
+    const bool ok_ov1 = axd::cli::resolve_dense_serve_cli_for_test(
+        {"vx", "serve", "m.gguf", "--config", cfg_bools,
+         "--allow-unauthenticated=false", "--no-vision=0", "--no-drafter=off"},
+        allow_unauth, no_vision, no_drafter, exact_fp32, kv_q8, kv_fp4, port, err);
+    AXD_EXPECT(ok_ov1 && !allow_unauth && !no_vision && !no_drafter && port == 8090,
+               "R3 P1-1: explicit =false/=0/=off after --config overrides config true");
+
+    const bool ok_ov2 = axd::cli::resolve_dense_serve_cli_for_test(
+        {"vx", "serve", "--allow-unauthenticated=false", "--no-vision=false", "--no-drafter=false",
+         "--config", cfg_bools, "m.gguf"},
+        allow_unauth, no_vision, no_drafter, exact_fp32, kv_q8, kv_fp4, port, err);
+    AXD_EXPECT(ok_ov2 && !allow_unauth && !no_vision && !no_drafter,
+               "R3 P1-1: explicit =false before --config overrides config true");
+
+    // End-to-end through `vx serve` Dense delegation -> `axd_main` parser.
+    std::vector<std::string> dense_args;
+    std::string cand_model;
+    const int rc = run_plan(
+        "serve",
+        {"vx", "serve", "m.gguf", "--config", cfg_bools,
+         "--allow-unauthenticated=false", "--no-vision=false", "--no-drafter=false"},
+        dense_args, cand_model, err);
+    AXD_EXPECT(rc == 1 && cand_model == "m.gguf",
+               "R3 P1-1: Dense delegation succeeds for --config + =false overrides");
+    const bool ok_del = axd::cli::resolve_dense_serve_cli_for_test(
+        dense_args, allow_unauth, no_vision, no_drafter, exact_fp32, kv_q8, kv_fp4, port, err);
+    AXD_EXPECT(ok_del && !allow_unauth && !no_vision && !no_drafter,
+               "R3 P1-1: delegated Dense argv preserves explicit =false over --config true");
+  }
+
+  // 2. P1-2: Config-aware Dense delegation keeps `port=0` / `port-file` / Unified-only config on Unified.
+  {
+    const std::string cfg_ephem = write_cfg("ephem.json", R"({"port": 0, "port-file": "server.port"})");
+    const std::string cfg_p0 = write_cfg("port0.json", R"({"port": 0})");
+    const std::string cfg_pf = write_cfg("portfile.json", R"({"port-file": "server.port"})");
+    const std::string cfg_uni = write_cfg("uni_only.json", R"({"temperature": 0.6})");
+
+    std::vector<std::string> dense_args;
+    std::string cand_model, err;
+    AXD_EXPECT(run_plan("serve", {"vx", "serve", "dense.gguf", "--kv", "i8", "--config", cfg_ephem},
+                        dense_args, cand_model, err) == 0,
+               "R3 P1-2: --config with port=0 and port-file stays on Unified path");
+    AXD_EXPECT(run_plan("serve", {"vx", "serve", "dense.gguf", "--config", cfg_p0},
+                        dense_args, cand_model, err) == 0,
+               "R3 P1-2: --config with port=0 (no CLI --port) stays on Unified path");
+    AXD_EXPECT(run_plan("serve", {"vx", "serve", "dense.gguf", "--port", "8081", "--config", cfg_p0},
+                        dense_args, cand_model, err) == 1,
+               "R3 P1-2: CLI --port 8081 overrides config port=0 and delegates cleanly");
+    AXD_EXPECT(run_plan("serve", {"vx", "serve", "dense.gguf", "--port", "8081", "--config", cfg_pf},
+                        dense_args, cand_model, err) == 0,
+               "R3 P1-2: --config with port-file stays on Unified path even when --port is non-zero");
+    AXD_EXPECT(run_plan("serve", {"vx", "serve", "dense.gguf", "--config", cfg_uni},
+                        dense_args, cand_model, err) == 0,
+               "R3 P1-2: --config with Unified-only serve option stays on Unified path");
+  }
+
+  // 3. P1-3: Order-independent `--mode exact` & `--kv` resolution (BOTH delegation & axd_main).
+  {
+    std::vector<std::string> d_a, d_b;
+    std::string m_a, m_b, e_a, e_b;
+
+    // Incompatible explicit KV (`q4`, `i8`, `--kv-q8`) rejected identically regardless of argument order.
+    const int rc_q4_a = run_plan("serve", {"vx", "serve", "m.gguf", "--kv", "q4", "--mode", "exact"}, d_a, m_a, e_a);
+    const int rc_q4_b = run_plan("serve", {"vx", "serve", "m.gguf", "--mode", "exact", "--kv", "q4"}, d_b, m_b, e_b);
+    AXD_EXPECT(rc_q4_a == -1 && rc_q4_b == -1 && e_a == e_b && !e_a.empty(),
+               "R3 P1-3: --kv q4 --mode exact and --mode exact --kv q4 reject identically");
+
+    const int rc_i8_a = run_plan("serve", {"vx", "serve", "m.gguf", "--kv-q8", "--mode", "exact"}, d_a, m_a, e_a);
+    const int rc_i8_b = run_plan("serve", {"vx", "serve", "m.gguf", "--mode", "exact", "--kv-q8"}, d_b, m_b, e_b);
+    AXD_EXPECT(rc_i8_a == -1 && rc_i8_b == -1 && e_a == e_b,
+               "R3 P1-3: --kv-q8 --mode exact and --mode exact --kv-q8 reject identically");
+
+    // Compatible combinations (`--mode exact`, `--mode exact --kv f16`, `--kv f16 --mode exact`, `--kv auto`)
+    // ALL resolve identically to exact_fp32=true and FP16 KV (kv_q8=false, kv_fp4=false).
+    const std::vector<std::vector<std::string>> exact_orders = {
+        {"vx", "serve", "m.gguf", "--mode", "exact"},
+        {"vx", "serve", "m.gguf", "--mode", "exact", "--kv", "f16"},
+        {"vx", "serve", "m.gguf", "--kv", "f16", "--mode", "exact"},
+        {"vx", "serve", "m.gguf", "--mode", "exact", "--kv", "auto"},
+        {"vx", "serve", "m.gguf", "--kv", "auto", "--mode", "exact"},
+    };
+    for (const auto& cmd_args : exact_orders) {
+      std::vector<std::string> d_out;
+      std::string cm, derr;
+      const int rc = run_plan("serve", cmd_args, d_out, cm, derr);
+      bool au = false, nv = false, nd = false, ef = false, q8 = true, fp4 = true;
+      int p = 0;
+      std::string perr;
+      const bool ok = (rc == 1) && axd::cli::resolve_dense_serve_cli_for_test(d_out, au, nv, nd, ef, q8, fp4, p, perr);
+      AXD_EXPECT(ok && ef && !q8 && !fp4,
+                 "R3 P1-3: compatible --mode exact + --kv resolves to exact_fp32=true, FP16 KV in any order");
+    }
+
+    // Direct `axd_main` also rejects `--mode exact` + `--kv q4` identically in either order.
+    bool au = false, nv = false, nd = false, ef = false, q8 = false, fp4 = false;
+    int p = 0;
+    std::string err1, err2;
+    const bool direct1 = axd::cli::resolve_dense_serve_cli_for_test(
+        {"vx", "serve", "m.gguf", "--kv", "q4", "--mode", "exact"}, au, nv, nd, ef, q8, fp4, p, err1);
+    const bool direct2 = axd::cli::resolve_dense_serve_cli_for_test(
+        {"vx", "serve", "m.gguf", "--mode", "exact", "--kv", "q4"}, au, nv, nd, ef, q8, fp4, p, err2);
+    AXD_EXPECT(!direct1 && !direct2 && err1 == err2 && !err1.empty(),
+               "R3 P1-3: direct axd_main rejects --mode exact + --kv q4 identically in either order");
+  }
+
+  // 4. P1-4: Single-slot sampler `min_p = 1.0f` parity with batch sampler.
+#if defined(AXD_HAVE_CUDA)
+  {
+    const float logits_distinct[3] = {2.0f, 1.0f, 0.0f};
+    std::vector<float> probs;
+    axd::spec::softmax_sample_probs_single_slot(
+        logits_distinct, 3, /*temp=*/1.0f, /*top_p=*/1.0f, /*top_k=*/2, /*min_p=*/1.0f, probs);
+    AXD_EXPECT(probs.size() == 3 && std::fabs(probs[0] - 1.0f) < 1e-6f &&
+                   probs[1] == 0.0f && probs[2] == 0.0f,
+               "R3 P1-4: single-slot min_p=1.0f filters strictly lower-probability tokens deterministically");
+
+    const float logits_tied[3] = {2.0f, 2.0f, 0.0f};
+    axd::spec::softmax_sample_probs_single_slot(
+        logits_tied, 3, /*temp=*/1.0f, /*top_p=*/1.0f, /*top_k=*/2, /*min_p=*/1.0f, probs);
+    AXD_EXPECT(probs.size() == 3 && std::fabs(probs[0] - 0.5f) < 1e-6f &&
+                   std::fabs(probs[1] - 0.5f) < 1e-6f && probs[2] == 0.0f,
+               "R3 P1-4: single-slot min_p=1.0f preserves exact ties at max_p");
+
+    axd::spec::softmax_sample_probs_single_slot(
+        logits_distinct, 3, /*temp=*/1.0f, /*top_p=*/0.0f, /*top_k=*/2, /*min_p=*/0.0f, probs);
+    AXD_EXPECT(probs.size() == 3 && std::fabs(probs[0] - 1.0f) < 1e-6f &&
+                   probs[1] == 0.0f && probs[2] == 0.0f,
+               "R3 P1-4: single-slot top_p=0.0f resolves deterministically to argmax");
+  }
+#endif
+
+  std::printf(" [PASS] v1.0.1 Codex R3 Lane 2 Fixes (=false over --config, Config-Aware Delegation, Order-Independent --mode exact, min_p=1.0 Parity)\n");
+}
+
+void test_v101_codex_r3_lane1_fixes() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_cache = fs::temp_directory_path() / "vx_r3_lane1_cache_test";
+  std::error_code ec;
+  fs::remove_all(tmp_cache, ec);
+  fs::create_directories(tmp_cache / "org__repo" / "Q8_0", ec);
+  struct CleanupGuard {
+    fs::path dir;
+    ~CleanupGuard() {
+      std::error_code gec;
+      fs::remove_all(dir, gec);
+    }
+  } guard{tmp_cache};
+
+  auto touch_file = [](const fs::path& p) {
+    std::ofstream ofs(p, std::ios::binary);
+    ofs << "GGUF_TEST";
+  };
+
+  // 1. P0-1: Quant subfolder included in immutable canonical cache ID; adding Q4_K_M never shifts Q8_0!
+  touch_file(tmp_cache / "org__repo" / "Q8_0" / "M-00001-of-00002.gguf");
+  touch_file(tmp_cache / "org__repo" / "Q8_0" / "M-00002-of-00002.gguf");
+  const auto list1 = axd::cli::list_cached_bundles(tmp_cache);
+  AXD_EXPECT(list1.size() == 1 && list1[0].id == "org__repo/Q8_0/M-00001-of-00002",
+             "R3 P0-1: canonical cache ID includes relative quant subfolder Q8_0/");
+
+  fs::create_directories(tmp_cache / "org__repo" / "Q4_K_M", ec);
+  touch_file(tmp_cache / "org__repo" / "Q4_K_M" / "M-00001-of-00002.gguf");
+  touch_file(tmp_cache / "org__repo" / "Q4_K_M" / "M-00002-of-00002.gguf");
+  const auto list2 = axd::cli::list_cached_bundles(tmp_cache);
+  bool has_q8 = false, has_q4 = false;
+  for (const auto& c : list2) {
+    if (c.id == "org__repo/Q8_0/M-00001-of-00002") has_q8 = true;
+    if (c.id == "org__repo/Q4_K_M/M-00001-of-00002") has_q4 = true;
+  }
+  AXD_EXPECT(list2.size() == 2 && has_q8 && has_q4,
+             "R3 P0-1: adding Q4_K_M/ preserves Q8_0 canonical ID with zero -2 collision shift");
+
+  // Ambiguous short ID `org__repo/M-00001-of-00002` MUST fail closed and delete NOTHING.
+  std::string removed_id, rm_err;
+  const bool amb_ok = axd::cli::remove_cached_bundle("org__repo/M-00001-of-00002", removed_id, rm_err, tmp_cache);
+  AXD_EXPECT(!amb_ok && !rm_err.empty() &&
+                 fs::exists(tmp_cache / "org__repo" / "Q4_K_M" / "M-00001-of-00002.gguf") &&
+                 fs::exists(tmp_cache / "org__repo" / "Q8_0" / "M-00001-of-00002.gguf"),
+             "R3 P0-1: ambiguous short ID rm fails closed and preserves all shards");
+
+  // 2. P1-5: Subdir split-GGUF filter resolves cleanly under repo directory.
+  const auto b_q4 = axd::cli::discover_local_bundle(
+      tmp_cache / "org__repo", false, false, tmp_cache, "Q4_K_M/M-00001-of-00002.gguf");
+  AXD_EXPECT(!b_q4.model_path.empty() && b_q4.shard_count == 2 && b_q4.shard_paths.size() == 2 &&
+                 b_q4.model_path.parent_path().filename() == "Q4_K_M",
+             "R3 P1-5: discover_local_bundle resolves subdir split-GGUF filter Q4_K_M/M-00001-of-00002.gguf");
+
+  // Exact full-ID rm removes ONLY Q8_0 shards and leaves Q4_K_M intact.
+  removed_id.clear();
+  rm_err.clear();
+  const bool exact_ok = axd::cli::remove_cached_bundle("org__repo/Q8_0/M-00001-of-00002", removed_id, rm_err, tmp_cache);
+  AXD_EXPECT(exact_ok && removed_id == "org__repo/Q8_0/M-00001-of-00002" &&
+                 !fs::exists(tmp_cache / "org__repo" / "Q8_0") &&
+                 fs::exists(tmp_cache / "org__repo" / "Q4_K_M" / "M-00001-of-00002.gguf") &&
+                 fs::exists(tmp_cache / "org__repo" / "Q4_K_M" / "M-00002-of-00002.gguf"),
+             "R3 P0-1: exact full-ID rm deletes only Q8_0, prunes empty Q8_0 dir, and preserves Q4_K_M");
+
+  std::printf(" [PASS] v1.0.1 Codex R3 Lane 1 Fixes (Immutable Relative Cache IDs, Ambiguous rm Guard, Subdir Split-GGUF)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -4468,6 +4744,8 @@ int main() {
     test_engram_adapter_vxeg_and_tree_gather();
     test_issue9_tools_spec_policy_and_diagnostics();
     test_v101_codex_r1_fixes();
+    test_v101_codex_r3_lane2_fixes();
+    test_v101_codex_r3_lane1_fixes();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

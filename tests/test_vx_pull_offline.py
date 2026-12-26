@@ -102,6 +102,32 @@ def test_split_gguf_widths_and_completeness(script_path: Path):
         raised_mixed = "incomplete split GGUF" in str(exc)
     assert raised_mixed, "mixed-width shards must not combine into a valid split group"
 
+    # 5) P1-6: _pick_next_serve_target scopes strictly to pulled files (never recommends preexisting larger Q8_0!)
+    with tempfile.TemporaryDirectory() as td:
+        cache_dir = Path(td)
+        (cache_dir / "Q8_0").mkdir()
+        (cache_dir / "Q4_K_M").mkdir()
+        q8_s1 = cache_dir / "Q8_0" / "Model-00001-of-00002.gguf"
+        q8_s2 = cache_dir / "Q8_0" / "Model-00002-of-00002.gguf"
+        q4_s1 = cache_dir / "Q4_K_M" / "Model-0001-of-0002.gguf"
+        q4_s2 = cache_dir / "Q4_K_M" / "Model-0002-of-0002.gguf"
+        q8_s1.write_bytes(b"8" * 4096)
+        q8_s2.write_bytes(b"8" * 4096)
+        q4_s1.write_bytes(b"4" * 512)
+        q4_s2.write_bytes(b"4" * 512)
+
+        kind, target = vp._pick_next_serve_target(cache_dir, "org/model", selected_paths=[q4_s1, q4_s2])
+        assert kind == "model", f"expected 'model', got {kind!r}"
+        assert target == q4_s1, f"expected Q4_K_M shard 1 ({q4_s1}), got {target}"
+
+        # Also test single-file Q4_K_M pulled into a cache with preexisting larger single Q8_0
+        q8_single = cache_dir / "Model-Q8_0.gguf"
+        q4_single = cache_dir / "Model-Q4_K_M.gguf"
+        q8_single.write_bytes(b"8" * 8192)
+        q4_single.write_bytes(b"4" * 1024)
+        kind2, target2 = vp._pick_next_serve_target(cache_dir, "org/model", selected_paths=[q4_single])
+        assert kind2 == "model" and target2 == q4_single, f"expected {q4_single}, got {target2}"
+
 
 def test_install_sh_asset_selection(repo_root: Path):
     """P1 #1: Verify scripts/install.sh guards every grep with `--` and selects assets across main + all 10 forks."""

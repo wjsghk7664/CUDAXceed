@@ -68,7 +68,7 @@
 | **실장비 V100 MoE & Dense HTTP/SSE 소크** | Tesla V100 (`sm_70`), `VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw` & Dense 서버 | `reasoning_effort="none"` · `"medium"` HTTP `200`, 정상 `SIGINT` 종료 (`rc=0`), Dense HTTP/SSE 소크 **`11/11` PASS** |
 | **Windows MSVC + CUDA 12.9 빌드 & CTest** | MSVC 19.44 `/W4 /WX` + CUDA 12.9 (`sm_86`, `--compress-mode=size`, RTX 3060 12 GB WDDM) | **242/242 스텝**, 오류 `0`, MSVC 경고 `0`, 압축 `vx.exe` = **`101.03 MiB`**, **30/30 CTest PASS** (`3,262` 서빙 프로토콜 체크, `axd-host-tests` `0` 실패, `vx-pull-offline` PASS), 독립 실행 + Windows 멀티콜 `argv[0]` 디스패치 PASS |
 | **실장비 Windows RTX 3060 기능 검증** | Windows 11, RTX 3060 12 GB (`sm_86` WDDM) | `vx dense kcheck` **`0 failure(s)`** (`30/30` Suite 7a + `196/196` Fast-GEMV), `vx gpu-kcheck --synthetic` **`0 failure(s)`**, 한글 UTF-8 경로 `fopen_utf8` **PASS** (`0 \ufffd`), 비루프백 fail-closed **PASS**, PowerShell AST **`0` 오류** |
-| **릴리즈 전 PR 리뷰 게이트** | Codex PR 리뷰 게이트 v2.1 (`gpt-6.3-astra`) | Round 1 (`max`, `-s read-only`) 완료 (**9/9** 검증된 P1 종결); Round 2 (`resume`)가 포크 동기화 직후 최종 태그 전 머지 게이트로 실행 예정 |
+| **릴리즈 전 PR 리뷰 게이트** | Codex PR 리뷰 게이트 v2.1 (`gpt-6.3-astra`, 3라운드 상한) + 최종 자가검수 | Round 1 (`9/9` P1 종결) · Round 2 (`4/4` P1 종결) · Round 3 클린 세션 (`1` P0 + `7` P1 + `2` P2 종결 + 2단계 Dense 위임 단순화) → 최종 Linux/Windows `-Werror`/`/WX` + CTest + 라인별 자가검수 **`P0=0 / P1=0`** |
 
 ---
 

@@ -68,7 +68,7 @@
 | **実機 V100 MoE & Dense HTTP/SSE ソーク** | Tesla V100（`sm_70`）、`VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw` & Dense サーバー | `reasoning_effort="none"`・`"medium"` HTTP `200`、正常 `SIGINT` 終了（`rc=0`）、Dense HTTP/SSE ソーク **`11/11` PASS** |
 | **Windows MSVC + CUDA 12.9 ビルド & CTest** | MSVC 19.44 `/W4 /WX` + CUDA 12.9（`sm_86`、`--compress-mode=size`、RTX 3060 12 GB WDDM） | **242/242 ステップ**、エラー `0`、MSVC 警告 `0`、圧縮 `vx.exe` = **`101.03 MiB`**、**30/30 CTest PASS**（サービングプロトコル `3,262` 件、`axd-host-tests` `0` 失敗、`vx-pull-offline` PASS）、単体実行 + Windows マルチコール `argv[0]` ディスパッチ PASS |
 | **実機 Windows RTX 3060 機能検証** | Windows 11、RTX 3060 12 GB（`sm_86` WDDM） | `vx dense kcheck` **`0 failure(s)`**（`30/30` Suite 7a + `196/196` Fast-GEMV）、`vx gpu-kcheck --synthetic` **`0 failure(s)`**、韓国語 UTF-8 パス `fopen_utf8` **PASS**（`0 \ufffd`）、非ループバック fail-closed **PASS**、PowerShell AST **`0` エラー** |
-| **リリース前 PR レビューゲート** | Codex PR レビューゲート v2.1（`gpt-6.3-astra`） | Round 1（`max`, `-s read-only`）完了（検証済み P1 **9/9** 件クローズ）；Round 2（`resume`）をフォーク同期直後にタグ前最終マージゲートとして実施予定 |
+| **リリース前 PR レビューゲート** | Codex PR レビューゲート v2.1（`gpt-6.3-astra`、上限 3 ラウンド）+ 最終セルフ監査 | Round 1（`9/9` P1 クローズ）・Round 2（`4/4` P1 クローズ）・Round 3 クリーンセッション（`1` P0 + `7` P1 + `2` P2 クローズ + 2 段階 Dense 委譲簡素化）→ 最終 Linux/Windows `-Werror`/`/WX` + CTest + 行単位セルフ監査 **`P0=0 / P1=0`** |
 
 ---
 

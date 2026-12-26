@@ -23,6 +23,8 @@ param(
 
   [string]$AssetPrefix = "cudaxceed",
 
+  [string]$Repo = "",
+
   [string]$Config = "Release",
 
   [string]$OutDir = "",
@@ -138,15 +140,38 @@ if ($Upload) {
   $shaTmpDir = Join-Path $OutDir ("sha-merge-" + [guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Force -Path $shaTmpDir | Out-Null
   try {
+    $repoArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($Repo)) {
+      $repoArgs = @("--repo", $Repo)
+    }
+
+    # Fail-closed asset check: query existing release assets BEFORE touching SHA256SUMS.txt so a
+    # transient download error can NEVER clobber Linux/other-arch checksums with a partial file!
+    $assetQueryOut = & $ghCmd.Source release view $Tag @repoArgs --json assets --jq '.assets[].name' 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw "gh release view $Tag failed (exit $LASTEXITCODE); refusing to update SHA256SUMS.txt: $assetQueryOut"
+    }
+    $existingAssets = @($assetQueryOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne "" })
+    $hasRemoteSha = ($existingAssets -contains "SHA256SUMS.txt")
+
     $mergedMap = @{}
-    & $ghCmd.Source release download $Tag -p "SHA256SUMS.txt" -D $shaTmpDir 2>$null | Out-Null
-    $existingSha = Join-Path $shaTmpDir "SHA256SUMS.txt"
-    if (Test-Path -LiteralPath $existingSha -PathType Leaf) {
+    if ($hasRemoteSha) {
+      $dlOut = & $ghCmd.Source release download $Tag @repoArgs -p "SHA256SUMS.txt" -D $shaTmpDir 2>&1
+      if ($LASTEXITCODE -ne 0) {
+        throw "gh release download SHA256SUMS.txt failed for release $Tag (exit $LASTEXITCODE); refusing to clobber existing checksums: $dlOut"
+      }
+      $existingSha = Join-Path $shaTmpDir "SHA256SUMS.txt"
+      if (-not (Test-Path -LiteralPath $existingSha -PathType Leaf) -or (Get-Item -LiteralPath $existingSha).Length -le 0) {
+        throw "Downloaded SHA256SUMS.txt for release $Tag is missing or empty; refusing to clobber existing checksums."
+      }
       foreach ($line in (Get-Content -LiteralPath $existingSha)) {
         $t = $line.Trim()
         if ($t -match '^([0-9a-fA-F]{64})\s+\*?\.?/?(.+)$') {
           $mergedMap[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
         }
+      }
+      if ($mergedMap.Count -eq 0) {
+        throw "Existing SHA256SUMS.txt for release $Tag contained no valid SHA-256 entries; refusing to overwrite."
       }
     }
     $mergedMap["$PkgName.zip"] = $Hash
@@ -159,7 +184,7 @@ if ($Upload) {
     )
 
     Write-Host "[package] Uploading to GitHub Release $Tag ..."
-    & $ghCmd.Source release upload $Tag $ZipPath $ShaPath $mergedShaPath --clobber
+    & $ghCmd.Source release upload $Tag @repoArgs $ZipPath $ShaPath $mergedShaPath --clobber
     if ($LASTEXITCODE -ne 0) {
       throw "gh release upload failed (exit $LASTEXITCODE)."
     }

@@ -1379,6 +1379,77 @@ jobs:
 {arm64_job}"""
 
 
+FORK_HUB_BANNER_MARKER = "<!-- XCEED-HUB-BANNER-V1 -->"
+
+FORK_HUB_BANNERS: dict[str, str] = {
+    "README.md": (
+        f"{FORK_HUB_BANNER_MARKER}\n"
+        f"> 🚀 **Unified Hub `v{VERSION}` is Live:** Built from **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** "
+        f"(all 5 NVIDIA architectures `sm_70..sm_121a` + `sm_61`, MoE + Dense + Mixed-GPU). "
+        f"Star & Watch **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** · "
+        f"[Interactive Setup Hub](https://wjsghk7664.github.io/CUDAXceed/) · "
+        f"[XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · "
+        f"[Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · "
+        f"[Sponsor](https://github.com/sponsors/wjsghk7664)"
+    ),
+    "README.ko.md": (
+        f"{FORK_HUB_BANNER_MARKER}\n"
+        f"> 🚀 **통합 본진 `CUDAXceed v{VERSION}` 출시:** 이 세대 특화 포크는 5개 네이티브 아키텍처(`sm_70..sm_121a` + `sm_61`) 통합 엔진 "
+        f"**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**에서 빌드됩니다. "
+        f"**[본진 Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · "
+        f"[인터랙티브 셋업 허브](https://wjsghk7664.github.io/CUDAXceed/) · "
+        f"[XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · "
+        f"[Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · "
+        f"[후원하기](https://github.com/sponsors/wjsghk7664)"
+    ),
+    "README.zh-CN.md": (
+        f"{FORK_HUB_BANNER_MARKER}\n"
+        f"> 🚀 **统一主仓库 `CUDAXceed v{VERSION}` 发布：** 本架构专用分支构建自 5 大原生架构（`sm_70..sm_121a` + `sm_61`）统一引擎 "
+        f"**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**。"
+        f"**[主仓库 Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · "
+        f"[交互式配置中心](https://wjsghk7664.github.io/CUDAXceed/) · "
+        f"[XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · "
+        f"[Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · "
+        f"[赞助支持](https://github.com/sponsors/wjsghk7664)"
+    ),
+    "README.ja.md": (
+        f"{FORK_HUB_BANNER_MARKER}\n"
+        f"> 🚀 **統合ハブ `CUDAXceed v{VERSION}` リリース：** 本アーキテクチャ特化フォークは 5 世代ネイティブ統合エンジン "
+        f"**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**（`sm_70..sm_121a` + `sm_61`）からビルドされています。"
+        f"**[統合ハブを Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · "
+        f"[インタラクティブセットアップハブ](https://wjsghk7664.github.io/CUDAXceed/) · "
+        f"[XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · "
+        f"[Discussions](https://github.com/wjsghk7664/CUDAXceed/discussions) · "
+        f"[スポンサー](https://github.com/sponsors/wjsghk7664)"
+    ),
+}
+
+_FORK_HUB_BANNER_RE = re.compile(
+    r"<!-- XCEED-HUB-BANNER-V1 -->\r?\n>[^\r\n]*",
+    re.M,
+)
+
+
+def sync_fork_readme_hub_banners(dest: Path) -> int:
+    """Idempotently refresh existing 4-language XCEED-HUB-BANNER-V1 blocks to VERSION with Setup Hub & XceedSimulator links.
+
+    Leaves READMEs without the banner marker untouched (preserving custom/sentinel READMEs).
+    """
+    updated = 0
+    for fname, replacement in FORK_HUB_BANNERS.items():
+        p = dest / fname
+        if not p.is_file():
+            continue
+        raw = p.read_text(encoding="utf-8", errors="surrogateescape")
+        if FORK_HUB_BANNER_MARKER not in raw:
+            continue
+        new_txt, count = _FORK_HUB_BANNER_RE.subn(lambda _m: replacement, raw, count=1)
+        if count and new_txt != raw:
+            write_text_lf(p, new_txt)
+            updated += 1
+    return updated
+
+
 def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing: bool) -> dict[str, int]:
     dest.mkdir(parents=True, exist_ok=True)
     if sync_existing:
@@ -1496,6 +1567,9 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
         copy_file_maybe_rewrite(funding_src, dest / ".github" / "FUNDING.yml")
         copied += 1
 
+    # 9b. Idempotently update existing 4-language top hub banners (version + Setup Hub & XceedSimulator links).
+    copied += sync_fork_readme_hub_banners(dest)
+
     # Verify zero leftover `#include "dense/` references in exported code
     bad_refs: list[str] = []
     for f in list((dest / "src").rglob("*")) + list((dest / "tests").rglob("*")):
@@ -1593,6 +1667,9 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
     if funding_src.is_file():
         copy_file_maybe_rewrite(funding_src, dest / ".github" / "FUNDING.yml")
         copied += 1
+
+    # Idempotently update existing 4-language top hub banners (version + Setup Hub & XceedSimulator links).
+    copied += sync_fork_readme_hub_banners(dest)
 
     total_files = sum(1 for p in dest.rglob("*") if p.is_file() and ".git" not in p.parts)
     return {"copied": copied, "total_files": total_files}

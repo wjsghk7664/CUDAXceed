@@ -374,7 +374,7 @@ ModelFiles ModelFiles::open(const fs::path& path) {
   const auto u8name = path.filename().u8string();
   const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
   std::vector<fs::path> files;
-  if (std::regex_match(name, m, split)) {
+  if (std::regex_match(name, m, split) && m[2].length() == m[3].length()) {
     const int width = static_cast<int>(m[3].str().size());
     const int count = std::stoi(m[3].str());
     const std::string ext = m[4].str();

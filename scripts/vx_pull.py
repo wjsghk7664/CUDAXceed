@@ -1242,33 +1242,57 @@ def print_presets() -> None:
     print("  vx pull owner/repo --quant Q4_K_M   # or --file '*Q4_K_M*.gguf'")
 
 
-def _pick_next_serve_target(out_dir: Path, repo: str) -> Tuple[Optional[str], Optional[Path]]:
-    """Classify the pulled directory to print an accurate `Next:` command hint."""
-    fitqs = sorted(p for p in out_dir.rglob("*.fitq") if p.is_file() and not _is_aux_weight_filename(p.name))
+def _pick_next_serve_target(
+    out_dir: Path,
+    repo: str,
+    selected_paths: Optional[List[Path]] = None,
+) -> Tuple[Optional[str], Optional[Path]]:
+    """Classify the pulled files from this invocation to print an accurate `Next:` command hint."""
+    if selected_paths is not None:
+        candidates = sorted((p for p in selected_paths if p.is_file()), key=lambda p: p.as_posix())
+    else:
+        candidates = sorted((p for p in out_dir.rglob("*") if p.is_file()), key=lambda p: p.as_posix())
+
+    fitqs = [p for p in candidates if p.name.lower().endswith(".fitq") and not _is_aux_weight_filename(p.name)]
     if fitqs:
         return "model", fitqs[0]
 
-    vxds_files = sorted(p for p in out_dir.rglob("*.vxds") if p.is_file())
+    vxds_files = [p for p in candidates if p.name.lower().endswith(".vxds")]
     if vxds_files:
         return "dir", out_dir
 
-    all_ggufs = sorted(p for p in out_dir.rglob("*.gguf") if p.is_file())
-    main_ggufs = [p for p in all_ggufs if not _is_aux_weight_filename(p.name)]
+    main_ggufs = [p for p in candidates if p.name.lower().endswith(".gguf") and not _is_aux_weight_filename(p.name)]
     if main_ggufs:
-        # Prefer shard 1 for split GGUFs, otherwise the largest main GGUF.
-        shard1 = [p for p in main_ggufs if "-00001-of-" in p.name.lower()]
-        if shard1:
-            return "model", shard1[0]
+        # Prefer shard 1 for split GGUFs (4-6 matching digits), otherwise the largest main GGUF.
+        shard1_groups: List[Tuple[int, str, Path]] = []
+        group_totals: Dict[Tuple[str, int, int], int] = {}
+        for p in main_ggufs:
+            sp = parse_split_gguf_path(p.as_posix())
+            if sp:
+                gk = (sp[0], sp[2], sp[3])
+                group_totals[gk] = group_totals.get(gk, 0) + p.stat().st_size
+        for p in main_ggufs:
+            sp = parse_split_gguf_path(p.as_posix())
+            if sp and sp[1] == 1:
+                gk = (sp[0], sp[2], sp[3])
+                shard1_groups.append((group_totals.get(gk, p.stat().st_size), p.as_posix(), p))
+        if shard1_groups:
+            shard1_groups.sort(key=lambda t: (-t[0], t[1]))
+            return "model", shard1_groups[0][2]
         return "model", max(main_ggufs, key=lambda p: p.stat().st_size)
 
-    cfg_path = out_dir / "config.json"
+    cfg_candidates = [p for p in candidates if p.name == "config.json"]
+    cfg_path = cfg_candidates[0] if cfg_candidates else (out_dir / "config.json")
     if cfg_path.is_file():
         try:
             cfg_j = json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception:
             cfg_j = {}
         model_type = str(cfg_j.get("model_type", "")).lower()
-        if "deepseek" in model_type or any(out_dir.glob("*.safetensors.index.json")):
+        has_sf_index = any(p.name.endswith(".safetensors.index.json") for p in candidates) or any(
+            out_dir.glob("*.safetensors.index.json")
+        )
+        if "deepseek" in model_type or has_sf_index:
             return "dir", out_dir
         is_g4_df = ("gemma-4" in repo.lower()) or ("gemma4" in repo.lower()) or (
             cfg_j.get("num_target_layers") == 30 and cfg_j.get("hidden_size") == 2816
@@ -1375,7 +1399,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             fut.result()
 
     print(f"\nPulled {repo} into {out_dir}")
-    kind, target_path = _pick_next_serve_target(out_dir, repo)
+    pulled_paths = [confined_dest(out_dir, entry["path"]) for entry in selected]
+    kind, target_path = _pick_next_serve_target(out_dir, repo, selected_paths=pulled_paths)
     if kind == "model" and target_path is not None:
         print(f"Next: vx serve {target_path}")
     elif kind == "dir" and target_path is not None:

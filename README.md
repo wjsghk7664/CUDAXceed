@@ -6,10 +6,12 @@
 
 <p align="center">
   <a href="docs/RELEASE_NOTES_v1.0.1.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
+  <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="Interactive Setup Hub" /></a>
+  <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator Web App" /></a>
   <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#the-xceed-ecosystem-10-fork-hub-and-spoke-architecture"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
-  <a href="#verification--release-gate-summary"><img src="https://img.shields.io/badge/QA-30%2F30%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
+  <a href="#verification--release-gate-summary"><img src="https://img.shields.io/badge/QA-31%2F31%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
@@ -18,6 +20,8 @@
 </p>
 
 <p align="center">
+  <a href="https://wjsghk7664.github.io/CUDAXceed/">Interactive Setup Hub</a> &nbsp;·&nbsp;
+  <a href="https://karwin7664-xceed-simulator.static.hf.space">XceedSimulator</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#architecture--model-support-matrix">Support Matrix</a> &nbsp;·&nbsp;
   <a href="#the-xceed-ecosystem-10-fork-hub-and-spoke-architecture">10-Fork Ecosystem</a> &nbsp;·&nbsp;
@@ -29,7 +33,7 @@
 
 ---
 
-**CUDAXceed v1.0.0** is the canonical upstream Single Source of Truth (SSOT) from which all **10** specialized **`*Xceed`** (full MoE + Dense) and **`*Xceed-Dense`** (lean standalone Dense/VLM) repositories are deterministically exported and maintained.
+**CUDAXceed v1.0.1** is the canonical upstream Single Source of Truth (SSOT) from which all **10** specialized **`*Xceed`** (full MoE + Dense) and **`*Xceed-Dense`** (lean standalone Dense/VLM) repositories are deterministically exported and maintained.
 
 - **One Canonical Binary Suite (`vx`)**:
   - `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, and `vx-tier` inspect, plan, chat, serve, and benchmark **MoE/Hybrid** (`hy4` `Hy4.1-flash`, `qwen4exp`, `mistral5` Nano-95B & Flash-422B, `gemma4` 26B-A4B, `ds41` `DeepSeek-V4.1-Flash`).
@@ -305,11 +309,11 @@ All numbers below are verified directly on physical, full-TDP hardware across **
 ## Pre-Quantized Companion Model Hub
 
 <!-- XCEED_HF_MODELS_START -->
-Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face under [**`karwin7664`**](https://huggingface.co/karwin7664) — **147** checkpoints total (**141** live · **6** uploading; full 4-language catalog: **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)**):
+Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face under [**`karwin7664`**](https://huggingface.co/karwin7664) — **147** checkpoints total (**142** live · **5** uploading; full 4-language catalog: **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)**):
 
 | Model Family | Checkpoints | Formats | Flagship Checkpoints (Standard & Uncensored) |
 | :--- | :--- | :--- | :--- |
-| [**NemoChonk-Flash-422B**](docs/MODELS.md#1-nemochonk-flash-422b) | **6** (`4` live · `2` uploading) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **Standard**: **[VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g)** · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4)<br>**Uncensored**: [VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) · `karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ` (⏳ Uploading) · `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ Uploading) |
+| [**NemoChonk-Flash-422B**](docs/MODELS.md#1-nemochonk-flash-422b) | **6** (`5` live · `1` uploading) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **Standard**: **[VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g)** · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4)<br>**Uncensored**: [VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ) · `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ Uploading) |
 | [**Hy4.1-flash (220B)**](docs/MODELS.md#2-hy41-flash-220b) | **8** (`4` live · `4` uploading) | `Shared`, `VTQ 1.0` | **Standard**: [Shared](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Shared) · [VTQ 3.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-3.1bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-4.2bpw) · [VTQ 5.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-5.1bpw)<br>**Uncensored**: `karwin7664/VX-Hy4.1-flash-Abliterated-Shared` (⏳ Uploading) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-3.1bpw` (⏳ Uploading) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-4.2bpw` (⏳ Uploading) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-5.1bpw` (⏳ Uploading) |
 | [**DeepSeek-V4.1-Flash-1214**](docs/MODELS.md#3-deepseek-v41-flash-1214) | **8** (`8` live) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` | **Shared / Engram**: [VX-Shared](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared) · [Engram-FITQ 4.0bpw](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-Engram-FITQ-4.0bpw)<br>**Standard**: [FITQ 2.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.0bpw-tp4) · [FITQ 3.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw-tp4) · [FITQ 3.5bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.5bpw-tp4) · **Uncensored**: **[VX-VTQ-T3](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3)** |
 | [**NemoChonk-Nano-95B**](docs/MODELS.md#4-nemochonk-nano-95b) | **18** (`18` live) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **Standard**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-3.0bpw) · [FITQ 4.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw)<br>**Uncensored**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Uncensored-FITQ-3.0bpw) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Nano-95B-Uncensored-MXFP4) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-4.2bpw) |
@@ -333,9 +337,11 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | Complete 12-rig (13 master summary profiles) verified multi-architecture benchmark tables & comparisons |
 | **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | Two-axis `CX_ARCH_PACKS × CX_MODEL_SCOPE` system, all 10 fork profiles, and deterministic SSOT export |
 | **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** · **[한국어](docs/QUALITY_GUIDE.ko.md)** · **[简体中文](docs/QUALITY_GUIDE.zh-CN.md)** · **[日本語](docs/QUALITY_GUIDE.ja.md)** | Foreign-script leak prevention, `--lang-guard`, `--ko-en-penalty`, and recommended sampling recipes |
-| **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** | Complete 4-language catalog of all 147 `karwin7664/*` Hugging Face checkpoints (141 live + 6 uploading) & engine compatibility |
+| **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** | Complete 4-language catalog of all 147 `karwin7664/*` Hugging Face checkpoints (142 live + 5 uploading) & engine compatibility |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** · **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Execution pipeline, 3-tier memory, precision modes, CLI flags, and `VX_*` environment variables |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** | Full changelog (EN/KO/ZH-CN/JA), contributor verification gates, and security policy |
+| **[Interactive Setup Hub](https://wjsghk7664.github.io/CUDAXceed/)** *(Web)* | 10-second GPU setup generator, quick fit check, verified multi-architecture benchmarks & single all-in-one 7-arch Linux (`< 500 MiB`) / Windows download guide |
+| **[XceedSimulator (Web App)](https://karwin7664-xceed-simulator.static.hf.space)** · **[GitHub Repo](https://github.com/wjsghk7664/XceedSimulator)** | Full calibrated multi-architecture physics simulator (VRAM, bandwidth, multi-GPU, multi-node & diffusion planning with 4-language UI) |
 
 ---
 

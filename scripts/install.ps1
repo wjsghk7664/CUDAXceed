@@ -129,10 +129,20 @@ if ($HostOnly) {
 } else {
     $cudaWin = @($winAssets | Where-Object { $_ -match '(?i)cuda' })
     if (-not [string]::IsNullOrWhiteSpace($Arch)) {
-        $esc = [regex]::Escape($Arch.Trim())
+        $archTrim = $Arch.Trim()
+        $esc = [regex]::Escape($archTrim)
         $chosenName = $cudaWin | Where-Object { $_ -match "(?i)-$esc\.(zip|exe)$" } | Select-Object -First 1
         if (-not $chosenName) {
             $chosenName = $cudaWin | Where-Object { $_ -match "(?i)$esc" } | Select-Object -First 1
+        }
+        if (-not $chosenName -and $archTrim -match '(?i)^sm(70|75|80|86|89|90a?|120a?)(-sm(75|86|90a?|120a?))?$') {
+            $chosenName = $cudaWin | Where-Object { $_ -match '(?i)(allarch|all-arch)\.(zip|exe)$' } | Select-Object -First 1
+        }
+        if (-not $chosenName) {
+            Write-Host "[$Brand] No Windows CUDA archive matched -Arch '$archTrim' in release '$tag'." -ForegroundColor Red
+            Write-Host "[$Brand] Available Windows assets in SHA256SUMS.txt:" -ForegroundColor Yellow
+            foreach ($a in $winAssets) { Write-Host "  $a" }
+            exit 1
         }
     } elseif ($cudaWin.Count -eq 1) {
         $chosenName = $cudaWin[0]
@@ -173,12 +183,15 @@ if ($HostOnly) {
             }
         }
         if (-not $chosenName) { $chosenName = $cudaWin[0] }
+    } else {
+        $chosenName = $winAssets[0]
     }
-    if (-not $chosenName) { $chosenName = $winAssets[0] }
 }
 
 if (-not $chosenName) {
-    Write-Error "[$Brand] Could not match a Windows release asset for tag '$tag' (Arch='$Arch', HostOnly=$HostOnly)."
+    Write-Host "[$Brand] Could not match a Windows release asset for tag '$tag' (Arch='$Arch', HostOnly=$HostOnly)." -ForegroundColor Red
+    Write-Host "[$Brand] Available Windows assets in SHA256SUMS.txt:" -ForegroundColor Yellow
+    foreach ($a in $winAssets) { Write-Host "  $a" }
     exit 1
 }
 

@@ -68,7 +68,7 @@ All results below are primary measurements recorded on physical hardware (zero e
 | **Live V100 MoE & Dense HTTP/SSE Soak** | Tesla V100 (`sm_70`), `VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw` & Dense server | `reasoning_effort="none"` & `"medium"` HTTP `200`, clean `SIGINT` shutdown (`rc=0`), Dense HTTP/SSE soak **`11/11` PASS** |
 | **Windows MSVC + CUDA 12.9 Build & CTest** | MSVC 19.44 `/W4 /WX` + CUDA 12.9 (`sm_86`, `--compress-mode=size`, RTX 3060 12 GB WDDM) | **242/242 steps**, `0` errors, `0` MSVC warnings, compressed `vx.exe` = **`101.03 MiB`**, **30/30 CTest PASS** (`3,262` serve protocol checks, `axd-host-tests` `0` failures, `vx-pull-offline` PASS), standalone + Windows multicall `argv[0]` dispatch PASS |
 | **Live Windows RTX 3060 Functional Suite** | Windows 11, RTX 3060 12 GB (`sm_86` WDDM) | `vx dense kcheck` **`0 failure(s)`** (`30/30` Suite 7a + `196/196` Fast-GEMV), `vx gpu-kcheck --synthetic` **`0 failure(s)`**, Korean UTF-8 path `fopen_utf8` **PASS** (`0 \ufffd`), non-loopback fail-closed **PASS**, PowerShell AST **`0` errors** |
-| **Pre-Release PR Review Gate** | Codex PR Review Gate v2.1 (`gpt-6.3-astra`) | Round 1 (`max`, `-s read-only`) complete (**9/9** verified P1 findings closed); Round 2 (`resume`) runs immediately post-sync as final pre-tag merge gate |
+| **Pre-Release PR Review Gate** | Codex PR Review Gate v2.1 (`gpt-6.3-astra`, 3 bounded rounds) + Final Self-Audit | Round 1 (`9/9` P1 closed) · Round 2 (`4/4` P1 closed) · Round 3 clean session (`1` P0 + `7` P1 + `2` P2 closed + 2-stage Dense delegation simplification) → Final Linux/Windows `-Werror`/`/WX` + CTest + line-by-line Self-Audit **`P0=0 / P1=0`** |
 
 ---
 

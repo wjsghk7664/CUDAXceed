@@ -6,10 +6,12 @@
 
 <p align="center">
   <a href="docs/RELEASE_NOTES_v1.0.1.ko.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
+  <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="인터랙티브 셋업 허브" /></a>
+  <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 웹 앱" /></a>
   <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-생태계-10-포크-허브-앤-스포크-구조"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
-  <a href="#검증-및-릴리즈-게이트-요약"><img src="https://img.shields.io/badge/QA-30%2F30%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
+  <a href="#검증-및-릴리즈-게이트-요약"><img src="https://img.shields.io/badge/QA-31%2F31%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
@@ -18,6 +20,8 @@
 </p>
 
 <p align="center">
+  <a href="https://wjsghk7664.github.io/CUDAXceed/">인터랙티브 셋업 허브</a> &nbsp;·&nbsp;
+  <a href="https://karwin7664-xceed-simulator.static.hf.space">XceedSimulator</a> &nbsp;·&nbsp;
   <a href="#빠른-시작">빠른 시작</a> &nbsp;·&nbsp;
   <a href="#아키텍처--모델-지원-매트릭스">지원 매트릭스</a> &nbsp;·&nbsp;
   <a href="#xceed-생태계-10-포크-허브-앤-스포크-구조">10-포크 생태계</a> &nbsp;·&nbsp;
@@ -29,7 +33,7 @@
 
 ---
 
-**CUDAXceed v1.0.0**은 **10개**의 아키텍처 특화 파생 저장소인 **`*Xceed`**(MoE + Dense 통합)와 **`*Xceed-Dense`**(경량 독립 Dense/VLM) 전체가 결정론적으로 내보내기·유지되는 공식 업스트림 단일 진실 공급원(SSOT)입니다.
+**CUDAXceed v1.0.1**은 **10개**의 아키텍처 특화 파생 저장소인 **`*Xceed`**(MoE + Dense 통합)와 **`*Xceed-Dense`**(경량 독립 Dense/VLM) 전체가 결정론적으로 내보내기·유지되는 공식 업스트림 단일 진실 공급원(SSOT)입니다.
 
 - **단일 표준 바이너리 스위트 (`vx`)**:
   - `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` 하나로 **MoE/하이브리드**(`hy4` `Hy4.1-flash`, `qwen4exp`, `mistral5` Nano-95B & Flash-422B, `gemma4` 26B-A4B, `ds41` `DeepSeek-V4.1-Flash`)를 점검·플래닝·채팅·서빙·벤치마크합니다.
@@ -305,11 +309,11 @@ flowchart TD
 ## 사전 양자화 모델 허브
 
 <!-- XCEED_HF_MODELS_START -->
-SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 공개되어 있습니다 — 총 **147**종 (**141**종 라이브 · **6**종 업로드 중, 전체 4개국어 카탈로그: **[docs/MODELS.ko.md](docs/MODELS.ko.md)** · **[English](docs/MODELS.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)**):
+SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 공개되어 있습니다 — 총 **147**종 (**142**종 라이브 · **5**종 업로드 중, 전체 4개국어 카탈로그: **[docs/MODELS.ko.md](docs/MODELS.ko.md)** · **[English](docs/MODELS.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)**):
 
 | 모델 패밀리 | 체크포인트 | 포맷 | 대표 체크포인트 (Standard & Uncensored) |
 | :--- | :--- | :--- | :--- |
-| [**NemoChonk-Flash-422B**](docs/MODELS.ko.md#1-nemochonk-flash-422b) | **6** (`4` 라이브 · `2` 업로드 중) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **표준**: **[VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g)** · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4)<br>**Uncensored**: [VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) · `karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ` (⏳ 업로드 중) · `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ 업로드 중) |
+| [**NemoChonk-Flash-422B**](docs/MODELS.ko.md#1-nemochonk-flash-422b) | **6** (`5` 라이브 · `1` 업로드 중) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **표준**: **[VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g)** · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4)<br>**Uncensored**: [VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ) · `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ 업로드 중) |
 | [**Hy4.1-flash (220B)**](docs/MODELS.ko.md#2-hy41-flash-220b) | **8** (`4` 라이브 · `4` 업로드 중) | `Shared`, `VTQ 1.0` | **표준**: [Shared](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Shared) · [VTQ 3.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-3.1bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-4.2bpw) · [VTQ 5.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-5.1bpw)<br>**Uncensored**: `karwin7664/VX-Hy4.1-flash-Abliterated-Shared` (⏳ 업로드 중) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-3.1bpw` (⏳ 업로드 중) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-4.2bpw` (⏳ 업로드 중) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-5.1bpw` (⏳ 업로드 중) |
 | [**DeepSeek-V4.1-Flash-1214**](docs/MODELS.ko.md#3-deepseek-v41-flash-1214) | **8** (`8` 라이브) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` | **공유 / Engram**: [VX-Shared](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared) · [Engram-FITQ 4.0bpw](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-Engram-FITQ-4.0bpw)<br>**표준**: [FITQ 2.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.0bpw-tp4) · [FITQ 3.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw-tp4) · [FITQ 3.5bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.5bpw-tp4) · **Uncensored**: **[VX-VTQ-T3](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3)** |
 | [**NemoChonk-Nano-95B**](docs/MODELS.ko.md#4-nemochonk-nano-95b) | **18** (`18` 라이브) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **표준**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-3.0bpw) · [FITQ 4.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw)<br>**Uncensored**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Uncensored-FITQ-3.0bpw) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Nano-95B-Uncensored-MXFP4) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-4.2bpw) |
@@ -333,9 +337,11 @@ SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 12개 실물 리그(13개 마스터 요약 프로필) 멀티-아키텍처 실측 벤치마크 전체 표 및 비교 |
 | **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 2축 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 체계, 10종 포크 프로필, 결정론적 SSOT 내보내기 |
 | **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** · **[한국어](docs/QUALITY_GUIDE.ko.md)** · **[简体中文](docs/QUALITY_GUIDE.zh-CN.md)** · **[日本語](docs/QUALITY_GUIDE.ja.md)** | 외국어 혼입 차단, `--lang-guard`, `--ko-en-penalty`, 권장 샘플링 레시피 |
-| **[docs/MODELS.ko.md](docs/MODELS.ko.md)** · **[English](docs/MODELS.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** | 전체 147종 `karwin7664/*` Hugging Face 체크포인트(141종 라이브 + 6종 업로드 중) 및 엔진 호환성 4개국어 카탈로그 |
+| **[docs/MODELS.ko.md](docs/MODELS.ko.md)** · **[English](docs/MODELS.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** | 전체 147종 `karwin7664/*` Hugging Face 체크포인트(142종 라이브 + 5종 업로드 중) 및 엔진 호환성 4개국어 카탈로그 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** · **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 실행 파이프라인, 3-Tier 메모리, 정밀도 모드, CLI 및 `VX_*` 환경변수 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** | 변경 이력(4개국어), 기여자 검증 게이트, 보안 정책 |
+| **[인터랙티브 셋업 허브](https://wjsghk7664.github.io/CUDAXceed/)** *(Web)* | 10초 GPU 셋업 생성기, 퀵 핏 점검, 멀티-아키텍처 실측 벤치마크 및 단일 올인원 7-아키텍처 Linux(`< 500 MiB`) / Windows 다운로드 가이드 |
+| **[XceedSimulator (웹 앱)](https://karwin7664-xceed-simulator.static.hf.space)** · **[GitHub 저장소](https://github.com/wjsghk7664/XceedSimulator)** | 정밀 보정 다중 아키텍처 물리 시뮬레이터 (VRAM·대역폭·멀티-GPU·멀티노드·디퓨전 플래닝, 4개국어 UI) |
 
 ---
 

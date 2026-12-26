@@ -6,10 +6,12 @@
 
 <p align="center">
   <a href="docs/RELEASE_NOTES_v1.0.1.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
+  <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="交互式配置中心" /></a>
+  <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 在线应用" /></a>
   <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-生态10-分支-hub-and-spoke-架构"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
-  <a href="#验证与发布门禁汇总"><img src="https://img.shields.io/badge/QA-30%2F30%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
+  <a href="#验证与发布门禁汇总"><img src="https://img.shields.io/badge/QA-31%2F31%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
@@ -18,6 +20,8 @@
 </p>
 
 <p align="center">
+  <a href="https://wjsghk7664.github.io/CUDAXceed/">交互式配置中心</a> &nbsp;·&nbsp;
+  <a href="https://karwin7664-xceed-simulator.static.hf.space">XceedSimulator</a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="#架构--模型支持矩阵">支持矩阵</a> &nbsp;·&nbsp;
   <a href="#xceed-生态10-分支-hub-and-spoke-架构">10 分支生态</a> &nbsp;·&nbsp;
@@ -29,7 +33,7 @@
 
 ---
 
-**CUDAXceed v1.0.0** 是规范的上游单一事实来源（SSOT），全部 **10** 个特化派生仓库 **`*Xceed`**（完整 MoE + Dense）和 **`*Xceed-Dense`**（精简独立 Dense/VLM）均从本仓库确定性导出与维护。
+**CUDAXceed v1.0.1** 是规范的上游单一事实来源（SSOT），全部 **10** 个特化派生仓库 **`*Xceed`**（完整 MoE + Dense）和 **`*Xceed-Dense`**（精简独立 Dense/VLM）均从本仓库确定性导出与维护。
 
 - **单一规范二进制套件（`vx`）**：
   - `vx`、`vx-serve`、`vx-prefill`、`vx-spec` 与 `vx-tier` 统一完成 **MoE/混合架构**（`hy4` `Hy4.1-flash`、`qwen4exp`、`mistral5` Nano-95B 与 Flash-422B、`gemma4` 26B-A4B、`ds41` `DeepSeek-V4.1-Flash`）的检查、规划、对话、服务化与基准测试。
@@ -305,11 +309,11 @@ flowchart TD
 ## 预量化配套模型库
 
 <!-- XCEED_HF_MODELS_START -->
-附带 SHA-256 校验与配套推测草稿模型的精选检查点托管于 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) —— 共 **147** 个（**141** 个已上线 · **6** 个上传中；完整四语目录：**[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)**）：
+附带 SHA-256 校验与配套推测草稿模型的精选检查点托管于 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) —— 共 **147** 个（**142** 个已上线 · **5** 个上传中；完整四语目录：**[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)**）：
 
 | 模型家族 | 检查点数 | 量化格式 | 旗舰检查点（Standard 与 Uncensored） |
 | :--- | :--- | :--- | :--- |
-| [**NemoChonk-Flash-422B**](docs/MODELS.zh-CN.md#1-nemochonk-flash-422b) | **6** (`4` 已上线 · `2` 上传中) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **标准版**: **[VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g)** · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4)<br>**Uncensored**: [VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) · `karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ` (⏳ 上传中) · `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ 上传中) |
+| [**NemoChonk-Flash-422B**](docs/MODELS.zh-CN.md#1-nemochonk-flash-422b) | **6** (`5` 已上线 · `1` 上传中) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **标准版**: **[VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-VTQ-mixed-160g)** · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Pruned-FITQ) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Flash-422B-Pruned-MXFP4)<br>**Uncensored**: [VX-VTQ mixed-160g](https://huggingface.co/karwin7664/VX-NemoChonk-Flash-422B-Uncensored-VTQ-mixed-160g) · [AX-FITQ](https://huggingface.co/karwin7664/AX-NemoChonk-Flash-422B-Uncensored-Pruned-FITQ) · `karwin7664/BX-NemoChonk-Flash-422B-Uncensored-Pruned-MXFP4` (⏳ 上传中) |
 | [**Hy4.1-flash (220B)**](docs/MODELS.zh-CN.md#2-hy41-flash-220b) | **8** (`4` 已上线 · `4` 上传中) | `Shared`, `VTQ 1.0` | **标准版**: [Shared](https://huggingface.co/karwin7664/VX-Hy4.1-flash-Shared) · [VTQ 3.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-3.1bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-4.2bpw) · [VTQ 5.1bpw](https://huggingface.co/karwin7664/VX-Hy4.1-flash-VTQ-5.1bpw)<br>**Uncensored**: `karwin7664/VX-Hy4.1-flash-Abliterated-Shared` (⏳ 上传中) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-3.1bpw` (⏳ 上传中) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-4.2bpw` (⏳ 上传中) · `karwin7664/VX-Hy4.1-flash-Abliterated-VTQ-5.1bpw` (⏳ 上传中) |
 | [**DeepSeek-V4.1-Flash-1214**](docs/MODELS.zh-CN.md#3-deepseek-v41-flash-1214) | **8** (`8` 已上线) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` | **共享 / Engram**: [VX-Shared](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared) · [Engram-FITQ 4.0bpw](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-Engram-FITQ-4.0bpw)<br>**标准版**: [FITQ 2.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.0bpw-tp4) · [FITQ 3.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw-tp4) · [FITQ 3.5bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.5bpw-tp4) · **Uncensored**: **[VX-VTQ-T3](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3)** |
 | [**NemoChonk-Nano-95B**](docs/MODELS.zh-CN.md#4-nemochonk-nano-95b) | **18** (`18` 已上线) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **标准版**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-3.0bpw) · [FITQ 4.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw)<br>**Uncensored**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Uncensored-FITQ-3.0bpw) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Nano-95B-Uncensored-MXFP4) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-4.2bpw) |
@@ -333,9 +337,11 @@ flowchart TD
 | **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 完整 12 平台（13 份主汇总档案）已验证多架构基准测试表与横向对比 |
 | **[docs/ARCH_FORK_GUIDE.zh-CN.md](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 双轴 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 体系、全部 10 个分支配置及确定性 SSOT 导出机制 |
 | **[docs/QUALITY_GUIDE.zh-CN.md](docs/QUALITY_GUIDE.zh-CN.md)** · **[English](docs/QUALITY_GUIDE.md)** · **[한국어](docs/QUALITY_GUIDE.ko.md)** · **[日本語](docs/QUALITY_GUIDE.ja.md)** | 外语混字防控、`--lang-guard`、`--ko-en-penalty` 及推荐采样配方 |
-| **[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)** | 全部 147 个 `karwin7664/*` Hugging Face 检查点（141 个已上线 + 6 个上传中）与引擎兼容性四语完整目录 |
+| **[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)** | 全部 147 个 `karwin7664/*` Hugging Face 检查点（142 个已上线 + 5 个上传中）与引擎兼容性四语完整目录 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** · **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 执行管线、三层内存、精度模式、CLI 参数与 `VX_*` 环境变量 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** | 完整变更日志（EN/KO/ZH-CN/JA）、贡献验证门禁与安全策略 |
+| **[交互式配置中心](https://wjsghk7664.github.io/CUDAXceed/)** *(Web)* | 10 秒 GPU 配置生成器、快速显存适配检查、多架构实测基准及单一全架构 7-SM Linux（`< 500 MiB`）/ Windows 预编译下载指南 |
+| **[XceedSimulator（在线应用）](https://karwin7664-xceed-simulator.static.hf.space)** · **[GitHub 仓库](https://github.com/wjsghk7664/XceedSimulator)** | 完整多架构实测校准物理模拟器（显存、带宽、多 GPU、多节点与扩散模型规划，四语界面） |
 
 ---
 
