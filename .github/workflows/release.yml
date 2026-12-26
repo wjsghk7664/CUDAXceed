@@ -93,12 +93,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suffix: cuda12.9-sm70-sm86
-            label: "Volta..Ampere sm_70..86"
-            archs: "70-real;75-real;80-real;86-real"
-          - suffix: cuda12.9-sm89-sm120a
-            label: "Ada..Blackwell sm_89..120a"
-            archs: "89-real;90a-real;120a-real"
+          - suffix: cuda12.9-sm70-sm75
+            label: "Volta..Turing sm_70..75"
+            archs: "70-real;75-real"
+          - suffix: cuda12.9-sm80-sm86
+            label: "Ampere sm_80..86"
+            archs: "80-real;86-real"
+          - suffix: cuda12.9-sm89-sm90a
+            label: "Ada..Hopper sm_89..90a"
+            archs: "89-real;90a-real"
+          - suffix: cuda12.9-sm120a
+            label: "Blackwell sm_120a"
+            archs: "120a-real"
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
