@@ -31,6 +31,7 @@
 #endif
 
 #include "cli/bundle_hub.h"
+#include "gguf/gguf_writer.h"
 #include "core/ggml_types.h"
 #include "core/json.h"
 #include "core/kv_mode.h"
@@ -2650,6 +2651,71 @@ void test_v040_usability_suite() {
     AXD_EXPECT(axd::cli::suggest_closest_flag("--prot", known_flags) == "--port", "Levenshtein suggests --port for --prot");
     AXD_EXPECT(axd::cli::suggest_closest_flag("--models-dri", known_flags) == "--models-dir", "Levenshtein suggests --models-dir");
 
+    {
+      using vx::gguf::Value;
+      using vx::gguf::ValueType;
+      using Metadata = std::vector<std::pair<std::string, Value>>;
+      auto arch = [](const char* name) {
+        Value v;
+        v.type = ValueType::STRING;
+        v.s = name;
+        return v;
+      };
+      auto scalar = [](int n) {
+        Value v;
+        v.type = ValueType::U32;
+        v.i = n;
+        return v;
+      };
+      auto layers = [](std::vector<int64_t> ids) {
+        Value v;
+        v.type = ValueType::ARRAY;
+        v.elem = ValueType::I32;
+        v.ints = std::move(ids);
+        v.count = v.ints.size();
+        return v;
+      };
+      const auto dir = tmp_root / "dflash-layers";
+      fs::create_directories(dir);
+      vx::gguf::write_gguf_file_or_shards(dir / "muse.gguf",
+          {{"general.architecture", arch("muse_glimmer")}, {"muse_glimmer.block_count", scalar(4)},
+           {"muse_glimmer.embedding_length", scalar(64)}}, {});
+      auto draft = [&](const char* name, Metadata fields) {
+        fields.emplace_back("general.architecture", arch("dflash"));
+        fields.emplace_back("dflash.embedding_length", scalar(64));
+        vx::gguf::write_gguf_file_or_shards(dir / name, fields, {});
+      };
+      auto selected = [&]() {
+        return axd::cli::discover_local_bundle(dir, false, false, tmp_root).drafter_path.filename();
+      };
+      const char* standard = "dflash.target_layer_ids";
+      const char* alias = "dflash.target_layers";
+      const char* a = "muse-dflash-a.gguf";
+      draft(a, {{standard, layers({0, 3})}});
+      AXD_EXPECT(selected() == a, "Canonical DFlash last valid layer");
+      draft(a, {{standard, layers({0, 4})}, {alias, layers({0, 3})}});
+      AXD_EXPECT(selected().empty(), "Canonical DFlash IDs take precedence");
+      draft(a, {{alias, layers({0, 3})}});
+      AXD_EXPECT(selected() == a, "DFlash alias accepts the last valid layer");
+      draft(a, {{alias, layers({0, 4})}});
+      AXD_EXPECT(selected().empty(), "DFlash alias rejects layer equal to block count");
+      draft(a, {{standard, layers({})}, {alias, layers({0, 4})}});
+      AXD_EXPECT(selected().empty(), "Empty canonical array falls back to alias");
+      draft(a, {{alias, layers({-1, 2})}});
+      AXD_EXPECT(selected().empty(), "A valid maximum cannot hide a negative DFlash ID");
+      draft(a, {{standard, layers({-1, 2})}});
+      AXD_EXPECT(selected().empty(), "Range validation applies to canonical IDs too");
+      auto wide = layers({0, int64_t{1} << 32});
+      wide.elem = ValueType::I64;
+      draft(a, {{standard, wide}});
+      AXD_EXPECT(selected().empty(), "Layer IDs are checked before narrowing to int");
+      draft(a, {{alias, layers({4})}});
+      draft("muse-dflash-b.gguf", {{alias, layers({0, 1, 2, 3})}});
+      AXD_EXPECT(selected() == "muse-dflash-b.gguf", "Skip incompatible sibling before size tie-break");
+      draft(a, {{alias, layers({0, 3})}});
+      draft("muse-dflash-b.gguf", {{standard, layers({0, 1, 2, 3})}});
+      AXD_EXPECT(selected() == "muse-dflash-b.gguf", "Prefer a compatible canonical drafter over a smaller alias");
+    }
     fs::remove_all(tmp_root, ec);
   }
 
