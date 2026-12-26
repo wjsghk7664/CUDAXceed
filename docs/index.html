@@ -217,23 +217,23 @@
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-k">Blackwell sm_120a · 1× RTX 5090</div>
-          <div class="stat-v">1,034.5 tok/s</div>
-          <div class="stat-sub">Muse-30B NVFP4 · Lossless DFlash-2</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-k">Ampere sm_86 · 1× RTX 3090</div>
-          <div class="stat-v">1,929.7 tok/s</div>
-          <div class="stat-sub">Muse-30B FITQ · C=16 Pure Decode (527.6 C=1)</div>
+          <div class="stat-v">4,133.6 tok/s</div>
+          <div class="stat-sub">Gemma-4-31B C=16 (Q4-35B 32K PF 25,670)</div>
         </div>
         <div class="stat-card">
           <div class="stat-k">Ada sm_89 · 1× RTX 4090</div>
-          <div class="stat-v">744.7 tok/s</div>
-          <div class="stat-sub">Muse-30B Win16G · C=16 1,463.9 tok/s</div>
+          <div class="stat-v">916.4 tok/s</div>
+          <div class="stat-sub">Gemma-4-12B DFlash2 · C=16 3,178.7 (Q4)</div>
         </div>
         <div class="stat-card">
-          <div class="stat-k">Volta sm_70 · Tesla V100</div>
-          <div class="stat-v">742–1,002 tok/s</div>
-          <div class="stat-sub">Qwen4-35B VTQ · Stock 742 / Tuned 1,002</div>
+          <div class="stat-k">Ampere sm_80 · 2× A100-80GB</div>
+          <div class="stat-v">1,282.0 tok/s</div>
+          <div class="stat-sub">NemoChonk-422B C=16 (0 B spill, 254.3 C=1)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-k">Turing sm_75 &amp; Volta sm_70</div>
+          <div class="stat-v">358 / 340 tok/s</div>
+          <div class="stat-sub">RTX 6000 TQ4 · V100 Hy4 220B &amp; Muse 30B</div>
         </div>
       </div>
     </section>
@@ -350,10 +350,11 @@
         </div>
       </div>
       <div class="filter-row" id="bench-filters">
-        <button class="chip active" data-arch="all">All</button>
+        <button class="chip active" data-arch="all">All (5 Native Archs)</button>
         <button class="chip" data-arch="blackwell">Blackwell sm_120a/121a</button>
         <button class="chip" data-arch="ada">Ada sm_89</button>
         <button class="chip" data-arch="ampere">Ampere sm_80/86</button>
+        <button class="chip" data-arch="turing">Turing sm_75 (NEW)</button>
         <button class="chip" data-arch="volta">Volta sm_70</button>
       </div>
       <div class="table-wrap">
@@ -567,8 +568,9 @@
       { id: "rtx3090", name: "1× RTX 3090 (24 GB · Ampere sm_86)", arch: "ampere", sm: "sm_86", vram: 24, bw: 936, mixed: false },
       { id: "rtx3090_2x", name: "2× RTX 3090 PCIe (48 GB · Ampere sm_86)", arch: "ampere", sm: "sm_86", vram: 48, bw: 1872, mixed: false },
       { id: "rtx3060", name: "1× RTX 3060 (12 GB · Ampere sm_86)", arch: "ampere", sm: "sm_86", vram: 12, bw: 360, mixed: false },
+      { id: "rtx6000_turing", name: "1× / 2× Quadro RTX 6000 (24/48 GB · Turing sm_75)", arch: "turing", sm: "sm_75", vram: 24, bw: 672, mixed: false },
       { id: "v100_1x", name: "1× Tesla V100 (16 GB · Volta sm_70)", arch: "volta", sm: "sm_70", vram: 16, bw: 900, mixed: false },
-      { id: "v100_4x", name: "4× Tesla V100-16GB NVLink 2.0 (64 GB · Volta sm_70)", arch: "volta", sm: "sm_70", vram: 64, bw: 3600, mixed: false },
+      { id: "v100_4x", name: "4× / 6× Tesla V100-16GB NVLink 2.0 (64–96 GB · Volta sm_70)", arch: "volta", sm: "sm_70", vram: 64, bw: 3600, mixed: false },
       { id: "mixed_5090_3090", name: "Mixed: RTX 5090 32GB + RTX 3090 24GB (56 GB · Cross-Arch)", arch: "blackwell", sm: "sm_120a+sm_86", vram: 56, bw: 2728, mixed: true }
     ];
 
@@ -602,7 +604,9 @@
       "rtx3090|muse_fitq": { dec: "527.6 tok/s", sub: "C=16 1,305.3 E2E / 1,929.7 dec", pf: "2,527 / 2,376 tok/s", pfSub: "32K: 2,223 tok/s" },
       "rtx3090_2x|mistral5_95b": { dec: "222.8 tok/s", sub: "10-prompt avg 162.5 (Pure PCIe)", pf: "4,248 / 4,112 tok/s", pfSub: "32K: 3,649 tok/s" },
       "rtx3060|qwen4_35b": { dec: "256.3 tok/s", sub: "C=8 (2.2bpw) 1,032.3 on 12 GB", pf: "2,843 / 2,658 tok/s", pfSub: "Windows WDDM Offload" },
-      "rtx3060|muse_fitq": { dec: "80.7 tok/s", sub: "3-Way Hybrid 30B on 12 GB", pf: "535–599 tok/s", pfSub: "4K–32K Hybrid" },
+      "rtx3060|muse_fitq": { dec: "125.9 tok/s", sub: "v1.0.0 DFlash2 max (mean 75.7) · Win11 WDDM", pf: "1,043 / 936 tok/s", pfSub: "32K: 847 tok/s" },
+      "rtx6000_turing|gemma4_12b": { dec: "358.4 tok/s", sub: "v1.0.0 TuringQ TQ4 DFlash2 (mean 218.1)", pf: "1,623 / 1,251 tok/s", pfSub: "32K: 941 tok/s" },
+      "rtx6000_turing|mistral5_95b": { dec: "161.7 tok/s", sub: "2× RTX 6000 MTP max (RAW 137.6)", pf: "2,033 / 2,008 tok/s", pfSub: "32K: 1,971 tok/s" },
       "v100_1x|qwen4_35b": { dec: "391.6 tok/s", sub: "Stock 16GB PCIe+RAM · E[τ]=7.97", pf: "4,247 / 4,721 tok/s", pfSub: "32K: 4,451 tok/s" },
       "v100_4x|qwen4_35b": { dec: "742.0 tok/s", sub: "Stock 4×NVL2 (6× tuned: 1,002.3)", pf: "14,531 / 13,756 tok/s", pfSub: "32K: 13,525 tok/s" },
       "v100_4x|flash_120b": { dec: "405.1 tok/s", sub: "Stock 4×NVL2 0% miss · T=0.7 382.6", pf: "6,702 / 6,534 tok/s", pfSub: "32K: 6,178 tok/s" },
@@ -613,20 +617,18 @@
     };
 
     const BENCH_ROWS = [
-      { arch: "blackwell", hw: "1× RTX 5090 32GB (sm_120a)", model: "Muse-Glimmer-1.5-30B (Pure NVFP4)", t0: "1,034.5 tok/s", hi: "DGX Spark GB10: 172.6 tok/s", pf: "Full-VRAM NVFP4" },
-      { arch: "blackwell", hw: "1× RTX 5090 32GB (sm_120a)", model: "Gemma 4 31B Dense (Pure NVFP4)", t0: "776.3 tok/s", hi: "16GB Win16G: 261.0 · 12GB Win12G: 228.4", pf: "256K ctx Full-VRAM" },
-      { arch: "ada", hw: "1× RTX 4090 24GB (sm_89)", model: "Muse-30B Win16G (NVFP4+VTQ)", t0: "744.7 tok/s", hi: "C=16 dec 1,463.9 · T=0.7 737.5", pf: "3,723 / 3,957 / 3,835" },
-      { arch: "ada", hw: "1× RTX 4090 24GB (sm_89)", model: "Gemma-4-12B-it (Pure NVFP4)", t0: "676.3 tok/s", hi: "T=0.7 Code 656.1 · Guided JSON 535.2", pf: "6,519 / 6,374 / 5,566" },
-      { arch: "ada", hw: "1× RTX 4060 Ti 16GB (sm_89)", model: "Muse-30B Win16G / Gemma-4-12B", t0: "227.3 / 230.2", hi: "C=16 dec 521.9 · AR 99% GDDR6 roofline", pf: "963 / 941 / 906 (30B)" },
-      { arch: "ampere", hw: "2× A100-SXM4-80GB NVLink", model: "Qwen4-35B-A3B (FITQ-4.2bpw)", t0: "799.8 tok/s", hi: "C=8 1,314 · T=0.7 Code 698.3", pf: "18,237 / 18,952 / 18,809" },
-      { arch: "ampere", hw: "2× A100-SXM4-80GB NVLink", model: "Flash-Next 125.7B (FITQ-4.2bpw)", t0: "552.5 tok/s", hi: "C=8 819.6 · E[τ]=13.5", pf: "10,421 / 11,888 / 11,811" },
-      { arch: "ampere", hw: "1× RTX 3090 24GB (sm_86)", model: "Muse-30B (FITQ 1.0 4.5bpw)", t0: "527.6 tok/s", hi: "C=16 1,305.3 E2E / 1,929.7 pure dec", pf: "2,527 / 2,376 / 2,223" },
-      { arch: "ampere", hw: "1× RTX 3090 24GB (sm_86)", model: "Qwen4-35B-A3B (FITQ-4.2bpw)", t0: "639.3 tok/s", hi: "C=8 905.6 (ov 1,074.8) · T=0.7 526.3", pf: "8,947 / 7,957 / 7,674" },
-      { arch: "ampere", hw: "2× RTX 3090 PCIe (sm_86)", model: "Mistral 5 95B (FITQ 1.0 4.0bpw)", t0: "222.8 tok/s", hi: "10-prompt avg 162.5 · T=0.7 avg 140.7", pf: "4,248 / 4,112 / 3,649" },
-      { arch: "ampere", hw: "1× RTX 3060 12GB (Windows)", model: "Qwen4-35B / Muse-30B Hybrid", t0: "256.3 / 80.7", hi: "C=8 (2.2bpw MoE): 1,032.3 tok/s on 12 GB", pf: "2,843 / 2,658 (MoE)" },
-      { arch: "volta", hw: "4× / 6× V100-16GB NVLink 2.0", model: "Qwen4-35B-A3B (VTQ 1.0 5.1bpw)", t0: "742.0 tok/s", hi: "6× V100 tuned: 886.3 lossless / 1,002.3 relax", pf: "14,531 / 13,756 / 13,525" },
-      { arch: "volta", hw: "4× / 6× V100-16GB NVLink 2.0", model: "Flash-Next 120B / Mistral 5 95B", t0: "405.1 / 267.8", hi: "T=0.7 382.6 (120B) · 223.0 (95B 5× Asym)", pf: "6,702 / 6,534 / 6,178" },
-      { arch: "volta", hw: "1× / 2× V100-16GB (Stock)", model: "Muse-30B / Gemma 4 / Llama-70B", t0: "362.9 / 490.6", hi: "2×NVL Muse 482 solo / 962 batch · 70B 63.4", pf: "Native VTQ HMMA.884" }
+      { arch: "blackwell", hw: "1× RTX 5090 32GB (sm_120a)", model: "Qwen4-35B FITQ 4.5bpw / Gemma-4-31B NVFP4", t0: "866.7 / 870.3 tok/s", hi: "C=16 Q4 3,984.3 · G31B 4,133.6 · 70B RAW 47.0", pf: "20,603 / 23,963 / 25,670 (Q4)" },
+      { arch: "blackwell", hw: "1× RTX 5060 Ti 16GB (sm_120a)", model: "Qwen4-35B / Gemma-4-12B / Muse-30B", t0: "372.9 / 441.2 / 321.0", hi: "C=16 G12B 2,347.6 · Q4 1,649.5", pf: "5,891 / 6,543 / 6,606 (Q4)" },
+      { arch: "blackwell", hw: "2× RTX 5090 64GB (PCIe 5.0 x8)", model: "NemoChonk-Flash-422B MXFP4 (184.2 GiB, swap=0)", t0: "36.5 tok/s (MTP)", hi: "C=16 RAW steady 76.1 / overlap 96.4", pf: "1,428 / 2,626 / 3,010" },
+      { arch: "ada", hw: "1× RTX 4090 24GB (sm_89)", model: "Qwen4-35B / Gemma-4-12B / Muse-30B", t0: "772.4 / 916.4 / 687.9", hi: "C=16 Q4 3,178.7 · G12B 3,087.2 · Muse 2,591.1", pf: "14,407 / 16,522 / 17,272 (Q4)" },
+      { arch: "ada", hw: "1× RTX 4060 Ti 16GB (sm_89)", model: "Qwen4-35B / Gemma-4-12B / Muse-30B", t0: "322.3 / 312.3 / 238.4", hi: "C=16 G12B 1,054.1 pure · AR 19.5–135.0", pf: "4,786 / 5,263 / 5,295 (Q4)" },
+      { arch: "ampere", hw: "2× A100-SXM4-80GB NV12 (sm_80)", model: "NemoChonk-Flash-422B FITQ 1.0 (100% HBM2e)", t0: "254.3 tok/s (MTP)", hi: "C=16 steady 1,194.8 / overlap 1,282.0 (0 B spill)", pf: "4,124 / 3,857 / 3,846" },
+      { arch: "ampere", hw: "2× A100-SXM4-80GB NV12 (sm_80)", model: "Hy4.1-flash 220B / DeepSeek-V4.1-Flash", t0: "217.5 / 160.8 tok/s", hi: "100% CUDA Graph · DSpark & DFly2.1 v2", pf: "3,980 / 3,791 / 3,637 (Hy4)" },
+      { arch: "ampere", hw: "1× RTX 3090 24GB (sm_86)", model: "Qwen4-35B FITQ 4.2bpw / Gemma-4-26B", t0: "508.0 / 221.5 tok/s", hi: "Q4 C=16 steady 1,803.9 / overlap 1,999.4", pf: "2,556 / 2,027 / 1,557 (G4)" },
+      { arch: "ampere", hw: "1× RTX 3060 12GB Win11 WDDM", model: "Qwen4-35B FITQ 2.2 / Muse-30B Hybrid", t0: "203.4 / 125.9 tok/s", hi: "Dual-NUMA CPU AVX2 hybrid offload + WDDM safe", pf: "3,120 / 3,416 / 3,411 (Q4)" },
+      { arch: "turing", hw: "1× / 2× Quadro RTX 6000 24GB (sm_75)", model: "Gemma-4-12B (1×) / NemoChonk-95B (2×) VTQ", t0: "358.4 / 161.7 tok/s", hi: "Native TuringQ TQ4 W4A4 IMMA.8832 (0 B spill)", pf: "2,033 / 2,008 / 1,971 (95B)" },
+      { arch: "volta", hw: "6× Tesla V100-SXM2-16GB (sm_70)", model: "Hy4.1-flash 220B VTQ 3.1bpw (HBM2 + Engram)", t0: "180.9 tok/s (DFly2.1)", hi: "RAW 87.6 tok/s · 6 cycles CUPTI dropped=0", pf: "1,742 / 1,585 / 1,489" },
+      { arch: "volta", hw: "1× Tesla V100 16GB / 32GB (sm_70)", model: "Muse-Glimmer-1.5-30B VTQ T3.5 / T4", t0: "322.7 / 339.9 tok/s", hi: "32G C=16 agg 420.3 / pure 544.8 · E[τ] max 15.94", pf: "1,351 / 1,265 / 1,100 (32G)" }
     ];
 
     const selGpu = document.getElementById("sel-gpu");
@@ -710,7 +712,7 @@
       document.getElementById("vram-cap-lbl").textContent = `Usable VRAM: ${usableVram} GiB`;
 
       const bin = os === "windows" ? ".\\build-cuda\\vx.exe" : "./bin/vx";
-      const tarSuffix = (gpu.arch === "volta" || gpu.arch === "ampere")
+      const tarSuffix = (gpu.arch === "volta" || gpu.arch === "turing" || gpu.arch === "ampere")
         ? "cuda12.9-sm70-sm86"
         : "cuda12.9-sm89-sm120a";
       const dlHeader = os === "linux"
