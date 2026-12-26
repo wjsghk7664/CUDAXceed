@@ -1097,6 +1097,18 @@ if(DEFINED CX_COMPAT_BIN_ALIAS AND NOT "${CX_COMPAT_BIN_ALIAS}" STREQUAL "" AND 
   install(PROGRAMS "$<TARGET_FILE_DIR:vx>/${CX_COMPAT_BIN_ALIAS}${CMAKE_EXECUTABLE_SUFFIX}"
     DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
 endif()
+if(UNIX AND NOT VX_MULTICALL)
+  foreach(_VX_BIN_NAME IN LISTS _VX_INSTALL_BINS)
+    if(NOT "${_VX_BIN_NAME}" STREQUAL "vx")
+      install(CODE "
+        set(_vx_dst \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/${_VX_BIN_NAME}\")
+        if(IS_SYMLINK \"\${_vx_dst}\")
+          file(REMOVE \"\${_vx_dst}\")
+        endif()
+      ")
+    endif()
+  endforeach()
+endif()
 install(TARGETS ${_VX_INSTALL_BINS} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 if(VX_MULTICALL)
   foreach(_VX_LINK IN LISTS _VX_MULTICALL_LINKS)

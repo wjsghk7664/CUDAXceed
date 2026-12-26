@@ -136,13 +136,29 @@ if [ "$VARIANT" = "host" ]; then
   fi
 else
   CUDA_ASSETS="$(printf '%s\n' "$AVAILABLE_ASSETS" | grep -E -- "-${PLATFORM}-cuda.*\.tar\.gz$" || true)"
+  CUDA_COUNT="$(printf '%s\n' "$CUDA_ASSETS" | grep -c -- '\.tar\.gz$' || true)"
   if [ -n "$ARCH_REQ" ]; then
     ASSET="$(printf '%s\n' "$CUDA_ASSETS" | grep -F -- "-${ARCH_REQ}.tar.gz" | head -n 1 || true)"
     if [ -z "$ASSET" ]; then
       ASSET="$(printf '%s\n' "$CUDA_ASSETS" | grep -F -- "${ARCH_REQ}" | head -n 1 || true)"
     fi
+    # All-in-one multi-arch CUDA tarball (no -smXX suffix) covers legacy --arch packs/flags (sm70..sm120a).
+    if [ -z "$ASSET" ] && [ "$CUDA_COUNT" -eq 1 ]; then
+      SINGLE_CUDA="$(printf '%s\n' "$CUDA_ASSETS" | head -n 1)"
+      case "$SINGLE_CUDA" in
+        *-sm*.tar.gz) ;;
+        *)
+          ARCH_LC="$(printf '%s' "$ARCH_REQ" | tr '[:upper:]' '[:lower:]')"
+          case "$ARCH_LC" in
+            all|sm70|sm75|sm80|sm86|sm89|sm90|sm90a|sm120|sm120a|sm70-sm75|sm70-sm86|sm80-sm86|sm89-sm90a|volta|turing|ampere|ada|hopper|blackwell)
+              ASSET="$SINGLE_CUDA"
+              echo "[$BRAND] Note: $ASSET is an all-in-one multi-arch bundle covering '$ARCH_REQ'."
+              ;;
+          esac
+          ;;
+      esac
+    fi
   else
-    CUDA_COUNT="$(printf '%s\n' "$CUDA_ASSETS" | grep -c -- '\.tar\.gz$' || true)"
     if [ "$CUDA_COUNT" -eq 1 ]; then
       ASSET="$(printf '%s\n' "$CUDA_ASSETS" | head -n 1)"
     elif [ "$CUDA_COUNT" -gt 1 ]; then
@@ -238,6 +254,9 @@ for bin_name in vx vx-serve vx-spec vx-tier vx-prefill vxd txd axd adx bxd; do
     INSTALLED=$((INSTALLED + 1))
   elif [ -f "$BIN_SRC_DIR/$bin_name" ]; then
     chmod +x "$BIN_SRC_DIR/$bin_name"
+    # Unlink first so installing standalone binaries over a previous multicall symlink
+    # (e.g. vx-serve -> vx) never follows the symlink and overwrites vx.
+    rm -f "$INSTALL_DIR/$bin_name"
     cp -f "$BIN_SRC_DIR/$bin_name" "$INSTALL_DIR/$bin_name"
     echo "[$BRAND] Installed $INSTALL_DIR/$bin_name"
     INSTALLED=$((INSTALLED + 1))
@@ -264,6 +283,7 @@ for lib_src_dir in "$PKG_ROOT/lib" "$PKG_ROOT/lib64" "$BIN_SRC_DIR"; do
     for so_file in "$lib_src_dir"/*.so "$lib_src_dir"/*.so.*; do
       if [ -f "$so_file" ]; then
         mkdir -p "$LIB_DIR"
+        rm -f "$LIB_DIR/$(basename "$so_file")"
         cp -f "$so_file" "$LIB_DIR/$(basename "$so_file")"
         echo "[$BRAND] Installed $LIB_DIR/$(basename "$so_file")"
       fi

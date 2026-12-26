@@ -113,6 +113,7 @@ jobs:
           pip3 install --no-cache-dir "cmake>=3.28,<4.0"
 
       - name: Configure & Compile All-7-Arch CUDA Objects (Shard ${{ matrix.shard }}/4)
+        shell: bash
         run: |
           SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           cmake -S . -B build-cuda -G Ninja \

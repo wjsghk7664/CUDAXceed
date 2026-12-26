@@ -1412,6 +1412,7 @@ DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
     const std::string fn = vx::platform::path_to_utf8(input_path.filename());
     if (!ends_with_ci(fn, ".gguf") && !ends_with_ci(fn, ".fitq")) return b;
     const fs::path parent = input_path.has_parent_path() ? input_path.parent_path() : fs::path(".");
+    const fs::path expected_path = parent / input_path.filename();
     const auto siblings = scan_entries_in_dir(parent);
     const SplitNameInfo si = parse_split_gguf_name(fn);
     b.model_path = input_path;
@@ -1441,8 +1442,8 @@ DiscoveredBundle discover_local_bundle(const std::filesystem::path& input_path,
       if (s.role != GgufRole::MainModel) continue;
       const bool same = si.is_split
                             ? (s.is_split && s.base_name == si.base_stem && s.num_shards == si.shard_total &&
-                               std::find(s.shard_paths.begin(), s.shard_paths.end(), input_path) != s.shard_paths.end())
-                            : (!s.is_split && s.path == input_path);
+                               std::find(s.shard_paths.begin(), s.shard_paths.end(), expected_path) != s.shard_paths.end())
+                            : (!s.is_split && s.path == expected_path);
       if (same) {
         b.model_path = s.path;
         b.total_bytes = s.total_bytes;

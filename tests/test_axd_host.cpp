@@ -4394,7 +4394,51 @@ void test_v101_codex_r1_fixes() {
                "R1 P1 #5: Gemma 4 normal turn routes thought into reasoning_content and answer into content");
   }
 
-  std::printf(" [PASS] v1.0.1 Codex R1 Fixes (DFlash Paged-KV Clamp, BoundedStreamQueue, Gemma 4 Prefill)\n");
+  // 4. R2 P1 #3: discover_local_bundle resolves bare CWD filenames for complete split GGUFs
+  //    (and still rejects incomplete split groups).
+  {
+    namespace fs = std::filesystem;
+    const fs::path orig_cwd = fs::current_path();
+    const fs::path tmp_dir = fs::temp_directory_path() / "vx_r2_cwd_split_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    struct CwdCleanupGuard {
+      fs::path orig;
+      fs::path dir;
+      ~CwdCleanupGuard() {
+        std::error_code gec;
+        fs::current_path(orig, gec);
+        fs::remove_all(dir, gec);
+      }
+    } guard{orig_cwd, tmp_dir};
+
+    auto touch_file = [&](const fs::path& p) {
+      std::ofstream ofs(p, std::ios::binary);
+      ofs << "GGUF_TEST";
+    };
+    touch_file(tmp_dir / "Model-00001-of-00002.gguf");
+    touch_file(tmp_dir / "Model-00002-of-00002.gguf");
+    touch_file(tmp_dir / "Broken-00001-of-00002.gguf");
+    touch_file(tmp_dir / "Single.gguf");
+
+    fs::current_path(tmp_dir, ec);
+    AXD_EXPECT(!ec, "R2 P1 #3: switched CWD to temp split test directory");
+    const auto b_s1 = axd::cli::discover_local_bundle(fs::path("Model-00001-of-00002.gguf"));
+    AXD_EXPECT(!b_s1.model_path.empty() && b_s1.shard_count == 2 && b_s1.shard_paths.size() == 2,
+               "R2 P1 #3: bare CWD filename resolves complete 2-shard split GGUF from shard 1");
+    const auto b_s2 = axd::cli::discover_local_bundle(fs::path("Model-00002-of-00002.gguf"));
+    AXD_EXPECT(!b_s2.model_path.empty() && b_s2.shard_count == 2 && b_s2.shard_paths.size() == 2,
+               "R2 P1 #3: bare CWD filename resolves complete 2-shard split GGUF from shard 2");
+    const auto b_inc = axd::cli::discover_local_bundle(fs::path("Broken-00001-of-00002.gguf"));
+    AXD_EXPECT(b_inc.model_path.empty(),
+               "R2 P1 #3: bare CWD incomplete split GGUF still fails closed");
+    const auto b_one = axd::cli::discover_local_bundle(fs::path("Single.gguf"));
+    AXD_EXPECT(!b_one.model_path.empty() && b_one.shard_count == 1,
+               "R2 P1 #3: bare CWD single GGUF resolves cleanly");
+  }
+
+  std::printf(" [PASS] v1.0.1 Codex R1/R2 Fixes (DFlash Paged-KV Clamp, BoundedStreamQueue, Gemma 4 Prefill, CWD Split GGUF)\n");
 }
 
 }  // namespace
