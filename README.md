@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.0.0.md"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" /></a>
+  <a href="docs/RELEASE_NOTES_v1.0.1.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
   <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#the-xceed-ecosystem-10-fork-hub-and-spoke-architecture"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
@@ -59,20 +59,20 @@
 ```bash
 # Unified all-architecture hub build (CUDA 12.8/12.9 covers sm_61..sm_121a incl. Volta sm_70 & Turing sm_75;
 # CUDA 13.x automatically covers sm_75..sm_121a)
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cuda -j
 
 # Fast local-GPU developer build
-cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON
+cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON
 cmake --build build-native -j
 
 # Build any of the 10 specialized fork profiles (e.g., turingxceed, turingxceed-dense, adaxceed-dense)
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=turingxceed-dense -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=turingxceed-dense
 cmake --build build-dense -j
 
 # Host-only build & full unit test suite (30/30 CTests, no GPU required)
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 
 # Deterministically export all 10 specialized repos (5 MoE + 5 lean Dense) from CUDAXceed SSOT
@@ -83,7 +83,7 @@ python scripts/export_fork.py --target all --dest-root ../fanout --sync-existing
 
 ```bash
 cmake -S . -B build-spark -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real
 cmake --build build-spark -j
 ```
 
@@ -92,11 +92,11 @@ cmake --build build-spark -j
 ```powershell
 # Run from "x64 Native Tools Command Prompt for VS 2022" (with nvcc on PATH)
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
-  -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
+  -DVX_CUDA_ARCH="75-real;86-real;120a-real"
 cmake --build build-cuda --parallel 8
 
 # Host-only unit tests (30/30 CTests)
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
 ```
@@ -105,8 +105,9 @@ ctest --test-dir build-host --output-on-failure
 
 ```bash
 docker build -t cudaxceed:latest .
+# Non-loopback binding (--host 0.0.0.0) requires --api-key (or --allow-unauthenticated for isolated local containers)
 docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
-  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080
+  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key change-me
 ```
 
 ### 2. Verify Support Matrix, Kernels & Prompt Integrity
@@ -327,6 +328,7 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 
 | Document | Contents |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` patch release notes: community GGUF fast-GEMVs, agentic server hardening, 4-pack Linux/Windows releases & merged community PRs |
 | **[docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | Full `v1.0.0` GA release notes, convergence summary, `FITQ 2.0` (`v1.1`) roadmap, and 10-fork version bump map |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | Complete 12-rig (13 master summary profiles) verified multi-architecture benchmark tables & comparisons |
 | **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | Two-axis `CX_ARCH_PACKS × CX_MODEL_SCOPE` system, all 10 fork profiles, and deterministic SSOT export |

@@ -196,12 +196,12 @@ class MuseOutputStreamParser {
                          bool parallel_tool_calls = true);
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
-  void finish(MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
 
  private:
   enum class Mode : uint8_t { Header, BodySelf, BodyUser, BodyTool, Discard };
 
-  void flush_segment_body(MuseParsedChunk& out);
+  void flush_segment_body(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
   void emit_user_text(std::string_view text, MuseParsedChunk& out, bool final_flush);
   void emit_parsed_tool_calls(std::vector<ToolCall>& parsed, MuseParsedChunk& out);
   void apply_header(std::string_view hdr);
@@ -267,7 +267,7 @@ class Gemma4OutputStreamParser {
 
   void push_token(int32_t tok_id, MuseParsedChunk& out);
   void push_text(std::string_view text, MuseParsedChunk& out);
-  void finish(MuseParsedChunk& out);
+  void finish(MuseParsedChunk& out, bool drop_incomplete_utf8 = false);
 
  private:
   enum class State : uint8_t { Content, ChannelName, Thought, ChannelOther, ToolCall, DiscardToolResp };
@@ -453,7 +453,10 @@ struct ServerConfig {
   float default_relax_r = 0.0f;        // Default 100% strict lossless serving
   float default_relax_r_prose = 0.0f;  // Default 100% strict lossless serving
   std::string api_key;
-  std::string cors_origin = "*";       // Configurable CORS Access-Control-Allow-Origin (empty/none = omit)
+  bool allow_unauthenticated = false;  // explicit opt-in to bind non-loopback host without --api-key
+  std::string cors_origin = "";        // opt-in CORS Access-Control-Allow-Origin (empty by default per SECURITY.md)
+  size_t max_http_body_bytes = 64u << 20;  // maximum HTTP request body size in bytes (default 64 MiB)
+  size_t max_pending_jobs = 0;         // 0 = auto max(64, max_slots * 4)
   std::string reasoning_replay = "auto";  // VoltaXceed-Dense#10: auto|all|last-turn|none
   bool allow_local_images = false;     // Security default: disable server-side local file reads unless opted in
   bool allow_remote_images = false;    // Security default: disable remote HTTP(S) image fetching unless opted in
@@ -573,10 +576,13 @@ class OpenAIServer {
   std::string cors_headers_block() const;
   bool send_http_response_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
                                std::string_view content_type, std::string_view body,
-                               bool head_only, bool keep_alive) const;
+                               bool head_only, bool keep_alive,
+                               std::string_view extra_headers = "") const;
   bool send_json_error_impl(uintptr_t sock_handle, int status_code, std::string_view status_text,
                             std::string_view message, bool keep_alive,
-                            std::string_view err_type = "invalid_request_error") const;
+                            std::string_view err_type = "invalid_request_error",
+                            std::string_view err_code = "",
+                            std::string_view extra_headers = "") const;
 
   void handle_client(uintptr_t sock_handle);
   bool handle_chat_completions(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
@@ -588,6 +594,7 @@ class OpenAIServer {
   bool handle_openai_responses_delete(uintptr_t sock_handle, const std::string& resp_id, bool keep_alive);
   bool handle_ollama_chat(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_ollama_generate(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
+  bool handle_ollama_embed(uintptr_t sock_handle, const std::string& body_str, bool legacy_embeddings, bool keep_alive);
   bool handle_ollama_show(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_models_load(uintptr_t sock_handle, const std::string& body_str, bool keep_alive);
   bool handle_models_unload(uintptr_t sock_handle, bool keep_alive);
@@ -612,7 +619,10 @@ class OpenAIServer {
                           std::string& err_out,
                           const std::function<bool(const ToolCall&)>& on_tool_call = {},
                           int* http_status_out = nullptr,
-                          const PreparedCanonicalPrompt* preprepared = nullptr);
+                          const PreparedCanonicalPrompt* preprepared = nullptr,
+                          const std::function<void(int prompt_tokens, int reused_prefix_tokens)>& on_admit = {},
+                          const std::function<bool()>& on_idle_tick = {},
+                          std::string* err_code_out = nullptr);
 
   ServerConfig cfg_;
   mutable std::shared_mutex runtime_mu_;

@@ -1,10 +1,4 @@
 // vx: CUDAXceed / fork command line. First slice: inspect (model files), probe (this machine), plan (ledger).
-#ifndef CX_BRAND_NAME
-#define CX_BRAND_NAME "CUDAXceed"
-#endif
-#ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.8.0"
-#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -34,9 +28,11 @@
 #include <shellapi.h>
 #endif
 
+#include "arch/arch_hooks.h"
 #include "arch/execution_tier.h"
 #include "arch/rank_route.h"
 #include "core/env_registry.h"
+#include "core/version.h"
 #include "multi/peer_link_policy.h"
 #if defined(CX_ENABLE_DS41)
 #include "ds41/ds41_config.h"
@@ -2750,8 +2746,8 @@ int main(int argc, char** argv) {
     usage();
     return 0;
   }
-  if (cmd == "--version" || cmd == "-V") {
-    std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
+  if (cmd == "--version" || cmd == "-V" || cmd == "-v" || cmd == "version") {
+    vx::print_version_banner(vx::platform::build_id(), vx::arch::active_packs_csv());
     return 0;
   }
 #if defined(CX_ENABLE_DENSE_MODELS)
@@ -2779,22 +2775,24 @@ int main(int argc, char** argv) {
         "devices", "parallel", "tp-link", "gpu-share", "tensor-split", "lora",
         "engram-adapter", "threads", "spec-m", "relax", "relax-prose", "geglu-skip",
         "dma-ratio", "vram-margin-mb", "wddm-margin-mib", "kv-mode",
+        "http-max-body-mib", "payload-max-mib", "max-pending-jobs",
         // Validated/translated Unified aliases:
-        "slots", "requests", "max-context", "dflash", "backend", "mode"};
+        "kv", "stages", "slots", "requests", "max-context", "dflash", "backend", "mode"};
     static const std::set<std::string> kServeBoolOpts = {
         "no-drafter", "no-vision", "allow-local-images", "allow-remote-images",
+        "allow-unauthenticated", "exact-fp32",
         "unlock-concurrency", "max-slots-unlock", "paged-kv", "pp", "no-relax",
         "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw"};
     static const std::set<std::string> kChatValOpts = {
         "model", "config", "cache-dir", "drafter", "draft-svd-head", "mmproj",
-        "system", "reasoning-effort", "temp", "max-tokens", "ctx", "device", "devices",
+        "system", "reasoning-effort", "temp", "temperature", "max-tokens", "ctx", "device", "devices",
         "parallel", "tp-link", "gpu-share", "tensor-split", "paged-kv-tokens",
         "kv-pool-tokens", "lora", "engram-adapter", "threads", "spec-m",
         "vram-margin-mb", "wddm-margin-mib", "kv-mode",
         // Validated/translated Unified aliases:
-        "max-context", "dflash", "backend", "mode"};
+        "kv", "stages", "max-context", "dflash", "backend", "mode"};
     static const std::set<std::string> kChatBoolOpts = {
-        "no-drafter", "no-vision", "paged-kv", "pp",
+        "no-drafter", "no-vision", "exact-fp32", "paged-kv", "pp",
         "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw"};
 
     const auto& val_opts = is_serve ? kServeValOpts : kChatValOpts;
@@ -2878,21 +2876,29 @@ int main(int argc, char** argv) {
         continue;
       }
 
+      auto parse_bool_eq = [](std::string_view sv, bool& out) -> bool {
+        std::string lo;
+        lo.reserve(sv.size());
+        for (unsigned char ch : sv) lo.push_back(static_cast<char>(std::tolower(ch)));
+        if (lo == "1" || lo == "true" || lo == "on" || lo == "yes") { out = true; return true; }
+        if (lo == "0" || lo == "false" || lo == "off" || lo == "no") { out = false; return true; }
+        return false;
+      };
+
       if (bool_opts.count(key)) {
-        if (key == "no-drafter") {
-          if (!has_eq || eq_val == "1" || eq_val == "true") {
-            dense_args.push_back("--drafter");
-            dense_args.push_back("none");
-          } else {
-            can_delegate = false;
-            break;
-          }
-        } else if (!has_eq) {
-          if (key == "no-relax") saw_relax_opt = true;
-          dense_args.push_back(a);
-        } else {
+        bool bval = true;
+        if (has_eq && !parse_bool_eq(eq_val, bval)) {
           can_delegate = false;
           break;
+        }
+        if (key == "no-drafter") {
+          if (bval) {
+            dense_args.push_back("--drafter");
+            dense_args.push_back("none");
+          }
+        } else if (bval) {
+          if (key == "no-relax") saw_relax_opt = true;
+          dense_args.push_back("--" + key);
         }
         continue;
       }
@@ -2919,12 +2925,24 @@ int main(int argc, char** argv) {
         continue;
       }
       if (key == "mode") {
-        if (val != "default" && val != "exact" && val != "lossless") {
-          can_delegate = false;
-          break;
+        if (val == "default") {
+          saw_mode_opt = true;
+          continue;
         }
-        saw_mode_opt = true;
-        continue;
+        if (val == "lossless") {
+          saw_mode_opt = true;
+          if (is_serve) dense_args.push_back("--no-relax");
+          continue;
+        }
+        if (val == "exact") {
+          saw_mode_opt = true;
+          if (is_serve) dense_args.push_back("--no-relax");
+          dense_args.push_back("--kv-f16");
+          dense_args.push_back("--exact-fp32");
+          continue;
+        }
+        can_delegate = false;
+        break;
       }
       if (key == "port" && is_zero_port(val)) {
         // Unified `vx serve` supports ephemeral `--port 0`; Dense rejects port 0.
@@ -2950,6 +2968,20 @@ int main(int argc, char** argv) {
       } else if (key == "max-context") {
         dense_args.push_back("--ctx");
         dense_args.push_back(val);
+      } else if (key == "kv") {
+        dense_args.push_back("--kv-mode");
+        dense_args.push_back(val);
+      } else if (key == "stages") {
+        if (val != "auto" && val != "AUTO") {
+          dense_args.push_back("--devices");
+          dense_args.push_back(val);
+        }
+      } else if (key == "temperature") {
+        dense_args.push_back("--temp");
+        dense_args.push_back(val);
+      } else if (key == "payload-max-mib") {
+        dense_args.push_back("--http-max-body-mib");
+        dense_args.push_back(val);
       } else if (key == "drafter") {
         saw_drafter_opt = true;
         dense_args.push_back("--drafter");
@@ -2974,8 +3006,12 @@ int main(int argc, char** argv) {
       can_delegate = false;
     }
 
+    auto looks_like_hf_spec = [](std::string_view s) -> bool {
+      return s.starts_with("hf:") || s.starts_with("hf://") ||
+             s.starts_with("https://huggingface.co/") || s.starts_with("http://huggingface.co/");
+    };
     if (can_delegate && !candidate_model.empty() &&
-        axd::cli::is_dense_model_path(utf8_path(candidate_model))) {
+        (looks_like_hf_spec(candidate_model) || axd::cli::is_dense_model_path(utf8_path(candidate_model)))) {
       std::vector<char*> dense_argv;
       dense_argv.reserve(dense_args.size() + 1);
       for (auto& s : dense_args) dense_argv.push_back(s.data());
@@ -3090,7 +3126,7 @@ int main(int argc, char** argv) {
     if (cmd == "run" || cmd == "gpu-kcheck" || cmd == "stage-plan" || cmd == "stage-trial") return vx::gpu_command(cmd, a.pos, a.opt);
 #endif
     if (cmd == "version") {
-      std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
+      vx::print_version_banner(vx::platform::build_id(), vx::arch::active_packs_csv());
       return 0;
     }
     usage();

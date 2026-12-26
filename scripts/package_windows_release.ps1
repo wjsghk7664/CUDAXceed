@@ -21,6 +21,8 @@ param(
 
   [string]$ArchLabel = "allarch",
 
+  [string]$AssetPrefix = "cudaxceed",
+
   [string]$Config = "Release",
 
   [string]$OutDir = "",
@@ -66,7 +68,8 @@ if (-not $SkipTests) {
 
 $SafeTag = ($Tag -replace '[^A-Za-z0-9._-]', '-')
 $SafeArch = ($ArchLabel -replace '[^A-Za-z0-9._-]', '-')
-$PkgName = "cudaxceed-$SafeTag-windows-x64-$SafeArch"
+$SafePrefix = ($AssetPrefix -replace '[^A-Za-z0-9._-]', '-').ToLowerInvariant()
+$PkgName = "$SafePrefix-$SafeTag-windows-x64-$SafeArch"
 $StageDir = Join-Path $OutDir $PkgName
 $ZipPath = Join-Path $OutDir "$PkgName.zip"
 $ShaPath = Join-Path $OutDir "$PkgName.sha256"
@@ -131,10 +134,37 @@ if ($Upload) {
   if (-not $ghCmd) {
     throw "gh CLI not found; install GitHub CLI or omit -Upload."
   }
-  Write-Host "[package] Uploading to GitHub Release $Tag ..."
-  & $ghCmd.Source release upload $Tag $ZipPath $ShaPath --clobber
-  if ($LASTEXITCODE -ne 0) {
-    throw "gh release upload failed (exit $LASTEXITCODE)."
+  Write-Host "[package] Merging SHA256SUMS.txt for release $Tag ..."
+  $shaTmpDir = Join-Path $OutDir ("sha-merge-" + [guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Force -Path $shaTmpDir | Out-Null
+  try {
+    $mergedMap = @{}
+    & $ghCmd.Source release download $Tag -p "SHA256SUMS.txt" -D $shaTmpDir 2>$null | Out-Null
+    $existingSha = Join-Path $shaTmpDir "SHA256SUMS.txt"
+    if (Test-Path -LiteralPath $existingSha -PathType Leaf) {
+      foreach ($line in (Get-Content -LiteralPath $existingSha)) {
+        $t = $line.Trim()
+        if ($t -match '^([0-9a-fA-F]{64})\s+\*?\.?/?(.+)$') {
+          $mergedMap[$Matches[2].Trim()] = $Matches[1].ToLowerInvariant()
+        }
+      }
+    }
+    $mergedMap["$PkgName.zip"] = $Hash
+    $mergedLines = @($mergedMap.Keys | Sort-Object | ForEach-Object { "$($mergedMap[$_])  $_" })
+    $mergedShaPath = Join-Path $shaTmpDir "SHA256SUMS.txt"
+    [System.IO.File]::WriteAllText(
+      $mergedShaPath,
+      ($mergedLines -join "`n") + "`n",
+      [System.Text.UTF8Encoding]::new($false)
+    )
+
+    Write-Host "[package] Uploading to GitHub Release $Tag ..."
+    & $ghCmd.Source release upload $Tag $ZipPath $ShaPath $mergedShaPath --clobber
+    if ($LASTEXITCODE -ne 0) {
+      throw "gh release upload failed (exit $LASTEXITCODE)."
+    }
+    Write-Host "[package] Uploaded $PkgName.zip, $PkgName.sha256, and merged SHA256SUMS.txt to release $Tag."
+  } finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $shaTmpDir
   }
-  Write-Host "[package] Uploaded to release $Tag."
 }

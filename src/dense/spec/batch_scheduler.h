@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -36,6 +37,14 @@
 
 namespace axd::spec {
 
+// Typed error raised/recorded when the dynamic Paged KV block pool cannot satisfy a step and a single
+// victim slot is preempted (mapped to HTTP 503 so other active slots finish cleanly).
+struct KvPoolExhaustedError : std::runtime_error {
+  int victim_slot = -1;
+  explicit KvPoolExhaustedError(std::string msg, int slot = -1)
+      : std::runtime_error(std::move(msg)), victim_slot(slot) {}
+};
+
 struct TokenLogprobInfo {
   int32_t token_id = 0;
   float logprob = 0.0f;
@@ -50,6 +59,8 @@ struct BatchRequest {
   bool want_logprobs = false;
   int top_logprobs = 0;         // 0..20
   bool allow_prefix_cache = true;
+  // Optional callback invoked immediately when the request is admitted and prefix reuse is known (before prefill).
+  std::function<void(int prompt_tokens, int reused_prefix_tokens)> on_admit;
   // Optional streaming callback invoked for every emitted non-EOS token. Return false to stop early.
   std::function<bool(int32_t tok_id, const TokenLogprobInfo* lp)> on_token;
   // Optional client-disconnect / cancellation probe (checked in queue, prefill chunks, and decode steps).
@@ -60,6 +71,7 @@ struct BatchJobResult {
   SpecResult spec{};
   std::vector<TokenLogprobInfo> logprobs;  // 1:1 with emitted non-EOS tokens when want_logprobs == true
   bool cancelled = false;
+  int http_status = 0;  // 0 = default, 503 = server_overloaded / kv_pool_exhausted
   std::string error;
 };
 
@@ -126,6 +138,7 @@ struct SchedulerMetrics {
 class BatchJobHandle {
  public:
   BatchJobResult wait();
+  bool wait_for(int timeout_ms, BatchJobResult& out);
   bool is_done() const;
   uint64_t request_id() const { return request_id_; }
 
@@ -161,7 +174,8 @@ class ContinuousBatchScheduler {
   ContinuousBatchScheduler(engine::HybridDenseEngine& target,
                            engine::HybridDenseEngine* companion_drafter,
                            DFlashDrafter* dflash_drafter,
-                           int prefill_chunk_size = engine::kPrefillChunkSize);
+                           int prefill_chunk_size = engine::kPrefillChunkSize,
+                           size_t max_pending_jobs = 0);
   ~ContinuousBatchScheduler();
 
   ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
@@ -245,7 +259,10 @@ class ContinuousBatchScheduler {
   bool step_batched_decode();
   void ensure_dflash_ingest_synced();
   void maybe_print_batch_profile();
-  void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "");
+  void finish_slot(ActiveSlot& slot, bool cancelled, const std::string& error_msg = "", int http_status = 0);
+  int pick_paged_kv_preemption_victim(const std::vector<int>& preferred_sids = {}) const;
+  bool ensure_paged_kv_headroom_or_preempt(int needed_new_blocks, const std::vector<int>& preferred_sids = {});
+  bool preempt_single_victim_on_kv_exhaustion(const std::string& reason, const std::vector<int>& preferred_sids = {});
   void handle_kv_invalidated(const std::string& error_msg);
   void publish_snapshots();
 
@@ -261,6 +278,7 @@ class ContinuousBatchScheduler {
   DFlashDrafter* dflash_drafter_ = nullptr;
   int prefill_chunk_size_ = engine::kPrefillChunkSize;
   int max_slots_ = 1;
+  size_t max_pending_jobs_ = 64;
   bool use_dflash_batched_ = false;
   dflash2::AdaptiveDraftKController adaptive_k_{};
   bool mixed_k_cohorts_enabled_ = true;

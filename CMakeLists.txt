@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 1.0.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.0.1 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -93,10 +93,16 @@ if(DEFINED CX_FORK_VERSION AND NOT "${CX_FORK_VERSION}" STREQUAL "")
 else()
   set(CX_EFFECTIVE_VERSION "${PROJECT_VERSION}")
 endif()
+if(NOT CX_ENABLE_MOE_MODELS AND DEFINED CX_COMPAT_BIN_ALIAS AND NOT "${CX_COMPAT_BIN_ALIAS}" STREQUAL "" AND NOT "${CX_COMPAT_BIN_ALIAS}" STREQUAL "vx")
+  set(_CX_DENSE_CLI_NAME "${CX_COMPAT_BIN_ALIAS}")
+else()
+  set(_CX_DENSE_CLI_NAME "vx dense")
+endif()
 set_source_files_properties(
   src/cli/vx_main.cpp
   src/cli/vx_dense_only_main.cpp
   src/dense/cli/axd_main.cpp
+  src/dense/cli/bundle_hub.cpp
   src/dense/plan/dense_planner.cpp
   src/prefill/vx_pf_main.cpp
   src/tier/vx_tier_main.cpp
@@ -114,7 +120,7 @@ set_source_files_properties(
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
+    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\";CX_DENSE_CLI_NAME=\"${_CX_DENSE_CLI_NAME}\""
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -200,6 +206,16 @@ if(VX_CUDA)
     endif()
     if(DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
       list(APPEND _VX_NVCC_HINTS "$ENV{CUDA_PATH}/bin")
+    endif()
+    if(WIN32)
+      set(_VX_WIN_PF "$ENV{ProgramFiles}")
+      if(NOT _VX_WIN_PF)
+        set(_VX_WIN_PF "C:/Program Files")
+      endif()
+      list(APPEND _VX_NVCC_HINTS
+        "${_VX_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin"
+        "${_VX_WIN_PF}/NVIDIA GPU Computing Toolkit/CUDA/v12.8/bin"
+      )
     endif()
     find_program(_VX_NVCC_FOUND nvcc
       HINTS ${_VX_NVCC_HINTS}
@@ -558,10 +574,14 @@ if(VX_CUDA)
     set(_VX_EFF_CUDA_MAJOR "${CUDAToolkit_VERSION_MAJOR}")
     set(_VX_EFF_CUDA_MINOR "${CUDAToolkit_VERSION_MINOR}")
   endif()
+  string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
   add_compile_definitions(
     VX_CUDA_VERSION_MAJOR=${_VX_EFF_CUDA_MAJOR}
     VX_CUDA_VERSION_MINOR=${_VX_EFF_CUDA_MINOR}
+    VX_COMPILED_CUDA_ARCHS="${_VX_COMPILED_ARCHS_CSV}"
   )
+else()
+  add_compile_definitions(VX_COMPILED_CUDA_ARCHS="none")
 endif()
 
 cx_resolve_arch_packs(VX_CUDA VX_CUDA_ARCH)
@@ -594,8 +614,6 @@ if(NOT CX_ENABLE_MOE_MODELS)
 
   if(VX_CUDA)
     add_library(vxcuda STATIC src/probe/probe_cuda.cu)
-    string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
-    target_compile_definitions(vxhost PUBLIC "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
     target_compile_definitions(vxcuda PRIVATE VX_HAVE_CUDA=1)
     if(CUDAToolkit_BIN_DIR)
       target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
@@ -725,8 +743,6 @@ if(VX_CUDA)
     src/prefill/tpep_pf_ops.cu
     src/vision/vision_cuda.cu
     ${_CX_DFLASH2_SRC})
-  string(REPLACE ";" "," _VX_COMPILED_ARCHS_CSV "${VX_CUDA_ARCH}")
-  target_compile_definitions(vxhost PUBLIC "VX_COMPILED_CUDA_ARCHS=\"${_VX_COMPILED_ARCHS_CSV}\"")
   target_compile_definitions(vxcuda PRIVATE VX_HAVE_CUDA=1)
   if(CUDAToolkit_BIN_DIR)
     target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")

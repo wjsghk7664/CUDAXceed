@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.0.0.ko.md"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" /></a>
+  <a href="docs/RELEASE_NOTES_v1.0.1.ko.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
   <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#빠른-시작"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-생태계-10-포크-허브-앤-스포크-구조"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
@@ -59,20 +59,20 @@
 ```bash
 # 통합 전 아키텍처 허브 빌드 (CUDA 12.8/12.9는 Volta sm_70 및 Turing sm_75 포함 sm_61..sm_121a;
 # CUDA 13.x는 sm_75..sm_121a 자동 필터링)
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cuda -j
 
 # 로컬 GPU 전용 고속 개발 빌드
-cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON
+cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON
 cmake --build build-native -j
 
 # 10종 특화 포크 프로필 중 임의 빌드 (예: turingxceed, turingxceed-dense, adaxceed-dense)
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=turingxceed-dense -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=turingxceed-dense
 cmake --build build-dense -j
 
 # GPU 없는 호스트 빌드 및 전체 단위 테스트 (30/30 CTest)
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 
 # CUDAXceed SSOT에서 10개 특화 저장소 전체(5 MoE + 5 경량 Dense) 결정론적 내보내기
@@ -83,7 +83,7 @@ python scripts/export_fork.py --target all --dest-root ../fanout --sync-existing
 
 ```bash
 cmake -S . -B build-spark -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real
 cmake --build build-spark -j
 ```
 
@@ -92,11 +92,11 @@ cmake --build build-spark -j
 ```powershell
 # "x64 Native Tools Command Prompt for VS 2022"에서 실행 (nvcc PATH 포함)
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
-  -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
+  -DVX_CUDA_ARCH="75-real;86-real;120a-real"
 cmake --build build-cuda --parallel 8
 
 # 호스트 단위 테스트 (30/30 CTest)
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
 ```
@@ -105,8 +105,9 @@ ctest --test-dir build-host --output-on-failure
 
 ```bash
 docker build -t cudaxceed:latest .
+# 비-루프백 바인딩(--host 0.0.0.0)은 --api-key 필요 (격리된 로컬 전용 컨테이너에서는 --allow-unauthenticated 사용 가능)
 docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
-  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080
+  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key change-me
 ```
 
 ### 2. 지원 매트릭스·커널·프롬프트 무결성 검증
@@ -327,6 +328,7 @@ SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가
 
 | 문서 | 내용 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.0.1.ko.md](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 패치 릴리즈 노트: 커뮤니티 GGUF 고속 GEMV, 에이전트 서빙 하드닝, Linux/Windows 4-팩 릴리즈 및 커뮤니티 PR |
 | **[docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | `v1.0.0` GA 릴리즈 노트, 통합 요약, `FITQ 2.0` (`v1.1`) 로드맵, 10개 포크 메이저 버전 맵 |
 | **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 12개 실물 리그(13개 마스터 요약 프로필) 멀티-아키텍처 실측 벤치마크 전체 표 및 비교 |
 | **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 2축 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 체계, 10종 포크 프로필, 결정론적 SSOT 내보내기 |

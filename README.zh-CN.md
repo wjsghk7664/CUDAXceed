@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.0.0.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" /></a>
+  <a href="docs/RELEASE_NOTES_v1.0.1.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
   <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-生态10-分支-hub-and-spoke-架构"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
@@ -59,20 +59,20 @@
 ```bash
 # 统一全架构主干构建（CUDA 12.8/12.9 覆盖 sm_61..sm_121a 含 Volta sm_70 与 Turing sm_75；
 # CUDA 13.x 自动覆盖 sm_75..sm_121a）
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cuda -j
 
 # 针对本机 GPU 的快速开发构建
-cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON
+cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON
 cmake --build build-native -j
 
 # 按 10 个特化分支配置构建（如 turingxceed、turingxceed-dense、adaxceed-dense）
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=turingxceed-dense -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=turingxceed-dense
 cmake --build build-dense -j
 
 # 仅主机端构建与完整单元测试套件（30/30 CTest，无需 GPU）
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 
 # 从 CUDAXceed SSOT 确定性导出全部 10 个特化分支仓库（5 MoE + 5 精简 Dense）
@@ -83,7 +83,7 @@ python scripts/export_fork.py --target all --dest-root ../fanout --sync-existing
 
 ```bash
 cmake -S . -B build-spark -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real
 cmake --build build-spark -j
 ```
 
@@ -92,11 +92,11 @@ cmake --build build-spark -j
 ```powershell
 # 在“x64 Native Tools Command Prompt for VS 2022”中运行（确保 nvcc 在 PATH 中）
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
-  -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
+  -DVX_CUDA_ARCH="75-real;86-real;120a-real"
 cmake --build build-cuda --parallel 8
 
 # 仅主机端单元测试（30/30 CTest）
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
 ```
@@ -105,8 +105,9 @@ ctest --test-dir build-host --output-on-failure
 
 ```bash
 docker build -t cudaxceed:latest .
+# 绑定非回环地址（--host 0.0.0.0）需要 --api-key（在隔离的本地容器中可使用 --allow-unauthenticated）
 docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
-  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080
+  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key change-me
 ```
 
 ### 2. 验证支持矩阵、内核自检与提示词完整性
@@ -327,6 +328,7 @@ flowchart TD
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.0.1.zh-CN.md](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 补丁发布说明：社区 GGUF 高速 GEMV、智能体服务加固、Linux/Windows 四分包发行与社区 PR 集成 |
 | **[docs/RELEASE_NOTES_v1.0.0.zh-CN.md](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | 完整 `v1.0.0` GA 发布说明、生态收敛汇总、`FITQ 2.0`（`v1.1`）路线图与 10 分支大版本升级映射 |
 | **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 完整 12 平台（13 份主汇总档案）已验证多架构基准测试表与横向对比 |
 | **[docs/ARCH_FORK_GUIDE.zh-CN.md](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 双轴 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 体系、全部 10 个分支配置及确定性 SSOT 导出机制 |

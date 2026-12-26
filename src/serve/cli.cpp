@@ -34,6 +34,7 @@
 #else
 #include <cerrno>
 #include <cstring>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -185,8 +186,8 @@ const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
     "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "enable-swap",
-    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "no-vision",
-    "no-external-mmproj", "drafter-auto", "help"};
+    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "allow-unauthenticated",
+    "no-vision", "no-external-mmproj", "drafter-auto", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -218,6 +219,7 @@ const std::set<std::string> kValueOpts = {
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold", "vision-max-tokens", "vision-quant", "dflash2-dir",
     "config", "models-dir", "cors-origin", "alias", "cache-dir", "tensor-split",
+    "kv-mode", "devices", "max-slots", "temp", "chat-template", "file", "quant", "token",
     "aux-peer", "pp-peer", "remote-aux"};
 
 std::vector<std::string> all_serve_option_names() {
@@ -323,7 +325,7 @@ Args parse(int argc, char** argv, int from) {
         }
         if (key == "lora" && a.opt.count(key) && !a.opt[key].empty()) {
           a.opt[key] += "," + val;
-        } else if (key == "models-dir" && a.opt.count(key) && !a.opt[key].empty()) {
+        } else if ((key == "models-dir" || key == "file") && a.opt.count(key) && !a.opt[key].empty()) {
           a.opt[key] += "\n" + val;
         } else {
           a.opt[key] = std::move(val);
@@ -358,6 +360,11 @@ Args parse(int argc, char** argv, int from) {
       if (k == "cors-origin") k = "cors-allow-origin";
       else if (k == "alias") k = "model-id";
       else if (k == "tensor-split") k = "gpu-share";
+      else if (k == "kv-mode") k = "kv";
+      else if (k == "devices") k = "stages";
+      else if (k == "max-slots") k = "slots";
+      else if (k == "temp") k = "temperature";
+      else if (k == "chat-template") k = "template";
       if (explicit_keys.count(k) || a.opt.count(k)) continue;
       if (k == "model" && !a.pos.empty()) continue;
       if (kFlags.count(k)) {
@@ -410,6 +417,49 @@ Args parse(int argc, char** argv, int from) {
     a.opt["max-think-tokens"] = a.opt["reasoning-budget-tokens"];
     a.opt.erase("reasoning-budget-tokens");
   }
+  // Cross-CLI flag alias parity (`vx` <-> `vx dense`).
+  if (a.opt.count("kv-mode")) {
+    std::string kvm = to_lower_copy(a.opt["kv-mode"]);
+    if (kvm == "int8" || kvm == "q8" || kvm == "fp8") kvm = "i8";
+    else if (kvm == "fp16") kvm = "f16";
+    else if (kvm == "fp4" || kvm == "nvfp4" || kvm == "nvfp4-raw" || kvm == "nvfp4_raw" ||
+             kvm == "nvfp4-fwht" || kvm == "nvfp4_fwht") {
+      kvm = "q4";
+    }
+    if (a.opt.count("kv") && to_lower_copy(a.opt["kv"]) != kvm) {
+      fail("conflicting options --kv and --kv-mode (use only one)");
+    }
+    a.opt["kv"] = std::move(kvm);
+    a.opt.erase("kv-mode");
+  }
+  if (a.opt.count("devices")) {
+    if (a.opt.count("stages") && a.opt["stages"] != a.opt["devices"]) {
+      fail("conflicting options --stages and --devices (use only one)");
+    }
+    a.opt["stages"] = a.opt["devices"];
+    a.opt.erase("devices");
+  }
+  if (a.opt.count("max-slots")) {
+    if (a.opt.count("slots") && a.opt["slots"] != a.opt["max-slots"]) {
+      fail("conflicting options --slots and --max-slots (use only one)");
+    }
+    a.opt["slots"] = a.opt["max-slots"];
+    a.opt.erase("max-slots");
+  }
+  if (a.opt.count("temp")) {
+    if (a.opt.count("temperature") && a.opt["temperature"] != a.opt["temp"]) {
+      fail("conflicting options --temperature and --temp (use only one)");
+    }
+    a.opt["temperature"] = a.opt["temp"];
+    a.opt.erase("temp");
+  }
+  if (a.opt.count("chat-template")) {
+    if (a.opt.count("template") && a.opt["template"] != a.opt["chat-template"]) {
+      fail("conflicting options --template and --chat-template (use only one)");
+    }
+    a.opt["template"] = a.opt["chat-template"];
+    a.opt.erase("chat-template");
+  }
   // Normalize `--ctx auto` / `--max-context auto` -> `ctx-auto = "1"` so auto-budget runs cleanly across all backends.
   for (const char* ck : {"ctx", "max-context"}) {
     if (a.opt.count(ck) && to_lower_copy(a.opt[ck]) == "auto") {
@@ -433,7 +483,18 @@ void apply_serve_bundle_discovery(Args& a) {
   std::error_code ec;
   if (!fs::exists(p, ec)) return;
   const DiscoveredServeBundle b = discover_serve_bundle(p, no_drafter, no_vision);
-  if (b.model_path.empty()) return;
+  if (b.model_path.empty()) {
+    if (fs::is_directory(p, ec) && !a.has("tok-dir")) {
+      std::error_code tec;
+      const bool mock_tok_dir = (a.get("backend", "gpu") == "mock") && fs::is_regular_file(p / "tokenizer.json", tec);
+      if (!mock_tok_dir) {
+        fail("vx: no runnable model found in directory '{}' (supported formats: .gguf, .fitq, DS41 SafeTensors). "
+             "Run `vx pull --list` or specify a valid model path.",
+             raw);
+      }
+    }
+    return;
+  }
   const std::string resolved = path_to_utf8(b.model_path);
   if (a.has("model")) a.opt["model"] = resolved;
   else if (!a.pos.empty()) a.pos[0] = resolved;
@@ -1824,10 +1885,26 @@ std::atomic<bool> g_interrupt{false};
 extern "C" void on_signal(int sig) {
   if (sig == SIGINT && g_generating.load(std::memory_order_relaxed)) {
     g_interrupt.store(true, std::memory_order_relaxed);
+#if defined(_WIN32)
     std::signal(SIGINT, on_signal);  // Windows CRT resets SIGINT handler to SIG_DFL after firing
+#endif
     return;
   }
   g_stop.store(true, std::memory_order_relaxed);
+}
+
+void install_serve_signals() {
+#if !defined(_WIN32)
+  struct sigaction sa{};
+  sa.sa_handler = on_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;  // Omit SA_RESTART so Ctrl-C interrupts blocking getline/read immediately
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+#else
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
+#endif
 }
 
 #if defined(_WIN32)
@@ -1948,6 +2025,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   hc.port = a_serve.geti("port", 8080);
   if (hc.port < 0 || hc.port > 65535) fail("--port {}: expected integer in [0, 65535]", hc.port);
   hc.api_key = a_serve.get("api-key", std::getenv("VX_API_KEY") ? std::getenv("VX_API_KEY") : "");
+  hc.allow_unauthenticated = a_serve.has("allow-unauthenticated");
   // Per SECURITY.md, cross-origin browser requests are disabled by default on unauthenticated localhost;
   // pass --cors-allow-origin <origin> (or "*") explicitly when serving external browser origins.
   std::string cors_val = a_serve.get("cors-allow-origin", "");
@@ -2393,8 +2471,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   std::fflush(stdout);
 
   g_stop.store(false, std::memory_order_relaxed);
-  std::signal(SIGINT, on_signal);
-  std::signal(SIGTERM, on_signal);
+  install_serve_signals();
   ScopedWinCtrlHandler win_ctrl_guard;
 
   std::thread loader_thread;
@@ -2651,8 +2728,7 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
   if (!a_chat.has("top-p")) ac.top_p = 0.95f;
   Api api(sched, *m.tok, tmpl_ptr, m.trie, ac);
   g_stop.store(false, std::memory_order_relaxed);
-  std::signal(SIGINT, on_signal);
-  std::signal(SIGTERM, on_signal);
+  install_serve_signals();
   ScopedWinCtrlHandler win_ctrl_guard;
 
   std::string system_prompt = a_chat.get("system", "You are a helpful assistant.");
@@ -2693,11 +2769,13 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     }
     return "data:image/octet-stream;base64," + b64;
   };
-  std::printf("vx chat (%s%s): commands: /reset, /system <prompt>, /temp <v>, /max-tokens <n>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
+  std::printf("vx chat (%s%s): commands: /help, /clear (/reset), /stats, /system <prompt>, /temp <v>, /max-tokens <n>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
               backend->info().name.c_str(), backend->info().has_vision ? ", vision" : "");
   if (!pending_image_path.empty()) {
     std::printf("[attached image for next message: %s]\n", pending_image_path.c_str());
   }
+  uint64_t chat_turns = 0, chat_prompt_toks = 0, chat_reused_toks = 0, chat_gen_toks = 0;
+  double chat_last_tok_s = 0.0;
   std::string line;
   while (!g_stop.load(std::memory_order_relaxed)) {
     std::printf("\n> ");
@@ -2705,11 +2783,33 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     if (!read_chat_turn(line)) break;
     if (line == "/quit" || line == "/exit") break;
     if (line.empty()) continue;
-    if (line == "/reset") {
+    if (line == "/help") {
+      std::printf("Commands:\n"
+                  "  /help               Show this command summary\n"
+                  "  /clear, /reset      Clear conversation history\n"
+                  "  /stats              Show session token & throughput stats\n"
+                  "  /system <prompt>    Set system prompt and reset conversation\n"
+                  "  /temp <v>           Set sampling temperature (0..100)\n"
+                  "  /max-tokens <n>     Set max completion tokens per reply\n"
+                  "  /image <path>       Attach an image file to the next message\n"
+                  "  /ml (or trailing \\) Enter multi-line message (end with /end or \"\"\")\n"
+                  "  /quit, /exit        Exit chat\n");
+      continue;
+    }
+    if (line == "/reset" || line == "/clear") {
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       pending_image_path.clear();
-      std::printf("[conversation reset]\n");
+      std::printf("[conversation cleared]\n");
+      continue;
+    }
+    if (line == "/stats") {
+      std::printf("[stats: turns=%llu, prompt=%llu (reused=%llu), generated=%llu, last_decode=%.1f tok/s]\n",
+                  static_cast<unsigned long long>(chat_turns),
+                  static_cast<unsigned long long>(chat_prompt_toks),
+                  static_cast<unsigned long long>(chat_reused_toks),
+                  static_cast<unsigned long long>(chat_gen_toks),
+                  chat_last_tok_s);
       continue;
     }
     if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
@@ -2752,6 +2852,10 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       std::printf("[system prompt set; conversation reset]\n");
+      continue;
+    }
+    if (!line.empty() && line[0] == '/') {
+      std::printf("[unknown command '%s'; type /help for available commands]\n", line.c_str());
       continue;
     }
     if (!pending_image_path.empty()) {
@@ -2850,13 +2954,20 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
       continue;
     }
     messages.push_back({{"role", "assistant"}, {"content", content}});
-    if (usage.is_object() && usage.contains("vx") && usage["vx"].is_object()) {
+    chat_turns += 1;
+    if (usage.is_object()) {
+      chat_prompt_toks += static_cast<uint64_t>(std::max(0, usage.value("prompt_tokens", 0)));
+      chat_gen_toks += static_cast<uint64_t>(std::max(0, usage.value("completion_tokens", 0)));
       const int cached = (usage.contains("prompt_tokens_details") && usage["prompt_tokens_details"].is_object())
                              ? usage["prompt_tokens_details"].value("cached_tokens", 0)
                              : 0;
-      std::printf("\n[%d prompt (%d reused) + %d tokens, TTFT %.0f ms, %.1f tok/s]\n",
-                  usage.value("prompt_tokens", 0), cached, usage.value("completion_tokens", 0),
-                  usage["vx"].value("ttft_ms", 0.0), usage["vx"].value("decode_tok_s", 0.0));
+      chat_reused_toks += static_cast<uint64_t>(std::max(0, cached));
+      if (usage.contains("vx") && usage["vx"].is_object()) {
+        chat_last_tok_s = usage["vx"].value("decode_tok_s", 0.0);
+        std::printf("\n[%d prompt (%d reused) + %d tokens, TTFT %.0f ms, %.1f tok/s]\n",
+                    usage.value("prompt_tokens", 0), cached, usage.value("completion_tokens", 0),
+                    usage["vx"].value("ttft_ms", 0.0), chat_last_tok_s);
+      }
     }
   }
   sched.stop();
@@ -2954,24 +3065,48 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
     return "data:image/octet-stream;base64," + b64;
   };
   g_stop.store(false, std::memory_order_relaxed);
-  std::signal(SIGINT, on_signal);
-  std::signal(SIGTERM, on_signal);
+  install_serve_signals();
   ScopedWinCtrlHandler win_ctrl_guard;
-  std::printf("vx chat: %s:%d%s (model %s) - /quit or /exit to leave, /reset, /system <prompt>, /image <path>, /ml (or trailing \\), Ctrl-C interrupts reply\n",
+  std::printf("vx chat: %s:%d%s (model %s) - /help, /clear (/reset), /stats, /system <prompt>, /temp <v>, /max-tokens <n>, /image <path>, /ml (or trailing \\), /quit or /exit (Ctrl-C interrupts reply)\n",
               host.c_str(), port, base.c_str(), disp_model.c_str());
   if (!pending_image_path.empty()) {
     std::printf("[attached image for next message: %s]\n", pending_image_path.c_str());
   }
+  uint64_t remote_turns = 0, remote_prompt_toks = 0, remote_reused_toks = 0, remote_gen_toks = 0;
+  double remote_last_tok_s = 0.0;
   std::string line;
   while (!g_stop.load(std::memory_order_relaxed)) {
     std::printf("\n> ");
     std::fflush(stdout);
     if (!read_chat_turn(line) || line == "/quit" || line == "/exit") break;
     if (line.empty()) continue;
-    if (line == "/reset") {
+    if (line == "/help") {
+      std::printf("Commands:\n"
+                  "  /help               Show this command summary\n"
+                  "  /clear, /reset      Clear conversation history\n"
+                  "  /stats              Show session token & throughput stats\n"
+                  "  /system <prompt>    Set system prompt and reset conversation\n"
+                  "  /temp <v>           Set sampling temperature (0..100)\n"
+                  "  /max-tokens <n>     Set max completion tokens per reply\n"
+                  "  /image <path>       Attach an image file to the next message\n"
+                  "  /ml (or trailing \\) Enter multi-line message (end with /end or \"\"\")\n"
+                  "  /quit, /exit        Exit chat\n");
+      continue;
+    }
+    if (line == "/reset" || line == "/clear") {
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
       pending_image_path.clear();
+      std::printf("[conversation cleared]\n");
+      continue;
+    }
+    if (line == "/stats") {
+      std::printf("[stats: turns=%llu, prompt=%llu (reused=%llu), generated=%llu, last_decode=%.1f tok/s]\n",
+                  static_cast<unsigned long long>(remote_turns),
+                  static_cast<unsigned long long>(remote_prompt_toks),
+                  static_cast<unsigned long long>(remote_reused_toks),
+                  static_cast<unsigned long long>(remote_gen_toks),
+                  remote_last_tok_s);
       continue;
     }
     if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
@@ -3013,6 +3148,10 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       system_prompt = line.size() > 8 ? line.substr(8) : "";
       messages = json::array();
       if (!system_prompt.empty()) messages.push_back({{"role", "system"}, {"content", system_prompt}});
+      continue;
+    }
+    if (!line.empty() && line[0] == '/') {
+      std::printf("[unknown command '%s'; type /help for available commands]\n", line.c_str());
       continue;
     }
     if (!pending_image_path.empty()) {
@@ -3151,13 +3290,20 @@ int cmd_chat(const Args& a, const GpuHooks* gpu) {
       continue;
     }
     messages.push_back({{"role", "assistant"}, {"content", content}});
-    if (usage.is_object() && usage.contains("vx") && usage["vx"].is_object()) {
+    remote_turns += 1;
+    if (usage.is_object()) {
+      remote_prompt_toks += static_cast<uint64_t>(std::max(0, usage.value("prompt_tokens", 0)));
+      remote_gen_toks += static_cast<uint64_t>(std::max(0, usage.value("completion_tokens", 0)));
       const int cached = (usage.contains("prompt_tokens_details") && usage["prompt_tokens_details"].is_object())
                              ? usage["prompt_tokens_details"].value("cached_tokens", 0)
                              : 0;
-      std::printf("\n[%d prompt (%d reused) + %d tokens, TTFT %.0f ms, %.1f tok/s]\n", usage.value("prompt_tokens", 0),
-                  cached, usage.value("completion_tokens", 0), usage["vx"].value("ttft_ms", 0.0),
-                  usage["vx"].value("decode_tok_s", 0.0));
+      remote_reused_toks += static_cast<uint64_t>(std::max(0, cached));
+      if (usage.contains("vx") && usage["vx"].is_object()) {
+        remote_last_tok_s = usage["vx"].value("decode_tok_s", 0.0);
+        std::printf("\n[%d prompt (%d reused) + %d tokens, TTFT %.0f ms, %.1f tok/s]\n", usage.value("prompt_tokens", 0),
+                    cached, usage.value("completion_tokens", 0), usage["vx"].value("ttft_ms", 0.0),
+                    remote_last_tok_s);
+      }
     }
   }
   return 0;
@@ -4773,13 +4919,30 @@ int spawn_python_args(const std::vector<std::string>& spawn_args, const char* cm
 }
 
 int cmd_pull(const Args& a) {
+  std::vector<std::string> spawn_args;
 #if defined(_WIN32)
-  const std::string py = a.get("python", "python");
+  if (a.has("python")) {
+    spawn_args.push_back(a.get("python"));
+  } else {
+    auto found_on_path = [](const wchar_t* exe) -> bool {
+      wchar_t buf[MAX_PATH] = {};
+      return SearchPathW(nullptr, exe, nullptr, MAX_PATH, buf, nullptr) != 0;
+    };
+    if (found_on_path(L"py.exe")) {
+      spawn_args.emplace_back("py");
+      spawn_args.emplace_back("-3");
+    } else if (found_on_path(L"python3.exe")) {
+      spawn_args.emplace_back("python3");
+    } else {
+      spawn_args.emplace_back("python");
+    }
+  }
 #else
-  const std::string py = a.get("python", "python3");
+  spawn_args.push_back(a.get("python", "python3"));
 #endif
   const std::string tool = find_bundled_script(a.get("tool", ""), "vx_pull.py");
-  std::vector<std::string> spawn_args = {py, "-I", tool};
+  spawn_args.emplace_back("-I");
+  spawn_args.push_back(tool);
   if (a.has("list")) spawn_args.emplace_back("--list");
   if (a.has("check")) spawn_args.emplace_back("--check");
   if (a.has("yes")) spawn_args.emplace_back("--yes");
@@ -4793,13 +4956,27 @@ int cmd_pull(const Args& a) {
     spawn_args.emplace_back("--rev");
     spawn_args.push_back(a.get("rev"));
   }
+  if (a.has("quant")) {
+    spawn_args.emplace_back("--quant");
+    spawn_args.push_back(a.get("quant"));
+  }
+  if (a.has("file")) {
+    for (const auto& glob : split_lines(a.get("file"))) {
+      spawn_args.emplace_back("--file");
+      spawn_args.push_back(glob);
+    }
+  }
+  if (a.has("token")) {
+    spawn_args.emplace_back("--token");
+    spawn_args.push_back(a.get("token"));
+  }
   if (a.has("conns")) {
     const int conns = a.geti("conns", 4);
     if (conns < 1) fail("pull: --conns must be >= 1");
     spawn_args.emplace_back("--conns");
     spawn_args.push_back(std::to_string(conns));
   }
-  if (a.pos.size() > 1) fail("pull: expected at most one positional argument (<preset|owner/repo>); use --dir DIR for output path");
+  if (a.pos.size() > 1) fail("pull: expected at most one positional argument (<preset|hf:owner/repo[:quant]>); use --dir DIR for output path");
   if (!a.pos.empty()) {
     spawn_args.emplace_back("--");
     spawn_args.push_back(a.pos[0]);

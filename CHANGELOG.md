@@ -6,6 +6,105 @@ This changelog also tracks its 10 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.0.1] - 2026-12-26 — Community GGUF Kernels, Agentic Serving Hardening & 4-Pack Prebuilt Releases
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** ([한국어](docs/RELEASE_NOTES_v1.0.1.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.0.1.ja.md))
+
+### English
+
+**CUDAXceed v1.0.1** is a coordinated ecosystem patch release across `CUDAXceed` and all **10 specialized derivative repositories** (`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`, and all five lean `*-Dense` forks).
+
+- **Server, Coding Agents & WebUI Hardening (`src/serve/`, `src/dense/server/`, `src/dense/spec/batch_scheduler.*`)**:
+  - Hardened OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and Ollama (`/api/chat`, `/api/generate`) endpoints with structured `context_length_exceeded` error codes.
+  - Added strict Qwen4 Jinja `reasoning_effort` normalization (`"none" -> "off"`, `"medium" -> "high"`, and `enable_thinking` conflict resolution in `src/serve/openai.cpp`).
+  - Enforced fail-closed non-loopback auth guards (`--api-key` / `VX_API_KEY` required for non-loopback `--host`, or explicit `--allow-unauthenticated` opt-in; `/api/version` probe preserved), clean `SIGINT`/`SIGTERM` shutdown with active HTTP Keep-Alive sockets (`rc=0`), UTF-8 safe token-limit truncation (`0 \ufffd`), and WebUI + batch scheduler hardening (`tests/serve_protocol_fixture.cpp`: `3,235` checks).
+- **CLI, `vx pull`, Auto-Discovery & 4-Pack Prebuilt Release DX**:
+  - Added centralized `src/core/version.h` (`1.0.1`) and bumped `CMakeLists.txt`, `scripts/export_fork.py`, and all 10 `fork/profiles/*.cmake` to `1.0.1`.
+  - Expanded `.github/workflows/release.yml` (exported to all 10 forks) to build 4 CUDA 12.9 architecture packs (`sm_70..75`, `sm_80..86`, `sm_89..90a`, `sm_120a`, `<2 GiB` each) plus host-only packages on both Linux and Windows x64, alongside updated `scripts/{package_windows_release.ps1,vx_pull.py,install.sh,install.ps1}`, `Dockerfile`, bundle discovery (`bundle_discovery.cpp`, `bundle_hub.cpp`), Dense/MoE CLI parity (`axd_main.cpp`, `dense_planner.*`, `spec/tree.*`, `mistral5_backend.cpp`), the 4-language 147-checkpoint HF catalog (`a6e40e4`), and single-V100 `Mistral 5` long-context offload speedup (`34196a9`).
+- **Community GGUF Kernels, Loader, Windows & Multi-GPU Stability**:
+  - Added vectorized fast GEMV kernels for `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, and `Q4_0` (`0 B` spills across all 6 archs; `196/196` Fast-GEMV + `30/30` Suite 7a PASS).
+  - Added Gemma 3 scalar `attention.sliding_window_pattern` (`dense_model.cpp`), multi-shard GGUF resolution & diagnostics (`gguf.cpp`), community DFlash + raw HF SafeTensors directory loading, `can_use_gguf_tp()` (`tp2_engine.cu`) with PP fallback, `probe_live_pair_link()` heterogeneous BAR1 P2P safety (`multi_engine.cpp`), Windows UTF-8 file I/O (`fopen_utf8`) + VT100 Unicode console + `VirtualUnlock`, WDDM 2s TDR prefill queue flush (`hybrid_engine.cu`), and `ram_probe()` host RAM preflight for DS4.1/HY4/Dense.
+- **Integrated Community PRs**:
+  - **`@bsc00111130-droid`** (`CUDAXceed#13`, `8f21922` / `a08f9c2`): Prevented FITQ/VTQ exact S1 reference fallbacks from shadowing `dense2`/`hc3` (`src/kern/registry.{h,cpp}`, `77` invariants in `tests/plan_fixture.cpp`).
+  - **`@ALLOC20`** (`VoltaXceed-Dense#13`, `e440905b`, resolving `#12`): Fixed `sm_70` TP=2 DFlash-2 startup crash (rank-0 full head + rank-1 `VisionEncoder`), added `k_flash_spec_m8n8k4_d128_sm70` (`168` regs, `0 B` spills), paged KV in `k_flash_prefill_m8n8k4_d128_sm70`, 128-bit P2P AllReduce (`k_tpn_cta_torq_fused_norm_rot128`, `0 B` spills across `sm_70/sm_86/sm_120a`), and hybrid host prefill.
+  - **`@SINANJJ-tech`** (`CUDAXceed#12`, `d5f5515`): Split CUDA prebuilt release tarballs into 4 architecture packs (`<2 GiB` each), extended across Linux and Windows.
+  - **`@USSUERNAME`** (`CUDAXceed#10` `b357f1b` / `65e5faf` & `#11` `29f0705` / `e2fc31a`): Vectorized `Q4_K` GEMV fast path + community DFlash GGUF compatibility, and UTF-8 safe token-limit truncation.
+- **Verified Dual-Platform Matrix & Roadmap**:
+  - Linux 6-arch (`247/247` targets, `-DVX_WERROR=ON`, `30/30` CTest, live V100 `0 failure(s)`, dual-V100 TP=2 `Qwen3-8B-Q8_0` PIX `78.31 tok/s` & NV2 `114.24 tok/s`, dual-V100 NV2 + DFlash-2 + Vision-27L `gemma4-31b-win16g-dflash` `64.47 tok/s` `E[τ]=2.14`, V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`, Dense soak `11/11` PASS) and Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9 (`236/236` targets, `30/30` CTest, live RTX 3060 `0 failure(s)`, Korean UTF-8 `fopen_utf8` PASS, non-loopback fail-closed PASS, PowerShell AST `0` errors).
+  - Dedicated **`FITQ 2.0`** quantization format support remains scheduled for **`v1.1`**.
+
+### 한국어
+
+**CUDAXceed v1.0.1**은 `CUDAXceed`와 **10개 특화 파생 저장소 전체**(`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` 및 5개 경량 `*-Dense` 포크)를 함께 갱신하는 첫 생태계 통합 패치 릴리즈입니다.
+
+- **서버, 코딩 에이전트 및 WebUI 하드닝 (`src/serve/`, `src/dense/server/`, `src/dense/spec/batch_scheduler.*`)**:
+  - OpenAI(`/v1/chat/completions`, `/v1/responses`), Anthropic(`/v1/messages`), Ollama(`/api/chat`, `/api/generate`) 엔드포인트를 하드닝하고 구조화된 `context_length_exceeded` 오류 코드를 반환하도록 보강했습니다.
+  - 엄격한 Qwen4 Jinja `reasoning_effort` 정규화(`"none" -> "off"`, `"medium" -> "high"`, `src/serve/openai.cpp` 내 `enable_thinking` 충돌 해소)를 추가했습니다.
+  - 비루프백 fail-closed 바인딩/인증 가드(`--host` 비루프백 시 `--api-key` / `VX_API_KEY` 필수 또는 명시적 `--allow-unauthenticated`; `/api/version` 프로브 유지), 활성 HTTP Keep-Alive 소켓 환경에서의 정상 `SIGINT`/`SIGTERM` 종료(`rc=0`), UTF-8 안전 토큰 경계 절단(`0 \ufffd`), WebUI 및 배치 스케줄러 안정성(`tests/serve_protocol_fixture.cpp`: `3,235`건 검증)을 완료했습니다.
+- **CLI, `vx pull`, 자동 탐색 및 4-팩 프리빌트 릴리즈 DX**:
+  - 통합 `src/core/version.h`(`1.0.1`)를 도입하고 `CMakeLists.txt`, `scripts/export_fork.py`, 10개 `fork/profiles/*.cmake`를 모두 `1.0.1`로 상향했습니다.
+  - `.github/workflows/release.yml`(10개 포크 전체에 내보내기)을 Linux 및 Windows x64 양쪽 4-팩 CUDA 12.9 아키텍처 아카이브(`sm_70..75`, `sm_80..86`, `sm_89..90a`, `sm_120a`, 각 `<2 GiB`) + 호스트 전용 아카이브로 확장했으며, `scripts/{package_windows_release.ps1,vx_pull.py,install.sh,install.ps1}`, `Dockerfile`, 번들 자동 탐색(`bundle_discovery.cpp`, `bundle_hub.cpp`), Dense/MoE CLI 동등성(`axd_main.cpp`, `dense_planner.*`, `spec/tree.*`, `mistral5_backend.cpp`), 4개국어 147종 HF 카탈로그(`a6e40e4`), 단일 V100 `Mistral 5` 장문 오프로드 가속(`34196a9`)을 반영했습니다.
+- **커뮤니티 GGUF 커널, 로더, Windows 및 멀티-GPU 안정성**:
+  - `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, `Q4_0` 벡터화 고속 GEMV 커널을 추가했습니다(전 6개 아키텍처 `0 B` 스필; `196/196` Fast-GEMV + `30/30` Suite 7a 통과).
+  - Gemma 3 스칼라 `attention.sliding_window_pattern`(`dense_model.cpp`), 멀티 샤드 GGUF 파일명 해석 및 진단(`gguf.cpp`), 커뮤니티 DFlash 및 원시 HF SafeTensors 디렉터리 로딩, `can_use_gguf_tp()`(`tp2_engine.cu`) + PP 폴백, `probe_live_pair_link()` 이종 BAR1 P2P 안전성(`multi_engine.cpp`), Windows UTF-8 파일 I/O(`fopen_utf8`) + VT100 유니코드 콘솔 + `VirtualUnlock`, WDDM 2초 TDR 프리필 큐 플러시(`hybrid_engine.cu`), DS4.1/HY4/Dense `ram_probe()` 호스트 RAM 사전 점검을 적용했습니다.
+- **병합된 커뮤니티 PR**:
+  - **`@bsc00111130-droid`** (`CUDAXceed#13`, `8f21922` / `a08f9c2`): `src/kern/registry.{h,cpp}`에서 FITQ/VTQ exact S1 레퍼런스 폴백이 `dense2`/`hc3`를 가리는 문제를 차단(`tests/plan_fixture.cpp` `77`개 불변식).
+  - **`@ALLOC20`** (`VoltaXceed-Dense#13`, `e440905b`, `#12` 해결): `sm_70` TP=2 DFlash-2 기동 크래시 수정(rank-0 풀 헤드 + rank-1 `VisionEncoder`), `k_flash_spec_m8n8k4_d128_sm70`(`168` 레지스터, `0 B` 스필), `k_flash_prefill_m8n8k4_d128_sm70` 페이징 KV, 128비트 P2P AllReduce(`k_tpn_cta_torq_fused_norm_rot128`, `sm_70/sm_86/sm_120a` `0 B` 스필), 하이브리드 호스트 프리필 추가.
+  - **`@SINANJJ-tech`** (`CUDAXceed#12`, `d5f5515`): 프리빌트 CUDA 타볼 4-아키텍처 팩(각 `<2 GiB`) 분할(Linux·Windows 확장).
+  - **`@USSUERNAME`** (`CUDAXceed#10` `b357f1b` / `65e5faf` & `#11` `29f0705` / `e2fc31a`): 벡터화 `Q4_K` GEMV 고속 경로 + 커뮤니티 DFlash GGUF 호환성, UTF-8 안전 토큰 경계 절단.
+- **듀얼 플랫폼 검증 매트릭스 및 로드맵**:
+  - Linux 6-아키텍처(`247/247` 타깃, `-DVX_WERROR=ON`, `30/30` CTest, 실장비 V100 `0 failure(s)`, 듀얼 V100 TP=2 `Qwen3-8B-Q8_0` PIX `78.31 tok/s` & NV2 `114.24 tok/s`, 듀얼 V100 NV2 + DFlash-2 + Vision-27L `gemma4-31b-win16g-dflash` `64.47 tok/s` `E[τ]=2.14`, V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`, Dense 소크 `11/11` PASS) 및 Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9(`236/236` 타깃, `30/30` CTest, 실장비 RTX 3060 `0 failure(s)`, 한글 UTF-8 `fopen_utf8` PASS, 비루프백 fail-closed PASS, PowerShell AST `0` 오류)를 검증했습니다.
+  - 전용 **`FITQ 2.0`** 양자화 포맷 지원은 예정대로 **`v1.1`**에 반영됩니다.
+
+### 简体中文
+
+**CUDAXceed v1.0.1** 是覆盖 `CUDAXceed` 与全部 **10 个特化派生仓库**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed` 以及 5 个精简 `*-Dense` 分支）的首个生态协同补丁版本。
+
+- **服务器、编程智能体与 WebUI 加固（`src/serve/`、`src/dense/server/`、`src/dense/spec/batch_scheduler.*`）**：
+  - 加固 OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`）与 Ollama（`/api/chat`、`/api/generate`）接口并返回结构化 `context_length_exceeded` 错误码。
+  - 新增严格 Qwen4 Jinja `reasoning_effort` 归一化（`"none" -> "off"`、`"medium" -> "high"` 以及 `src/serve/openai.cpp` 中的 `enable_thinking` 冲突消除）。
+  - 强化非回环地址 fail-closed 鉴权保护（非回环 `--host` 需 `--api-key` / `VX_API_KEY` 或显式 `--allow-unauthenticated`；保留 `/api/version` 探测）、活跃 HTTP Keep-Alive 连接下的 `SIGINT`/`SIGTERM` 优雅退出（`rc=0`）、UTF-8 安全截断（`0 \ufffd`）以及 WebUI 与批调度器稳定性（`tests/serve_protocol_fixture.cpp`：`3,235` 项校验）。
+- **CLI、`vx pull`、自动发现与四分包预构建发行体验**：
+  - 引入统一版本头文件 `src/core/version.h`（`1.0.1`），并将 `CMakeLists.txt`、`scripts/export_fork.py` 与全部 10 个 `fork/profiles/*.cmake` 升级至 `1.0.1`。
+  - 扩展 `.github/workflows/release.yml`（导出至全部 10 个分支）以同时构建 Linux 与 Windows x64 四分包 CUDA 12.9 架构发行包（`sm_70..75`、`sm_80..86`、`sm_89..90a`、`sm_120a`，每包 `<2 GiB`）与纯主机包，同步升级 `scripts/{package_windows_release.ps1,vx_pull.py,install.sh,install.ps1}`、`Dockerfile`、模型包自动发现（`bundle_discovery.cpp`、`bundle_hub.cpp`）、Dense/MoE CLI 一致性（`axd_main.cpp`、`dense_planner.*`、`spec/tree.*`、`mistral5_backend.cpp`）、四语 147 检查点 HF 目录（`a6e40e4`）与单卡 V100 `Mistral 5` 长上下文卸载提速（`34196a9`）。
+- **社区 GGUF 内核、加载器、Windows 与多 GPU 稳定性**：
+  - 为 `Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`IQ4_XS`、`IQ4_NL`、`Q4_0` 新增向量化高速 GEMV 内核（全 6 代架构 `0 B` 溢出；`196/196` Fast-GEMV + `30/30` Suite 7a 通过）。
+  - 新增 Gemma 3 标量 `attention.sliding_window_pattern`（`dense_model.cpp`）、多分片 GGUF 解析与缺失诊断（`gguf.cpp`）、社区 DFlash 与原生 HF SafeTensors 目录加载、`can_use_gguf_tp()`（`tp2_engine.cu`）与 PP 回退、`probe_live_pair_link()` 异构 BAR1 P2P 安全检查（`multi_engine.cpp`）、Windows UTF-8 文件 I/O（`fopen_utf8`）+ VT100 Unicode 控制台 + `VirtualUnlock`、WDDM 2 秒 TDR 预填充队列刷新（`hybrid_engine.cu`），以及 DS4.1/HY4/Dense `ram_probe()` 主机内存预检。
+- **已合入的社区 PR**：
+  - **`@bsc00111130-droid`**（`CUDAXceed#13`，`8f21922` / `a08f9c2`）：修复 `src/kern/registry.{h,cpp}` 中 FITQ/VTQ exact S1 回退遮蔽 `dense2`/`hc3` 内核的问题（`tests/plan_fixture.cpp` `77` 项不变量）。
+  - **`@ALLOC20`**（`VoltaXceed-Dense#13`，`e440905b`，解决 `#12`）：修复 `sm_70` TP=2 DFlash-2 启动崩溃（rank-0 完整输出头 + rank-1 `VisionEncoder`），新增 `k_flash_spec_m8n8k4_d128_sm70`（`168` 寄存器、`0 B` 溢出）、`k_flash_prefill_m8n8k4_d128_sm70` 分页 KV、128-bit P2P AllReduce（`k_tpn_cta_torq_fused_norm_rot128`，`sm_70/sm_86/sm_120a` `0 B` 溢出）与混合主机预填充。
+  - **`@SINANJJ-tech`**（`CUDAXceed#12`，`d5f5515`）：将预构建 CUDA 发行包拆分为 4 个架构分包（每包 `<2 GiB`），并扩展覆盖 Linux 与 Windows。
+  - **`@USSUERNAME`**（`CUDAXceed#10` `b357f1b` / `65e5faf` 与 `#11` `29f0705` / `e2fc31a`）：向量化 `Q4_K` GEMV 快速路径 + 社区 DFlash GGUF 兼容，以及 UTF-8 安全截断。
+- **双平台验证矩阵与路线图**：
+  - 通过 Linux 6 架构（`247/247` 目标，`-DVX_WERROR=ON`，`30/30` CTest，真机 V100 `0 failure(s)`，双 V100 TP=2 `Qwen3-8B-Q8_0` PIX `78.31 tok/s` 与 NV2 `114.24 tok/s`，双 V100 NV2 + DFlash-2 + Vision-27L `gemma4-31b-win16g-dflash` `64.47 tok/s` `E[τ]=2.14`，V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`，Dense 压测 `11/11` PASS）及 Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9（`236/236` 目标，`30/30` CTest，真机 RTX 3060 `0 failure(s)`，韩文 UTF-8 `fopen_utf8` PASS，非回环 fail-closed PASS，PowerShell AST `0` 错误）。
+  - 专用 **`FITQ 2.0`** 量化格式支持仍按计划排期在 **`v1.1`** 推出。
+
+### 日本語
+
+**CUDAXceed v1.0.1** は、`CUDAXceed` および全 **10 特化派生リポジトリ**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed` および軽量 `*-Dense` フォーク 5 種）を同時に更新する初のエコシステムパッチリリースです。
+
+- **サーバー・コーディングエージェント・WebUI の堅牢化（`src/serve/`、`src/dense/server/`、`src/dense/spec/batch_scheduler.*`）**：
+  - OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`）、Ollama（`/api/chat`、`/api/generate`）エンドポイントを強化し、構造化された `context_length_exceeded` エラーコードを返却します。
+  - 厳格な Qwen4 Jinja `reasoning_effort` 正規化（`"none" -> "off"`、`"medium" -> "high"`、`src/serve/openai.cpp` での `enable_thinking` 競合解消）を追加しました。
+  - 非ループバック fail-closed 認証ガード（非ループバック `--host` で `--api-key` / `VX_API_KEY` 必須または明示的 `--allow-unauthenticated`；`/api/version` プローブは維持）、アクティブな HTTP Keep-Alive ソケット維持下での正常 `SIGINT`/`SIGTERM` 終了（`rc=0`）、UTF-8 安全トークン境界切り詰め（`0 \ufffd`）、WebUI とバッチスケジューラ強化（`tests/serve_protocol_fixture.cpp`：`3,235` 件検証）を完了しました。
+- **CLI・`vx pull`・自動検出・4 パック事前ビルド配布 DX**：
+  - 一元ヘッダ `src/core/version.h`（`1.0.1`）を追加し、`CMakeLists.txt`、`scripts/export_fork.py`、全 10 件の `fork/profiles/*.cmake` を `1.0.1` へ更新しました。
+  - `.github/workflows/release.yml`（全 10 フォークへエクスポート）を Linux・Windows x64 双方の 4 パック CUDA 12.9 アーキテクチャアーカイブ（`sm_70..75`、`sm_80..86`、`sm_89..90a`、`sm_120a`、各 `<2 GiB`）+ ホスト専用アーカイブへ拡張し、`scripts/{package_windows_release.ps1,vx_pull.py,install.sh,install.ps1}`、`Dockerfile`、バンドル自動検出（`bundle_discovery.cpp`、`bundle_hub.cpp`）、Dense/MoE CLI 統一（`axd_main.cpp`、`dense_planner.*`、`spec/tree.*`、`mistral5_backend.cpp`）、4 言語 147 チェックポイント HF カタログ（`a6e40e4`）、単一 V100 `Mistral 5` 長文オフロード高速化（`34196a9`）を取り込みました。
+- **コミュニティ GGUF カーネル・ローダー・Windows・マルチ GPU 安定性**：
+  - `Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`IQ4_XS`、`IQ4_NL`、`Q4_0` 向けベクトル化高速 GEMV カーネルを追加しました（全 6 アーキテクチャ `0 B` スピル；`196/196` Fast-GEMV + `30/30` Suite 7a 合格）。
+  - Gemma 3 スカラー `attention.sliding_window_pattern`（`dense_model.cpp`）、マルチシャード GGUF 解決・診断（`gguf.cpp`）、コミュニティ DFlash・生 HF SafeTensors ディレクトリ読み込み、`can_use_gguf_tp()`（`tp2_engine.cu`）+ PP フォールバック、`probe_live_pair_link()` 異種 BAR1 P2P 安全性（`multi_engine.cpp`）、Windows UTF-8 ファイル I/O（`fopen_utf8`）+ VT100 Unicode コンソール + `VirtualUnlock`、WDDM 2 秒 TDR プリフィルキューフラッシュ（`hybrid_engine.cu`）、DS4.1/HY4/Dense `ram_probe()` ホスト RAM 事前チェックを実装しました。
+- **統合されたコミュニティ PR**：
+  - **`@bsc00111130-droid`**（`CUDAXceed#13`、`8f21922` / `a08f9c2`）：`src/kern/registry.{h,cpp}` で FITQ/VTQ exact S1 フォールバックが `dense2`/`hc3` を覆い隠す問題を防止（`tests/plan_fixture.cpp` `77` 件の不変条件）。
+  - **`@ALLOC20`**（`VoltaXceed-Dense#13`、`e440905b`、`#12` 解決）：`sm_70` TP=2 DFlash-2 起動クラッシュ修正（rank-0 フルヘッド + rank-1 `VisionEncoder`）、`k_flash_spec_m8n8k4_d128_sm70`（`168` レジスタ、`0 B` スピル）、`k_flash_prefill_m8n8k4_d128_sm70` ページング KV、128-bit P2P AllReduce（`k_tpn_cta_torq_fused_norm_rot128`、`sm_70/sm_86/sm_120a` `0 B` スピル）、ハイブリッドホストプリフィルを追加。
+  - **`@SINANJJ-tech`**（`CUDAXceed#12`、`d5f5515`）：事前ビルド CUDA リリース tarball の 4 アーキテクチャパック分割（各 `<2 GiB`、Linux・Windows へ拡張）。
+  - **`@USSUERNAME`**（`CUDAXceed#10` `b357f1b` / `65e5faf` & `#11` `29f0705` / `e2fc31a`）：ベクトル化 `Q4_K` GEMV 高速経路 + コミュニティ DFlash GGUF 互換、および UTF-8 安全トークン上限切り詰め。
+- **デュアルプラットフォーム検証マトリクス & ロードマップ**：
+  - Linux 6 アーキテクチャ（`247/247` ターゲット、`-DVX_WERROR=ON`、`30/30` CTest、実機 V100 `0 failure(s)`、デュアル V100 TP=2 `Qwen3-8B-Q8_0` PIX `78.31 tok/s` & NV2 `114.24 tok/s`、デュアル V100 NV2 + DFlash-2 + Vision-27L `gemma4-31b-win16g-dflash` `64.47 tok/s` `E[τ]=2.14`、V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`、Dense ソーク `11/11` PASS）および Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9（`236/236` ターゲット、`30/30` CTest、実機 RTX 3060 `0 failure(s)`、韓国語 UTF-8 `fopen_utf8` PASS、非ループバック fail-closed PASS、PowerShell AST `0` エラー）を検証済みです。
+  - 専用 **`FITQ 2.0`** 量子化フォーマットサポートは予定通り **`v1.1`** で導入されます。
+
+---
+
 ## [1.0.0] - 2026-12-26 — Unified Multi-Architecture GA Release (5 Native Arch Packs · 10 Fork Ecosystem · 12-Rig Verified)
 
 > Full 4-language release notes & benchmark tables:

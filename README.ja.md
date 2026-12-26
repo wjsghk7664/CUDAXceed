@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.0.0.ja.md"><img src="https://img.shields.io/badge/Version-v1.0.0-10B981.svg" alt="Version: v1.0.0" /></a>
+  <a href="docs/RELEASE_NOTES_v1.0.1.ja.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
   <a href="#アーキテクチャ--モデル対応マトリクス"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#クイックスタート"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
   <a href="#xceed-エコシステム10-フォーク-hub-and-spoke-構成"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
@@ -59,20 +59,20 @@
 ```bash
 # 統合オールアーキテクチャハブビルド（CUDA 12.8/12.9 は Volta sm_70・Turing sm_75 を含む sm_61..sm_121a に対応；
 # CUDA 13.x は sm_75..sm_121a を自動対象）
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cuda -j
 
 # ローカル GPU 向け高速開発ビルド
-cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON
+cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON
 cmake --build build-native -j
 
 # 10 個の特化フォークプロファイルの任意指定ビルド（例：turingxceed、turingxceed-dense、adaxceed-dense）
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=turingxceed-dense -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=turingxceed-dense
 cmake --build build-dense -j
 
 # ホスト単体ビルドと全ユニットテスト（30/30 CTest、GPU 不要）
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 
 # CUDAXceed SSOT から全 10 個の特化リポジトリ（5 MoE + 5 軽量 Dense）を決定論的にエクスポート
@@ -83,7 +83,7 @@ python scripts/export_fork.py --target all --dest-root ../fanout --sync-existing
 
 ```bash
 cmake -S . -B build-spark -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=blackwellxceed-dense -DVX_CUDA_ARCH=121a-real
 cmake --build build-spark -j
 ```
 
@@ -92,11 +92,11 @@ cmake --build build-spark -j
 ```powershell
 # 「x64 Native Tools Command Prompt for VS 2022」から実行（nvcc が PATH に通っていること）
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
-  -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
+  -DVX_CUDA_ARCH="75-real;86-real;120a-real"
 cmake --build build-cuda --parallel 8
 
 # ホスト単体ユニットテスト（30/30 CTest）
-cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
+cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
 ```
@@ -105,8 +105,9 @@ ctest --test-dir build-host --output-on-failure
 
 ```bash
 docker build -t cudaxceed:latest .
+# 非ループバックバインド（--host 0.0.0.0）には --api-key が必要（隔離されたローカルコンテナでは --allow-unauthenticated を使用可）
 docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
-  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080
+  cudaxceed:latest serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key change-me
 ```
 
 ### 2. 対応マトリクス・カーネル自己診断・プロンプト整合性の確認
@@ -327,6 +328,7 @@ SHA-256 検証済み・投機ドラフター同梱の厳選チェックポイン
 
 | ドキュメント | 内容 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.0.1.ja.md](docs/RELEASE_NOTES_v1.0.1.ja.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** | `v1.0.1` パッチリリースノート：コミュニティ GGUF 高速 GEMV、エージェントサービング強化、Linux/Windows 4 パック配布・コミュニティ PR |
 | **[docs/RELEASE_NOTES_v1.0.0.ja.md](docs/RELEASE_NOTES_v1.0.0.ja.md)** · **[English](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** | `v1.0.0` GA フルリリースノート、収束サマリー、`FITQ 2.0`（`v1.1`）ロードマップ、10 フォークメジャー更新マップ |
 | **[docs/BENCHMARKS.ja.md](docs/BENCHMARKS.ja.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** | 全 12 リグ（13 マスターサマリープロファイル）検証済みマルチアーキテクチャ実測表・比較 |
 | **[docs/ARCH_FORK_GUIDE.ja.md](docs/ARCH_FORK_GUIDE.ja.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** | 2 軸 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 構成、全 10 フォークプロファイル、決定論的 SSOT エクスポート |
