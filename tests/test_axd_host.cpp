@@ -1253,6 +1253,63 @@ void test_v051_muse_tool_calling_and_multiseq_parser() {
   axd::tok::Tokenizer tok(vc);
   const int32_t id_start = 1, id_eom = 2, id_msg = 3;
 
+  // Simulate byte fallback at every possible token limit inside a character.
+  {
+    axd::tok::VocabConfig bytes;
+    bytes.model = "llama";
+    bytes.tokens = {"<eos>", "A", "<0xC3>", "<0xA9>", "<0xED>", "<0x95>", "<0x9C>",
+                    "<0xF0>", "<0x9F>", "<0x98>", "<0x80>", "<0xEF>", "<0xBF>", "<0xBD>"};
+    bytes.types.assign(bytes.tokens.size(), 6);
+    bytes.types[0] = 3;
+    bytes.types[1] = 1;
+    bytes.scores.assign(bytes.tokens.size(), 0.f);
+    bytes.bos_id = -1;
+    bytes.eos_id = 0;
+    bytes.add_bos = false;
+    axd::tok::Tokenizer byte_tok(bytes);
+    auto check_cuts = [&](int first, const std::string& utf8) {
+      for (size_t cut = 1; cut <= utf8.size(); ++cut) {
+        axd::server::MuseOutputStreamParser parser(
+            byte_tok, -1, -1, -1, axd::server::MuseInitialChannel::User, "", {}, false);
+        axd::server::Gemma4OutputStreamParser gemma(&byte_tok);
+        axd::tok::StreamDecoder dec(byte_tok);
+        std::string content, gemma_content, text;
+        axd::server::MuseParsedChunk chunk;
+        auto push = [&](int id) {
+          parser.push_token(id, chunk);
+          content += chunk.content_delta;
+          gemma.push_token(id, chunk);
+          gemma_content += chunk.content_delta;
+          text += dec.push(id);
+        };
+        push(1);
+        for (size_t i = 0; i < cut; ++i) push(first + static_cast<int>(i));
+        parser.finish(chunk, /*truncated=*/true);
+        content += chunk.content_delta;
+        gemma.finish(chunk, /*truncated=*/true);
+        gemma_content += chunk.content_delta;
+        text += dec.flush(/*truncated=*/true);
+        const std::string expected = cut == utf8.size() ? "A" + utf8 : "A";
+        AXD_EXPECT(content == expected, "Muse length limit emits only complete UTF-8");
+        AXD_EXPECT(gemma_content == expected, "Gemma length limit emits only complete UTF-8");
+        AXD_EXPECT(text == expected, "Dense text length limit emits only complete UTF-8");
+      }
+    };
+    check_cuts(2, "\xC3\xA9");
+    check_cuts(4, "\xED\x95\x9C");
+    check_cuts(7, "\xF0\x9F\x98\x80");
+    check_cuts(11, "\xEF\xBF\xBD");  // A literal replacement character is valid text.
+    axd::tok::StreamDecoder normal(byte_tok);
+    AXD_EXPECT(normal.push(4).empty() && normal.flush() == "\xEF\xBF\xBD",
+               "Normal flush still reports incomplete UTF-8");
+    axd::server::StopSequenceFilter filter({"AB"});
+    std::string emitted;
+    filter.push(normal.push(1), emitted);
+    normal.push(7);
+    AXD_EXPECT(emitted.empty() && normal.flush(true).empty() && filter.flush() == "A" &&
+                   normal.push(1) == "A", "Drop only the UTF-8 fragment, preserving held stop prefixes");
+  }
+
   // Case A: Multi-segment to=self -> to=self -> to=user -> unexpected to=self -> to=user
   {
     axd::server::MuseOutputStreamParser parser(
