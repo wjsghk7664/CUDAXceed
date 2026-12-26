@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CUDAXceed v1.0.0 — Unified C++20/CUDA Inference Hub &amp; Quick Fit Simulator</title>
+  <meta name="description" content="Zero-Python C++20/CUDA LLM/VLM inference engine spanning NVIDIA Pascal through Blackwell (sm_61..sm_121a) with mixed-GPU serving, 10s Setup Generator, and Quick Fit Simulator." />
+  <style>
+    :root {
+      --bg: #090d16;
+      --bg-card: #111827;
+      --bg-elev: #172033;
+      --border: #243047;
+      --text: #e5edf7;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-2: #38bdf8;
+      --warn: #f59e0b;
+      --pink: #ec4899;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", "Noto Sans SC", "Noto Sans JP", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(1200px 600px at 20% -10%, rgba(16,185,129,0.14), transparent 60%),
+                  radial-gradient(900px 500px at 85% 0%, rgba(56,189,248,0.12), transparent 55%),
+                  var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    a { color: var(--accent-2); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1140px; margin: 0 auto; padding: 0 20px; }
+
+    /* Topbar */
+    header {
+      position: sticky; top: 0; z-index: 30;
+      backdrop-filter: blur(12px);
+      background: rgba(9, 13, 22, 0.85);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; padding: 12px 0; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.08rem; color: #fff; }
+    .logo {
+      width: 32px; height: 32px; border-radius: 8px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: grid; place-items: center; color: #041017; font-weight: 900; font-family: var(--mono);
+    }
+    .ver {
+      font-size: 0.72rem; padding: 2px 7px; border-radius: 999px;
+      background: rgba(16,185,129,0.15); border: 1px solid rgba(16,185,129,0.4); color: #6ee7b7;
+      font-family: var(--mono);
+    }
+    .nav-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .lang-group { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+    .lang-btn {
+      background: transparent; color: var(--muted); border: 0; padding: 5px 9px;
+      font-size: 0.78rem; cursor: pointer; font-weight: 600;
+    }
+    .lang-btn.active { background: var(--bg-elev); color: #fff; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 13px; border-radius: 8px; font-size: 0.84rem; font-weight: 700;
+      border: 1px solid var(--border); background: var(--bg-elev); color: #fff; cursor: pointer;
+      transition: transform .12s ease, border-color .15s ease;
+    }
+    .btn:hover { text-decoration: none; border-color: var(--accent-2); transform: translateY(-1px); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #04130e; }
+    .btn-primary:hover { border-color: #6ee7b7; }
+    .btn-sponsor { background: rgba(236,72,153,0.14); border-color: rgba(236,72,153,0.45); color: #f9a8d4; }
+    .btn-sponsor:hover { border-color: #f472b6; }
+
+    /* Hero */
+    .hero { padding: 44px 0 28px; text-align: center; }
+    .hero h1 { font-size: clamp(1.85rem, 4vw, 2.85rem); margin: 0 0 12px; letter-spacing: -0.025em; line-height: 1.18; }
+    .hero p { max-width: 780px; margin: 0 auto 22px; color: var(--muted); font-size: 1.02rem; }
+    .cta-row { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-bottom: 28px; }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px; text-align: left;
+    }
+    .stat-card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+    }
+    .stat-k { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-v { font-size: 1.38rem; font-weight: 800; font-family: var(--mono); color: #fff; margin: 3px 0; }
+    .stat-sub { font-size: 0.78rem; color: #6ee7b7; }
+
+    /* Sections */
+    section { padding: 26px 0; }
+    .sec-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .sec-head h2 { margin: 0; font-size: 1.38rem; }
+    .sec-head p { margin: 4px 0 0; color: var(--muted); font-size: 0.9rem; }
+
+    /* Simulator & Setup Generator */
+    .sim-grid { display: grid; grid-template-columns: 360px 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 880px) { .sim-grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 13px; }
+    .field label { font-size: 0.82rem; font-weight: 700; color: #cbd5e1; }
+    .field select, .field input {
+      background: var(--bg-elev); color: #fff; border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 10px; font-size: 0.88rem; width: 100%;
+    }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .probe-note {
+      font-size: 0.78rem; color: var(--muted); background: rgba(56,189,248,0.08);
+      border: 1px solid rgba(56,189,248,0.25); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px;
+    }
+    .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px; }
+    @media (max-width: 600px) { .kpi-row { grid-template-columns: 1fr; } }
+    .kpi {
+      background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    }
+    .kpi .k { font-size: 0.74rem; color: var(--muted); }
+    .kpi .v { font-size: 1.25rem; font-weight: 800; font-family: var(--mono); margin-top: 2px; }
+    .kpi .s { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+      font-family: var(--mono);
+    }
+    .b-verified { background: rgba(16,185,129,0.16); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); }
+    .b-est { background: rgba(245,158,11,0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.4); }
+    .b-fit { background: rgba(56,189,248,0.16); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); }
+
+    .vram-bar-wrap { margin: 12px 0 16px; }
+    .vram-bar {
+      height: 12px; border-radius: 999px; background: #1e293b; overflow: hidden; display: flex;
+    }
+    .vram-seg-w { background: var(--accent); height: 100%; }
+    .vram-seg-kv { background: var(--accent-2); height: 100%; }
+    .vram-seg-over { background: #ef4444; height: 100%; }
+    .vram-meta { display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--muted); margin-top: 6px; font-family: var(--mono); }
+
+    .code-box {
+      position: relative; background: #060a12; border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px; font-family: var(--mono); font-size: 0.8rem;
+      overflow-x: auto; white-space: pre; color: #dbeafe;
+    }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px; font-size: 0.74rem; padding: 4px 9px;
+      background: var(--bg-elev); color: #fff; border: 1px solid var(--border); border-radius: 6px; cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+
+    /* Benchmark Table */
+    .filter-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .chip {
+      padding: 5px 11px; border-radius: 999px; font-size: 0.8rem; font-weight: 700;
+      border: 1px solid var(--border); background: var(--bg-card); color: var(--muted); cursor: pointer;
+    }
+    .chip.active { background: rgba(16,185,129,0.18); border-color: var(--accent); color: #6ee7b7; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { background: var(--bg-elev); color: #cbd5e1; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.03em; }
+    tr:last-child td { border-bottom: 0; }
+    .num { font-family: var(--mono); font-weight: 700; color: #fff; }
+
+    /* Sponsor / Community cards */
+    .cards-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+      display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+    }
+    .card h3 { margin: 0 0 6px; font-size: 1.05rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.88rem; }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 24px 0 40px; margin-top: 24px;
+      color: var(--muted); font-size: 0.82rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <div class="brand">
+        <div class="logo">X</div>
+        <span>CUDAXceed</span>
+        <span class="ver">v1.0.0 Hub</span>
+      </div>
+      <div class="nav-right">
+        <div class="lang-group" role="group" aria-label="Language">
+          <button class="lang-btn active" data-lang="en">EN</button>
+          <button class="lang-btn" data-lang="ko">한국어</button>
+          <button class="lang-btn" data-lang="zh">简体中文</button>
+          <button class="lang-btn" data-lang="ja">日本語</button>
+        </div>
+        <a class="btn" href="https://github.com/wjsghk7664/CUDAXceed" target="_blank" rel="noopener">⭐ GitHub</a>
+        <a class="btn" href="https://github.com/wjsghk7664/CUDAXceed/discussions" target="_blank" rel="noopener">💬 Discussions</a>
+        <a class="btn" href="https://x.com/CudaXceed" target="_blank" rel="noopener">𝕏 @CudaXceed</a>
+        <a class="btn btn-sponsor" href="https://github.com/sponsors/wjsghk7664" target="_blank" rel="noopener">💖 <span data-i18n="nav_sponsor">Sponsor</span></a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- Hero -->
+    <section class="hero">
+      <h1 data-i18n="hero_title">One Native C++20/CUDA Engine.<br/>Pascal to Blackwell — Including Mixed GPUs.</h1>
+      <p data-i18n="hero_sub">Zero Python, zero PyTorch overhead. Run frontier MoE &amp; Dense LLMs/VLMs with hardware-matched Tensor-Core quantization (VTQ / FITQ / NVFP4), lossless DFlash-2 speculative decoding, and 3-tier VRAM↔RAM↔SSD offload.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/wjsghk7664/CUDAXceed/releases" target="_blank" rel="noopener">⬇ <span data-i18n="cta_download">Download v1.0.0 Binaries</span></a>
+        <a class="btn" href="#simulator">🧮 <span data-i18n="cta_sim">10s GPU Setup &amp; Quick Simulator</span></a>
+        <a class="btn" href="https://huggingface.co/karwin7664" target="_blank" rel="noopener">🤗 <span data-i18n="cta_hf">130+ Pre-Quantized Models</span></a>
+        <a class="btn" href="https://karwin7664-xceed-simulator.static.hf.space" target="_blank" rel="noopener">🚀 <span data-i18n="cta_full_sim">Full Precision XceedSimulator</span></a>
+      </div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-k">Blackwell sm_120a · 1× RTX 5090</div>
+          <div class="stat-v">1,034.5 tok/s</div>
+          <div class="stat-sub">Muse-30B NVFP4 · Lossless DFlash-2</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-k">Ampere sm_86 · 1× RTX 3090</div>
+          <div class="stat-v">1,929.7 tok/s</div>
+          <div class="stat-sub">Muse-30B FITQ · C=16 Pure Decode (527.6 C=1)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-k">Ada sm_89 · 1× RTX 4090</div>
+          <div class="stat-v">744.7 tok/s</div>
+          <div class="stat-sub">Muse-30B Win16G · C=16 1,463.9 tok/s</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-k">Volta sm_70 · Tesla V100</div>
+          <div class="stat-v">742–1,002 tok/s</div>
+          <div class="stat-sub">Qwen4-35B VTQ · Stock 742 / Tuned 1,002</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Setup Generator & Quick Fit Simulator -->
+    <section id="simulator">
+      <div class="sec-head">
+        <div>
+          <h2 data-i18n="sim_title">10-Second GPU Setup Generator &amp; Quick Fit Simulator</h2>
+          <p data-i18n="sim_sub">Pick your GPU (or mixed-GPU pair) to check VRAM residency, verified silicon speeds, and copy-paste launch commands. Zero backend cost — runs 100% in your browser.</p>
+        </div>
+        <button class="btn" id="btn-detect-gpu">⚡ <span data-i18n="btn_detect">Detect Browser GPU</span></button>
+      </div>
+
+      <div class="sim-grid">
+        <div class="panel">
+          <div class="probe-note" id="probe-status" data-i18n="probe_idle">Tip: Click "Detect Browser GPU" or select your hardware manually.</div>
+          <div class="field">
+            <label for="sel-gpu" data-i18n="lbl_gpu">Primary GPU / Rig Preset</label>
+            <select id="sel-gpu"></select>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="sel-os" data-i18n="lbl_os">OS</label>
+              <select id="sel-os">
+                <option value="linux">Linux x86_64</option>
+                <option value="windows">Windows x64 (WDDM)</option>
+                <option value="arm64">DGX Spark (ARM64)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sel-ctx" data-i18n="lbl_ctx">Context Length</label>
+              <select id="sel-ctx">
+                <option value="4096">4K</option>
+                <option value="8192" selected>8K</option>
+                <option value="16384">16K</option>
+                <option value="32768">32K</option>
+                <option value="65536">64K</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="sel-model" data-i18n="lbl_model">Model &amp; Recommended Codec</label>
+            <select id="sel-model"></select>
+          </div>
+          <div class="field">
+            <label for="sel-kv" data-i18n="lbl_kv">KV Cache Precision</label>
+            <select id="sel-kv">
+              <option value="f16">FP16 (Exact Default)</option>
+              <option value="i8" selected>INT8 (Balanced)</option>
+              <option value="fp4">FP4 + FWHT-32 (Max Context)</option>
+            </select>
+          </div>
+          <a class="btn" style="width:100%;justify-content:center;" href="https://karwin7664-xceed-simulator.static.hf.space" target="_blank" rel="noopener">
+            🔬 <span data-i18n="btn_deep_sim">Need Multi-Node / Diffusion / 54-Run Calibrated Physics? Open Full XceedSimulator →</span>
+          </a>
+        </div>
+
+        <div class="panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+            <div>
+              <strong id="out-title" style="font-size:1.06rem;">—</strong>
+              <div id="out-arch" style="font-size:0.8rem;color:var(--muted);">—</div>
+            </div>
+            <div id="out-badges"></div>
+          </div>
+
+          <div class="kpi-row">
+            <div class="kpi">
+              <div class="k" data-i18n="kpi_decode">Lossless Decode (T=0.0)</div>
+              <div class="v" id="out-decode">—</div>
+              <div class="s" id="out-decode-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="k" data-i18n="kpi_prefill">Pure Prefill (4K / 16K)</div>
+              <div class="v" id="out-prefill">—</div>
+              <div class="s" id="out-prefill-sub">—</div>
+            </div>
+            <div class="kpi">
+              <div class="k" data-i18n="kpi_regime">Memory Regime</div>
+              <div class="v" id="out-regime">—</div>
+              <div class="s" id="out-regime-sub">—</div>
+            </div>
+          </div>
+
+          <div class="vram-bar-wrap">
+            <div class="vram-bar">
+              <div class="vram-seg-w" id="bar-w" style="width:0%"></div>
+              <div class="vram-seg-kv" id="bar-kv" style="width:0%"></div>
+              <div class="vram-seg-over" id="bar-over" style="width:0%"></div>
+            </div>
+            <div class="vram-meta">
+              <span id="vram-used-lbl">—</span>
+              <span id="vram-cap-lbl">—</span>
+            </div>
+          </div>
+
+          <div style="font-size:0.82rem;font-weight:700;color:#cbd5e1;margin-bottom:6px;" data-i18n="lbl_cmd">Copy-Paste Quick Start (Prebuilt Binary)</div>
+          <div class="code-box">
+            <button class="copy-btn" id="btn-copy">Copy</button>
+            <code id="out-cmd"></code>
+          </div>
+          <div id="out-note" style="font-size:0.8rem;color:var(--muted);margin-top:10px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Verified Benchmarks -->
+    <section id="benchmarks">
+      <div class="sec-head">
+        <div>
+          <h2 data-i18n="bench_title">Verified Physical Silicon Benchmarks (sparkDash EN + KO)</h2>
+          <p data-i18n="bench_sub">All figures below are directly measured on full-TDP hardware with 100% lossless verification (--no-relax) unless explicitly labeled.</p>
+        </div>
+      </div>
+      <div class="filter-row" id="bench-filters">
+        <button class="chip active" data-arch="all">All</button>
+        <button class="chip" data-arch="blackwell">Blackwell sm_120a/121a</button>
+        <button class="chip" data-arch="ada">Ada sm_89</button>
+        <button class="chip" data-arch="ampere">Ampere sm_80/86</button>
+        <button class="chip" data-arch="volta">Volta sm_70</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Arch / Hardware</th>
+              <th>Model &amp; Codec</th>
+              <th>Lossless T=0.0</th>
+              <th>T=0.7 / Batch Highlight</th>
+              <th>Pure Prefill (4K/16K/32K)</th>
+            </tr>
+          </thead>
+          <tbody id="bench-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Ecosystem, Community & Sponsorship -->
+    <section id="community">
+      <div class="sec-head">
+        <div>
+          <h2 data-i18n="comm_title">Join the Community &amp; Support Open-Source Testing</h2>
+          <p data-i18n="comm_sub">Star CUDAXceed for Day-1 model drops, share your hardware benchmarks, or help fund multi-GPU CI and cloud verification.</p>
+        </div>
+      </div>
+      <div class="cards-3">
+        <div class="card">
+          <div>
+            <h3>📊 <span data-i18n="card_disc_t">Share Your Benchmark</span></h3>
+            <p data-i18n="card_disc_p">Tested CUDAXceed on your RTX 30/40/50, V100, A100, or mixed-GPU rig? Post your vx bench results or vote on the next model quantization in GitHub Discussions.</p>
+          </div>
+          <a class="btn" href="https://github.com/wjsghk7664/CUDAXceed/discussions" target="_blank" rel="noopener">Open Discussions →</a>
+        </div>
+        <div class="card">
+          <div>
+            <h3>🤗 <span data-i18n="card_hf_t">Pre-Quantized Model Hub</span></h3>
+            <p data-i18n="card_hf_p">130+ SHA-256 verified VTQ 1.0, FITQ 1.0/128, NVFP4, and Block-16 DFlash-2/DMTP drafters ready for vx pull.</p>
+          </div>
+          <a class="btn" href="https://huggingface.co/karwin7664" target="_blank" rel="noopener">Browse karwin7664 →</a>
+        </div>
+        <div class="card">
+          <div>
+            <h3>💖 <span data-i18n="card_spon_t">Sponsor Multi-GPU Testing</span></h3>
+            <p data-i18n="card_spon_p">CUDAXceed is independently developed on nights &amp; weekends. 100% of sponsorships fund cloud GPU verification nodes (RTX 30/40/50 &amp; A100) and Day-1 model checkpoints.</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <a class="btn btn-sponsor" href="https://github.com/sponsors/wjsghk7664" target="_blank" rel="noopener">💖 GitHub Sponsors</a>
+            <a class="btn" href="https://github.com/wjsghk7664/CUDAXceed" target="_blank" rel="noopener">⭐ Star CUDAXceed</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <div><strong>CUDAXceed</strong> · MIT License · Copyright (c) 2026 <a href="https://github.com/wjsghk7664" target="_blank" rel="noopener">wjsghk7664</a></div>
+      <div>
+        <a href="https://github.com/wjsghk7664/CUDAXceed" target="_blank" rel="noopener">GitHub</a> ·
+        <a href="https://x.com/CudaXceed" target="_blank" rel="noopener">X (@CudaXceed)</a> ·
+        <a href="https://huggingface.co/karwin7664" target="_blank" rel="noopener">Hugging Face</a> ·
+        <a href="https://github.com/wjsghk7664/volta-doctor" target="_blank" rel="noopener">volta-doctor</a> ·
+        <a href="https://github.com/wjsghk7664/VTQ" target="_blank" rel="noopener">VTQ 1.0</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    const I18N = {
+      en: {
+        nav_sponsor: "Sponsor",
+        hero_title: "One Native C++20/CUDA Engine.<br/>Pascal to Blackwell — Including Mixed GPUs.",
+        hero_sub: "Zero Python, zero PyTorch overhead. Run frontier MoE & Dense LLMs/VLMs with hardware-matched Tensor-Core quantization (VTQ / FITQ / NVFP4), lossless DFlash-2 speculative decoding, and 3-tier VRAM↔RAM↔SSD offload.",
+        cta_download: "Download v1.0.0 Binaries",
+        cta_sim: "10s GPU Setup & Quick Simulator",
+        cta_hf: "130+ Pre-Quantized Models",
+        cta_full_sim: "Full Precision XceedSimulator",
+        sim_title: "10-Second GPU Setup Generator & Quick Fit Simulator",
+        sim_sub: "Pick your GPU (or mixed-GPU pair) to check VRAM residency, verified silicon speeds, and copy-paste launch commands. Zero backend cost — runs 100% in your browser.",
+        btn_detect: "Detect Browser GPU",
+        probe_idle: "Tip: Click \"Detect Browser GPU\" or select your hardware manually.",
+        lbl_gpu: "Primary GPU / Rig Preset",
+        lbl_os: "OS",
+        lbl_ctx: "Context Length",
+        lbl_model: "Model & Recommended Codec",
+        lbl_kv: "KV Cache Precision",
+        btn_deep_sim: "Need Multi-Node / Diffusion / 54-Run Calibrated Physics? Open Full XceedSimulator →",
+        kpi_decode: "Lossless Decode (T=0.0)",
+        kpi_prefill: "Pure Prefill (4K / 16K)",
+        kpi_regime: "Memory Regime",
+        lbl_cmd: "Copy-Paste Quick Start (Prebuilt Binary)",
+        bench_title: "Verified Physical Silicon Benchmarks (sparkDash EN + KO)",
+        bench_sub: "All figures below are directly measured on full-TDP hardware with 100% lossless verification (--no-relax) unless explicitly labeled.",
+        comm_title: "Join the Community & Support Open-Source Testing",
+        comm_sub: "Star CUDAXceed for Day-1 model drops, share your hardware benchmarks, or help fund multi-GPU CI and cloud verification.",
+        card_disc_t: "Share Your Benchmark",
+        card_disc_p: "Tested CUDAXceed on your RTX 30/40/50, V100, A100, or mixed-GPU rig? Post your vx bench results or vote on the next model quantization in GitHub Discussions.",
+        card_hf_t: "Pre-Quantized Model Hub",
+        card_hf_p: "130+ SHA-256 verified VTQ 1.0, FITQ 1.0/128, NVFP4, and Block-16 DFlash-2/DMTP drafters ready for vx pull.",
+        card_spon_t: "Sponsor Multi-GPU Testing",
+        card_spon_p: "CUDAXceed is independently developed on nights & weekends. 100% of sponsorships fund cloud GPU verification nodes (RTX 30/40/50 & A100) and Day-1 model checkpoints."
+      },
+      ko: {
+        nav_sponsor: "후원하기",
+        hero_title: "단 하나의 네이티브 C++20/CUDA 추론엔진.<br/>Pascal부터 Blackwell, 혼종 멀티-GPU까지.",
+        hero_sub: "Python·PyTorch 의존성 제로. GPU 아키텍처 맞춤 Tensor Core 양자화(VTQ / FITQ / NVFP4), 100% 무손실 DFlash-2 추측 디코딩, 3-티어 VRAM↔RAM↔SSD 오프로드를 단일 바이너리로 제공합니다.",
+        cta_download: "v1.0.0 프리빌드 다운로드",
+        cta_sim: "10초 GPU 셋업 & 퀵 시뮬레이터",
+        cta_hf: "130+ 프리양자화 모델 허브",
+        cta_full_sim: "정밀 물리 XceedSimulator 열기",
+        sim_title: "10초 GPU 셋업 생성기 & 퀵 핏 시뮬레이터",
+        sim_sub: "내 GPU(또는 혼종 멀티-GPU)를 고르면 VRAM 점유, 실측/추정 속도, 바로 복붙하는 실행 명령어를 생성합니다. 100% 브라우저 정적 실행.",
+        btn_detect: "브라우저 GPU 자동 감지",
+        probe_idle: "팁: '브라우저 GPU 자동 감지'를 누르거나 장비를 직접 선택하세요.",
+        lbl_gpu: "GPU / 리그 프리셋",
+        lbl_os: "운영체제",
+        lbl_ctx: "컨텍스트 길이",
+        lbl_model: "모델 & 권장 양자화",
+        lbl_kv: "KV 캐시 정밀도",
+        btn_deep_sim: "멀티노드 · 비디오 디퓨전 · 54건 실측 물리 모델이 필요하면 정밀 XceedSimulator →",
+        kpi_decode: "무손실 디코드 (T=0.0)",
+        kpi_prefill: "순수 프리필 (4K / 16K)",
+        kpi_regime: "메모리 동작 모드",
+        lbl_cmd: "복붙 바로 실행 (프리빌드 바이너리)",
+        bench_title: "실리콘 실측 벤치마크 (sparkDash EN + KO)",
+        bench_sub: "아래 수치는 별도 표기가 없는 한 정격 TDP 실물 GPU에서 100% 무손실(--no-relax)로 직접 실측한 값입니다.",
+        comm_title: "커뮤니티 참여 & 멀티-GPU 테스트 후원",
+        comm_sub: "CUDAXceed에 Star를 눌러 신규 모델 Day-1 소식을 받고, 벤치마크를 공유하거나 클라우드 검증 인프라를 후원해 주세요.",
+        card_disc_t: "내 장비 벤치마크 공유",
+        card_disc_p: "RTX 30/40/50, V100, A100 또는 혼종 GPU 실측 결과를 GitHub Discussions에 공유하고 다음 양자화 모델에 투표하세요.",
+        card_hf_t: "프리양자화 모델 허브",
+        card_hf_p: "SHA-256 검증 완료된 130개 이상의 VTQ 1.0, FITQ 1.0/128, NVFP4 및 DFlash-2/DMTP 드래프터를 vx pull로 즉시 다운로드.",
+        card_spon_t: "멀티-GPU 테스트 인프라 후원",
+        card_spon_p: "CUDAXceed는 직장인이 퇴근 후와 주말에 독립 개발 중인 프로젝트입니다. 후원금은 100% 클라우드 GPU 검증 노드와 Day-1 모델 지원에 쓰입니다."
+      },
+      zh: {
+        nav_sponsor: "赞助支持",
+        hero_title: "统一原生 C++20/CUDA 推理引擎。<br/>覆盖 Pascal 至 Blackwell 与异构多卡。",
+        hero_sub: "零 Python / PyTorch 运行时依赖。单二进制集成架构定制 Tensor Core 量化（VTQ / FITQ / NVFP4）、100% 无损 DFlash-2 投机解码与三级 VRAM↔RAM↔SSD 卸载。",
+        cta_download: "下载 v1.0.0 预编译包",
+        cta_sim: "10秒 GPU 配置与快速模拟器",
+        cta_hf: "130+ 预量化模型库",
+        cta_full_sim: "打开完整精度 XceedSimulator",
+        sim_title: "10 秒 GPU 配置生成器与快速适配模拟器",
+        sim_sub: "选择您的 GPU（含异构多卡组合），立即查看显存占用、实测/估算速度与可复制运行命令，纯前端静态运行。",
+        btn_detect: "检测浏览器 GPU",
+        probe_idle: "提示：点击“检测浏览器 GPU”或手动选择硬件预设。",
+        lbl_gpu: "GPU / 硬件预设",
+        lbl_os: "操作系统",
+        lbl_ctx: "上下文长度",
+        lbl_model: "模型与推荐量化格式",
+        lbl_kv: "KV 缓存精度",
+        btn_deep_sim: "需要多节点 / 视频生成 / 54组实测物理校准？打开完整 XceedSimulator →",
+        kpi_decode: "无损解码 (T=0.0)",
+        kpi_prefill: "纯 Prefill (4K / 16K)",
+        kpi_regime: "显存运行模式",
+        lbl_cmd: "一键复制启动命令（预编译二进制）",
+        bench_title: "实机硬件基准测试（sparkDash EN + KO）",
+        bench_sub: "以下所有数据均在满 TDP 实体 GPU 上通过 100% 无损验证（--no-relax）直接实测获得。",
+        comm_title: "加入社区并赞助多卡验证环境",
+        comm_sub: "Star CUDAXceed 获取新模型首日支持通知，分享您的实测数据，或赞助多卡云端验证节点。",
+        card_disc_t: "分享您的实测成绩",
+        card_disc_p: "在 GitHub Discussions 发布您的 vx bench 数据，或为下一款预量化模型投票。",
+        card_hf_t: "预量化模型仓库",
+        card_hf_p: "130+ 经 SHA-256 校验的 VTQ 1.0、FITQ 1.0/128、NVFP4 与 Block-16 DFlash-2/DMTP 草稿模型。",
+        card_spon_t: "赞助多卡硬件测试",
+        card_spon_p: "CUDAXceed 由个人开发者利用业余时间独立维护。100% 赞助将直接用于多代 GPU 云端验证与首日模型适配。"
+      },
+      ja: {
+        nav_sponsor: "スポンサー",
+        hero_title: "単一のネイティブ C++20/CUDA 推論エンジン。<br/>Pascal〜Blackwell、混在マルチGPUまで対応。",
+        hero_sub: "Python・PyTorch 依存ゼロ。GPU世代最適化 Tensor Core 量子化（VTQ / FITQ / NVFP4）、100% ロスレス DFlash-2 投機デコード、3階層 VRAM↔RAM↔SSD オフロードを単一バイナリで提供。",
+        cta_download: "v1.0.0 バイナリ入手",
+        cta_sim: "10秒 GPUセットアップ＆簡易シミュレーター",
+        cta_hf: "130+ 量子化済みモデル",
+        cta_full_sim: "高精度 XceedSimulator を開く",
+        sim_title: "10秒 GPUセットアップ生成＆簡易フィットシミュレーター",
+        sim_sub: "お使いのGPU（混在マルチGPU含む）を選ぶだけでVRAM使用量・実測/推定速度・実行コマンドを生成します（完全ブラウザ完結）。",
+        btn_detect: "ブラウザGPU自動検出",
+        probe_idle: "ヒント：「ブラウザGPU自動検出」または手動でハードウェアを選択してください。",
+        lbl_gpu: "GPU / リグプリセット",
+        lbl_os: "OS",
+        lbl_ctx: "コンテキスト長",
+        lbl_model: "モデル＆推奨量子化",
+        lbl_kv: "KVキャッシュ精度",
+        btn_deep_sim: "マルチノード・動画拡散・54件実測物理モデルが必要なら完全版 XceedSimulator →",
+        kpi_decode: "ロスレス生成 (T=0.0)",
+        kpi_prefill: "純粋 Prefill (4K / 16K)",
+        kpi_regime: "メモリ動作モード",
+        lbl_cmd: "コピー＆ペースト起動コマンド（ビルド済みバイナリ）",
+        bench_title: "実機シリコン計測ベンチマーク（sparkDash EN + KO）",
+        bench_sub: "特記のない限り、定格TDPの実機GPUで 100% ロスレス検証（--no-relax）済み実測値です。",
+        comm_title: "コミュニティ参加＆マルチGPU検証支援",
+        comm_sub: "CUDAXceed を Star して新モデルDay-1対応を受け取り、ベンチマーク共有や検証インフラ支援にご参加ください。",
+        card_disc_t: "ベンチマーク結果を共有",
+        card_disc_p: "RTX 30/40/50・V100・A100や混在リグでの vx bench 結果を GitHub Discussions に投稿・モデル要望に投票できます。",
+        card_hf_t: "量子化済みモデルハブ",
+        card_hf_p: "SHA-256検証済みの VTQ 1.0・FITQ 1.0/128・NVFP4・DFlash-2/DMTP ドラフターを130種以上公開中。",
+        card_spon_t: "マルチGPU検証インフラを支援",
+        card_spon_p: "CUDAXceed は個人開発者が本業の合間に保守しています。支援金は100% クラウドGPU検証ノードとDay-1モデル対応に充当されます。"
+      }
+    };
+
+    const GPUS = [
+      { id: "rtx5090", name: "1× RTX 5090 (32 GB · Blackwell sm_120a)", arch: "blackwell", sm: "sm_120a", vram: 32, bw: 1792, mixed: false },
+      { id: "rtx5060ti", name: "1× RTX 5060 Ti / 5080 (16 GB · Blackwell sm_120a)", arch: "blackwell", sm: "sm_120a", vram: 16, bw: 448, mixed: false },
+      { id: "rtx5070", name: "1× RTX 5070 (12 GB · Blackwell sm_120a)", arch: "blackwell", sm: "sm_120a", vram: 12, bw: 672, mixed: false },
+      { id: "dgx_spark", name: "NVIDIA DGX Spark GB10 (128 GB UMA · sm_121a)", arch: "blackwell", sm: "sm_121a", vram: 112, bw: 273, mixed: false },
+      { id: "rtx4090", name: "1× RTX 4090 (24 GB · Ada sm_89)", arch: "ada", sm: "sm_89", vram: 24, bw: 1008, mixed: false },
+      { id: "rtx4060ti", name: "1× RTX 4060 Ti (16 GB · Ada sm_89)", arch: "ada", sm: "sm_89", vram: 16, bw: 288, mixed: false },
+      { id: "a100_2x", name: "2× A100-SXM4-80GB NVLink (160 GB · Ampere sm_80)", arch: "ampere", sm: "sm_80", vram: 160, bw: 4078, mixed: false },
+      { id: "rtx3090", name: "1× RTX 3090 (24 GB · Ampere sm_86)", arch: "ampere", sm: "sm_86", vram: 24, bw: 936, mixed: false },
+      { id: "rtx3090_2x", name: "2× RTX 3090 PCIe (48 GB · Ampere sm_86)", arch: "ampere", sm: "sm_86", vram: 48, bw: 1872, mixed: false },
+      { id: "rtx3060", name: "1× RTX 3060 (12 GB · Ampere sm_86)", arch: "ampere", sm: "sm_86", vram: 12, bw: 360, mixed: false },
+      { id: "v100_1x", name: "1× Tesla V100 (16 GB · Volta sm_70)", arch: "volta", sm: "sm_70", vram: 16, bw: 900, mixed: false },
+      { id: "v100_4x", name: "4× Tesla V100-16GB NVLink 2.0 (64 GB · Volta sm_70)", arch: "volta", sm: "sm_70", vram: 64, bw: 3600, mixed: false },
+      { id: "mixed_5090_3090", name: "Mixed: RTX 5090 32GB + RTX 3090 24GB (56 GB · Cross-Arch)", arch: "blackwell", sm: "sm_120a+sm_86", vram: 56, bw: 2728, mixed: true }
+    ];
+
+    const MODELS = [
+      { id: "muse_nvfp4", name: "Muse-Glimmer-1.5-30B (Pure NVFP4 · 14.6 GiB)", family: "dense", size: 14.61, draft: 1.2, kvPerK: 0.14, hf: "karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ", archs: ["blackwell", "ada"], isDense: true },
+      { id: "muse_win16g", name: "Muse-Glimmer-1.5-30B (Win16G NVFP4+VTQ · 12.5 GiB)", family: "dense", size: 12.48, draft: 1.1, kvPerK: 0.14, hf: "karwin7664/BX-Muse-Glimmer-1.5-30B-Win16G-NVFP4-VTQ", archs: ["blackwell", "ada"], isDense: true },
+      { id: "muse_fitq", name: "Muse-Glimmer-1.5-30B (FITQ 1.0 4.5bpw · 15.7 GiB)", family: "dense", size: 15.70, draft: 1.2, kvPerK: 0.14, hf: "karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw", archs: ["ampere", "ada", "blackwell"], isDense: true },
+      { id: "muse_vtq", name: "Muse-Glimmer-1.5-30B (VTQ 4.1bpw · 13.8 GiB)", family: "dense", size: 13.8, draft: 1.0, kvPerK: 0.14, hf: "karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw", archs: ["volta"], isDense: true },
+      { id: "gemma4_31b", name: "Gemma 4 31B Dense (NVFP4 / Win16G / FITQ / VTQ)", family: "dense", size: 16.10, draft: 1.2, kvPerK: 0.16, hf: "karwin7664/BX-Gemma-4-31B-Win16G-DFlash-VTQ", archs: ["blackwell", "ada", "ampere", "volta"], isDense: true },
+      { id: "gemma4_12b", name: "Gemma 4 12B-it (NVFP4 / FITQ / VTQ · ~6.2 GiB)", family: "dense", size: 6.24, draft: 0.7, kvPerK: 0.09, hf: "karwin7664/BX-Gemma-4-12B-it-NVFP4", archs: ["blackwell", "ada", "ampere", "volta"], isDense: true },
+      { id: "qwen4_35b", name: "Qwen4-35B-A3B MoE (FITQ-4.2 / VTQ-5.1 · ~19–24 GiB)", family: "moe", size: 20.5, draft: 0.8, kvPerK: 0.07, hf: "qwen4-4.2bpw", archs: ["ampere", "volta", "ada", "blackwell"], isDense: false },
+      { id: "flash_120b", name: "Qwen3.8-Flash-Next 120B/125.7B MoE (3.4–4.2bpw · ~55 GiB)", family: "moe", size: 55.05, draft: 1.0, kvPerK: 0.11, hf: "flash-vtq-3.4bpw", archs: ["ampere", "volta", "blackwell"], isDense: false },
+      { id: "mistral5_95b", name: "Mistral 5 / NemoChonk-Nano-95B MoE (4.0–4.2bpw · ~44 GiB)", family: "moe", size: 44.0, draft: 0.6, kvPerK: 0.09, hf: "karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw", archs: ["ampere", "volta", "ada", "blackwell"], isDense: false },
+      { id: "llama70b", name: "Llama-3.3-70B-Instruct (Win32G NVFP4+VTQ / FITQ · 28 GiB)", family: "dense", size: 27.95, draft: 1.4, kvPerK: 0.18, hf: "karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ", archs: ["blackwell", "ampere", "volta"], isDense: true }
+    ];
+
+    // Directly measured figures from CUDAXceed README.md (zero fabricated estimates)
+    const VERIFIED = {
+      "rtx5090|muse_nvfp4": { dec: "1,034.5 tok/s", sub: "DFlash-2 lossless", pf: "Full-VRAM NVFP4", pfSub: "5th-gen mxf4nvf4" },
+      "dgx_spark|muse_nvfp4": { dec: "172.6 tok/s", sub: "DGX Spark sm_121a UMA", pf: "Native ARM64 UMA", pfSub: "Full-VRAM" },
+      "rtx5090|gemma4_31b": { dec: "776.3 tok/s", sub: "DFlash lossless (256K ctx)", pf: "Full-VRAM NVFP4", pfSub: "16.10 GiB" },
+      "rtx5060ti|gemma4_31b": { dec: "261.0 tok/s", sub: "Win16G 0% offload + 27L Vision", pf: "Full-VRAM Win16G", pfSub: "11.95 GiB" },
+      "rtx5070|gemma4_31b": { dec: "228.4 tok/s", sub: "Win12G 0% offload + DFlash VTQ", pf: "Full-VRAM Win12G", pfSub: "10.24 GiB" },
+      "rtx4090|muse_win16g": { dec: "744.7 tok/s", sub: "C=16 1,463.9 · T=0.7 737.5", pf: "3,723 / 3,957 tok/s", pfSub: "32K: 3,835 tok/s" },
+      "rtx4090|gemma4_12b": { dec: "676.3 tok/s", sub: "Guided JSON 535.2 · T=0.7 656.1", pf: "6,519 / 6,374 tok/s", pfSub: "32K: 5,566 tok/s" },
+      "rtx4060ti|muse_win16g": { dec: "227.3 tok/s", sub: "C=16 521.9 · AR 99% roofline", pf: "963 / 941 tok/s", pfSub: "32K: 906 tok/s" },
+      "rtx4060ti|gemma4_12b": { dec: "230.2 tok/s", sub: "Guided JSON 172.1 · AR 33.8", pf: "1,512 / 800 tok/s", pfSub: "32K: 479 tok/s" },
+      "a100_2x|qwen4_35b": { dec: "799.8 tok/s", sub: "C=8 1,314 · T=0.7 Code 698.3", pf: "18,237 / 18,952 tok/s", pfSub: "32K: 18,809 tok/s" },
+      "a100_2x|flash_120b": { dec: "552.5 tok/s", sub: "C=8 819.6 · E[τ]=13.5", pf: "10,421 / 11,888 tok/s", pfSub: "32K: 11,811 tok/s" },
+      "rtx3090|qwen4_35b": { dec: "639.3 tok/s", sub: "C=8 905.6 (ov 1,074.8) · T=0.7 526.3", pf: "8,947 / 7,957 tok/s", pfSub: "32K: 7,674 tok/s" },
+      "rtx3090|muse_fitq": { dec: "527.6 tok/s", sub: "C=16 1,305.3 E2E / 1,929.7 dec", pf: "2,527 / 2,376 tok/s", pfSub: "32K: 2,223 tok/s" },
+      "rtx3090_2x|mistral5_95b": { dec: "222.8 tok/s", sub: "10-prompt avg 162.5 (Pure PCIe)", pf: "4,248 / 4,112 tok/s", pfSub: "32K: 3,649 tok/s" },
+      "rtx3060|qwen4_35b": { dec: "256.3 tok/s", sub: "C=8 (2.2bpw) 1,032.3 on 12 GB", pf: "2,843 / 2,658 tok/s", pfSub: "Windows WDDM Offload" },
+      "rtx3060|muse_fitq": { dec: "80.7 tok/s", sub: "3-Way Hybrid 30B on 12 GB", pf: "535–599 tok/s", pfSub: "4K–32K Hybrid" },
+      "v100_1x|qwen4_35b": { dec: "391.6 tok/s", sub: "Stock 16GB PCIe+RAM · E[τ]=7.97", pf: "4,247 / 4,721 tok/s", pfSub: "32K: 4,451 tok/s" },
+      "v100_4x|qwen4_35b": { dec: "742.0 tok/s", sub: "Stock 4×NVL2 (6× tuned: 1,002.3)", pf: "14,531 / 13,756 tok/s", pfSub: "32K: 13,525 tok/s" },
+      "v100_4x|flash_120b": { dec: "405.1 tok/s", sub: "Stock 4×NVL2 0% miss · T=0.7 382.6", pf: "6,702 / 6,534 tok/s", pfSub: "32K: 6,178 tok/s" },
+      "v100_1x|muse_vtq": { dec: "362.9 tok/s", sub: "1×16GB 0% offload (2×NVL: 482 / 962)", pf: "Native VTQ HMMA.884", pfSub: "Stock V100" },
+      "v100_1x|gemma4_12b": { dec: "434–490.6 tok/s", sub: "Stock 1× V100-16GB VTQ", pf: "Native VTQ HMMA.884", pfSub: "Full-VRAM" },
+      "v100_1x|gemma4_31b": { dec: "236–247.7 tok/s", sub: "Stock 1× V100-16GB VTQ", pf: "Native VTQ HMMA.884", pfSub: "Full-VRAM" },
+      "mixed_5090_3090|llama70b": { dec: "Balanced PP", sub: "5090 55L @ 12.2 ms + 3090 25L @ 12.3 ms", pf: "Cross-Arch PP", pfSub: "Zero downgrade to sm_86" }
+    };
+
+    const BENCH_ROWS = [
+      { arch: "blackwell", hw: "1× RTX 5090 32GB (sm_120a)", model: "Muse-Glimmer-1.5-30B (Pure NVFP4)", t0: "1,034.5 tok/s", hi: "DGX Spark GB10: 172.6 tok/s", pf: "Full-VRAM NVFP4" },
+      { arch: "blackwell", hw: "1× RTX 5090 32GB (sm_120a)", model: "Gemma 4 31B Dense (Pure NVFP4)", t0: "776.3 tok/s", hi: "16GB Win16G: 261.0 · 12GB Win12G: 228.4", pf: "256K ctx Full-VRAM" },
+      { arch: "ada", hw: "1× RTX 4090 24GB (sm_89)", model: "Muse-30B Win16G (NVFP4+VTQ)", t0: "744.7 tok/s", hi: "C=16 dec 1,463.9 · T=0.7 737.5", pf: "3,723 / 3,957 / 3,835" },
+      { arch: "ada", hw: "1× RTX 4090 24GB (sm_89)", model: "Gemma-4-12B-it (Pure NVFP4)", t0: "676.3 tok/s", hi: "T=0.7 Code 656.1 · Guided JSON 535.2", pf: "6,519 / 6,374 / 5,566" },
+      { arch: "ada", hw: "1× RTX 4060 Ti 16GB (sm_89)", model: "Muse-30B Win16G / Gemma-4-12B", t0: "227.3 / 230.2", hi: "C=16 dec 521.9 · AR 99% GDDR6 roofline", pf: "963 / 941 / 906 (30B)" },
+      { arch: "ampere", hw: "2× A100-SXM4-80GB NVLink", model: "Qwen4-35B-A3B (FITQ-4.2bpw)", t0: "799.8 tok/s", hi: "C=8 1,314 · T=0.7 Code 698.3", pf: "18,237 / 18,952 / 18,809" },
+      { arch: "ampere", hw: "2× A100-SXM4-80GB NVLink", model: "Flash-Next 125.7B (FITQ-4.2bpw)", t0: "552.5 tok/s", hi: "C=8 819.6 · E[τ]=13.5", pf: "10,421 / 11,888 / 11,811" },
+      { arch: "ampere", hw: "1× RTX 3090 24GB (sm_86)", model: "Muse-30B (FITQ 1.0 4.5bpw)", t0: "527.6 tok/s", hi: "C=16 1,305.3 E2E / 1,929.7 pure dec", pf: "2,527 / 2,376 / 2,223" },
+      { arch: "ampere", hw: "1× RTX 3090 24GB (sm_86)", model: "Qwen4-35B-A3B (FITQ-4.2bpw)", t0: "639.3 tok/s", hi: "C=8 905.6 (ov 1,074.8) · T=0.7 526.3", pf: "8,947 / 7,957 / 7,674" },
+      { arch: "ampere", hw: "2× RTX 3090 PCIe (sm_86)", model: "Mistral 5 95B (FITQ 1.0 4.0bpw)", t0: "222.8 tok/s", hi: "10-prompt avg 162.5 · T=0.7 avg 140.7", pf: "4,248 / 4,112 / 3,649" },
+      { arch: "ampere", hw: "1× RTX 3060 12GB (Windows)", model: "Qwen4-35B / Muse-30B Hybrid", t0: "256.3 / 80.7", hi: "C=8 (2.2bpw MoE): 1,032.3 tok/s on 12 GB", pf: "2,843 / 2,658 (MoE)" },
+      { arch: "volta", hw: "4× / 6× V100-16GB NVLink 2.0", model: "Qwen4-35B-A3B (VTQ 1.0 5.1bpw)", t0: "742.0 tok/s", hi: "6× V100 tuned: 886.3 lossless / 1,002.3 relax", pf: "14,531 / 13,756 / 13,525" },
+      { arch: "volta", hw: "4× / 6× V100-16GB NVLink 2.0", model: "Flash-Next 120B / Mistral 5 95B", t0: "405.1 / 267.8", hi: "T=0.7 382.6 (120B) · 223.0 (95B 5× Asym)", pf: "6,702 / 6,534 / 6,178" },
+      { arch: "volta", hw: "1× / 2× V100-16GB (Stock)", model: "Muse-30B / Gemma 4 / Llama-70B", t0: "362.9 / 490.6", hi: "2×NVL Muse 482 solo / 962 batch · 70B 63.4", pf: "Native VTQ HMMA.884" }
+    ];
+
+    const selGpu = document.getElementById("sel-gpu");
+    const selOs = document.getElementById("sel-os");
+    const selCtx = document.getElementById("sel-ctx");
+    const selModel = document.getElementById("sel-model");
+    const selKv = document.getElementById("sel-kv");
+    let currentLang = "en";
+
+    GPUS.forEach(g => {
+      const o = document.createElement("option");
+      o.value = g.id; o.textContent = g.name;
+      selGpu.appendChild(o);
+    });
+    MODELS.forEach(m => {
+      const o = document.createElement("option");
+      o.value = m.id; o.textContent = m.name;
+      selModel.appendChild(o);
+    });
+    selGpu.value = "rtx3090";
+    selModel.value = "muse_fitq";
+
+    function kvMult(mode) {
+      if (mode === "fp4") return 0.28;
+      if (mode === "i8") return 0.52;
+      return 1.0;
+    }
+
+    function updateSim() {
+      const gpu = GPUS.find(g => g.id === selGpu.value);
+      const model = MODELS.find(m => m.id === selModel.value);
+      const os = selOs.value;
+      const ctx = parseInt(selCtx.value, 10);
+      const kvMode = selKv.value;
+
+      const usableVram = os === "windows" ? +(gpu.vram * 0.90).toFixed(2) : +(gpu.vram * 0.95).toFixed(2);
+      const kvGb = +(model.kvPerK * (ctx / 1024) * kvMult(kvMode)).toFixed(2);
+      const weightGb = +(model.size + model.draft).toFixed(2);
+      const totalGb = +(weightGb + kvGb + 0.6).toFixed(2);
+      const fitsAll = totalGb <= usableVram;
+      const key = `${gpu.id}|${model.id}`;
+      const ver = VERIFIED[key];
+
+      document.getElementById("out-title").textContent = `${model.name.split(" (")[0]} on ${gpu.name.split(" (")[0]}`;
+      document.getElementById("out-arch").textContent = `Target SM: ${gpu.sm} · Usable VRAM Budget: ~${usableVram} GiB (${os.toUpperCase()})`;
+
+      const badges = [];
+      if (ver) badges.push(`<span class="badge b-verified">VERIFIED SILICON</span>`);
+      else badges.push(`<span class="badge b-est">USE FULL XCEEDSIMULATOR</span>`);
+      badges.push(fitsAll
+        ? `<span class="badge b-fit">100% ALL-VRAM</span>`
+        : `<span class="badge b-est">3-TIER HYBRID OFFLOAD</span>`);
+      document.getElementById("out-badges").innerHTML = badges.join(" ");
+
+      if (ver) {
+        document.getElementById("out-decode").textContent = ver.dec;
+        document.getElementById("out-decode-sub").textContent = ver.sub;
+        document.getElementById("out-prefill").textContent = ver.pf;
+        document.getElementById("out-prefill-sub").textContent = ver.pfSub;
+      } else {
+        document.getElementById("out-decode").textContent = "Not Measured";
+        document.getElementById("out-decode-sub").textContent = "Open Full XceedSimulator for 54-run calibrated prediction";
+        document.getElementById("out-prefill").textContent = "—";
+        document.getElementById("out-prefill-sub").textContent = "Select a verified pair or run Full XceedSimulator";
+      }
+
+      const residentPct = Math.min(100, Math.round((usableVram / totalGb) * 100));
+      document.getElementById("out-regime").textContent = fitsAll ? "Full-VRAM" : `Hybrid (~${residentPct}% VRAM)`;
+      document.getElementById("out-regime-sub").textContent = fitsAll
+        ? `Headroom: +${(usableVram - totalGb).toFixed(2)} GiB`
+        : `Spill ~${(totalGb - usableVram).toFixed(2)} GiB to Host RAM / NVMe`;
+
+      const scaleMax = Math.max(usableVram, totalGb);
+      const wPct = Math.min(100, (weightGb / scaleMax) * 100);
+      const kvPct = Math.min(100 - wPct, (kvGb / scaleMax) * 100);
+      const overPct = fitsAll ? 0 : Math.min(100 - wPct - kvPct, ((totalGb - usableVram) / scaleMax) * 100);
+      document.getElementById("bar-w").style.width = `${wPct.toFixed(1)}%`;
+      document.getElementById("bar-kv").style.width = `${kvPct.toFixed(1)}%`;
+      document.getElementById("bar-over").style.width = `${overPct.toFixed(1)}%`;
+      document.getElementById("vram-used-lbl").textContent = `Est. Footprint: ${totalGb} GiB (Weights+Draft ${weightGb} + KV ${kvGb})`;
+      document.getElementById("vram-cap-lbl").textContent = `Usable VRAM: ${usableVram} GiB`;
+
+      const bin = os === "windows" ? ".\\build-cuda\\vx.exe" : "./bin/vx";
+      const tarSuffix = (gpu.arch === "volta" || gpu.arch === "ampere")
+        ? "cuda12.9-sm70-sm86"
+        : "cuda12.9-sm89-sm120a";
+      const dlHeader = os === "linux"
+        ? `# 1. Download CUDAXceed v1.0.0 portable Linux tarball (glibc 2.35+, static libstdc++)\n` +
+          `curl -LO https://github.com/wjsghk7664/CUDAXceed/releases/download/v1.0.0/cudaxceed-v1.0.0-linux-x86_64-${tarSuffix}.tar.gz\n` +
+          `tar -xzf cudaxceed-v1.0.0-linux-x86_64-${tarSuffix}.tar.gz && cd cudaxceed-v1.0.0-linux-x86_64-${tarSuffix}\n`
+        : os === "arm64"
+          ? `# 1. Build native DGX Spark (sm_121a ARM64 UMA) binary (or grab bxd-linux-aarch64-sm121a from BlackwellXceed-Dense Releases)\n` +
+            `cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA_ARCH=121a-real -DVX_WERROR=ON && cmake --build build-cuda -j\n`
+          : `# 1. Build Windows x64 binary (VS 2022 Native Tools + Ninja + CUDA 12.9, or grab prebuilt .exe from fork Releases)\n` +
+            `cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON && cmake --build build-cuda --parallel 8\n`;
+
+      let cmd = "";
+      if (gpu.mixed) {
+        cmd = dlHeader +
+              `# 2. Inspect cross-arch per-GPU routes & link policy\n` +
+              `${bin} arch-matrix --live\n` +
+              `# 3. Serve across mixed GPUs (zero downgrade to slower SM)\n` +
+              `${bin} dense serve --model ./model.fitq --devices 0,1 --gpu-share 70:30 --kv-mode ${kvMode} --host 127.0.0.1 --port 8080`;
+      } else if (model.isDense) {
+        cmd = dlHeader +
+              `# 2. Pull model from Hugging Face: https://huggingface.co/${model.hf}\n` +
+              `# 3. Launch OpenAI / Anthropic / Ollama compatible server\n` +
+              `${bin} dense serve --model ./model.fitq --drafter ./drafter.gguf \\\n` +
+              `  --paged-kv-tokens ${ctx} --kv-mode ${kvMode} --no-relax --host 127.0.0.1 --port 8080`;
+      } else {
+        cmd = dlHeader +
+              `# 2. Pull preset model + Block-16 drafter\n` +
+              `${bin} pull ${model.hf} --dir ./models/${model.id}\n` +
+              `# 3. Serve with auto topology & lossless default\n` +
+              `${bin} serve ./models/${model.id} --stages auto --lang-guard auto --host 127.0.0.1 --port 8080`;
+      }
+      document.getElementById("out-cmd").textContent = cmd;
+      document.getElementById("out-note").textContent =
+        `Note: Quick Fit only displays directly measured silicon numbers for verified pairs (zero fabricated speed estimates). Use Full XceedSimulator for unmeasured GPU/model combinations.`;
+    }
+
+    function renderBench(filterArch) {
+      const tb = document.getElementById("bench-tbody");
+      tb.innerHTML = "";
+      BENCH_ROWS.filter(r => filterArch === "all" || r.arch === filterArch).forEach(r => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${r.hw}</td><td>${r.model}</td><td class="num">${r.t0}</td><td>${r.hi}</td><td class="num">${r.pf}</td>`;
+        tb.appendChild(tr);
+      });
+    }
+
+    function applyLang(lang) {
+      currentLang = lang;
+      document.documentElement.lang = lang === "zh" ? "zh-CN" : lang;
+      document.querySelectorAll(".lang-btn").forEach(b => b.classList.toggle("active", b.dataset.lang === lang));
+      const dict = I18N[lang] || I18N.en;
+      document.querySelectorAll("[data-i18n]").forEach(el => {
+        const k = el.getAttribute("data-i18n");
+        if (dict[k]) el.innerHTML = dict[k];
+      });
+    }
+
+    document.querySelectorAll(".lang-btn").forEach(b => b.addEventListener("click", () => applyLang(b.dataset.lang)));
+    [selGpu, selOs, selCtx, selModel, selKv].forEach(el => el.addEventListener("change", updateSim));
+    document.querySelectorAll("#bench-filters .chip").forEach(c => {
+      c.addEventListener("click", () => {
+        document.querySelectorAll("#bench-filters .chip").forEach(x => x.classList.remove("active"));
+        c.classList.add("active");
+        renderBench(c.dataset.arch);
+      });
+    });
+
+    document.getElementById("btn-copy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById("out-cmd").textContent);
+        const btn = document.getElementById("btn-copy");
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+      } catch (_) {}
+    });
+
+    document.getElementById("btn-detect-gpu").addEventListener("click", () => {
+      const status = document.getElementById("probe-status");
+      try {
+        const canvas = document.createElement("canvas");
+        const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+        const dbg = gl && gl.getExtension("WEBGL_debug_renderer_info");
+        const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : "Unknown GPU";
+        const ua = navigator.userAgent || "";
+        if (/Windows/i.test(ua)) selOs.value = "windows";
+        else if (/aarch64|arm64/i.test(ua)) selOs.value = "arm64";
+        else selOs.value = "linux";
+
+        const rLow = renderer.toLowerCase();
+        if (rLow.includes("5090")) { selGpu.value = "rtx5090"; selModel.value = "muse_nvfp4"; }
+        else if (rLow.includes("5060") || rLow.includes("5080")) { selGpu.value = "rtx5060ti"; selModel.value = "gemma4_31b"; }
+        else if (rLow.includes("5070")) { selGpu.value = "rtx5070"; selModel.value = "gemma4_31b"; }
+        else if (rLow.includes("4090")) { selGpu.value = "rtx4090"; selModel.value = "muse_win16g"; }
+        else if (rLow.includes("4060")) { selGpu.value = "rtx4060ti"; selModel.value = "muse_win16g"; }
+        else if (rLow.includes("3090")) { selGpu.value = "rtx3090"; selModel.value = "muse_fitq"; }
+        else if (rLow.includes("3060")) { selGpu.value = "rtx3060"; selModel.value = "qwen4_35b"; }
+        else if (rLow.includes("v100")) { selGpu.value = "v100_1x"; selModel.value = "qwen4_35b"; }
+        else if (rLow.includes("a100")) { selGpu.value = "a100_2x"; selModel.value = "qwen4_35b"; }
+        status.textContent = `Detected WebGL Renderer: ${renderer}`;
+        updateSim();
+      } catch (e) {
+        status.textContent = "Browser blocked GPU detection — please select your GPU manually.";
+      }
+    });
+
+    renderBench("all");
+    updateSim();
+  </script>
+</body>
+</html>
