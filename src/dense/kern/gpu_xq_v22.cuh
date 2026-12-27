@@ -1576,8 +1576,22 @@ __device__ __forceinline__ void txq_smem_decode_16x16_regs(
   a1 = xq::txq::decode_4wt_s8((bits_b >> KS) & 0xFFFFu, bits_b & 0xFFFFu);
 }
 
+// TXQ v1 Zero-SHFL SMEM-W 16x16 Decoder (unsigned u8x4 in [0..60] for dp4a.u32.s32 + precomputed sum_a bias!)
+template <int KS>
+__device__ __forceinline__ void txq_smem_decode_16x16_u8_regs(
+    const uint32_t* __restrict__ tp,
+    int w0_a, int w1_a, int sh_a,
+    int w0_b, int w1_b, int sh_b,
+    uint32_t& u0, uint32_t& u1) {
+  const uint32_t bits_a = __funnelshift_r(tp[w0_a], tp[w1_a], sh_a);
+  u0 = xq::txq::decode_4wt_u8(bits_a >> KS, bits_a);
+
+  const uint32_t bits_b = __funnelshift_r(tp[w0_b], tp[w1_b], sh_b);
+  u1 = xq::txq::decode_4wt_u8(bits_b >> KS, bits_b);
+}
+
 // TXQ v1 R=1..16 Coalesced LDG.128 + 2-Deep Reg-Prefetched SMEM-W Zero-SHFL Split-K dp4a GEMV (0 B Stack!)
-template <int KS, int MAX_M, int NWARPS, typename ActT, typename OutSegT>
+template <int KS, int MAX_M, int NWARPS, typename ActT, typename OutSegT, int SK = 1>
 __global__ void __launch_bounds__(NWARPS * 32) k_txq_dp4a_gemv(
     const uint32_t* __restrict__ W_tiles, int N, int nb,
     const ActT* __restrict__ Xq, int M,
@@ -1587,6 +1601,7 @@ __global__ void __launch_bounds__(NWARPS * 32) k_txq_dp4a_gemv(
   constexpr int BLK_U4 = 8 * KS;          // 24..64 uint4 -> 1..2 coalesced LDG.128 per blk128!
   const int strip = static_cast<int>(blockIdx.x);
   if (strip * 16 >= N) return;
+  const int sk_id = (SK > 1) ? static_cast<int>(blockIdx.y) : 0;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int g = lane >> 2;
@@ -1626,30 +1641,33 @@ __global__ void __launch_bounds__(NWARPS * 32) k_txq_dp4a_gemv(
   };
 
   if constexpr (MAX_M == 1) {
-    float facc0 = 0.0f, facc1 = 0.0f;
-    if (warp < nb) {
+    const int b_start = sk_id * NWARPS + warp;
+    const int b_stride = SK * NWARPS;
+    float facc0 = 0.0f, facc1 = 0.0f, bias_acc = 0.0f;
+    if (b_start < nb) {
       uint4 r0 = make_uint4(0u, 0u, 0u, 0u), r1 = make_uint4(0u, 0u, 0u, 0u);
-      load_blk_u4(strip_ptr + static_cast<size_t>(warp) * BLK_WORDS, r0, r1);
-      for (int b = warp; b < nb; b += NWARPS) {
+      load_blk_u4(strip_ptr + static_cast<size_t>(b_start) * BLK_WORDS, r0, r1);
+      for (int b = b_start; b < nb; b += b_stride) {
         store_blk_u4(r0, r1);
-        if (b + NWARPS < nb) {
-          load_blk_u4(strip_ptr + static_cast<size_t>(b + NWARPS) * BLK_WORDS, r0, r1);
+        if (b + b_stride < nb) {
+          load_blk_u4(strip_ptr + static_cast<size_t>(b + b_stride) * BLK_WORDS, r0, r1);
         }
         int32_t id0 = 0, id1 = 0;
         const int32_t* x32 = Xq[b].qs;
 #pragma unroll
         for (int kt = 0; kt < 8; ++kt) {
-          uint32_t a0, a1;
-          txq_smem_decode_16x16_regs<KS>(
-              sm_w[warp] + kt * N_WORDS, w0_a, w1_a, sh_a, need1_a, w0_b, w1_b, sh_b, need1_b, a0, a1);
+          uint32_t u0, u1;
+          txq_smem_decode_16x16_u8_regs<KS>(
+              sm_w[warp] + kt * N_WORDS, w0_a, w1_a, sh_a, w0_b, w1_b, sh_b, u0, u1);
           const int32_t xv = __ldg(x32 + kt * 4 + t);
-          asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(id0) : "r"(a0), "r"(xv));
-          asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(id1) : "r"(a1), "r"(xv));
+          asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(id0) : "r"(u0), "r"(xv));
+          asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(id1) : "r"(u1), "r"(xv));
         }
         __syncwarp();
         const float xs = __ldg(&Xq[b].scale);
         facc0 = fmaf(static_cast<float>(id0), xs, facc0);
         facc1 = fmaf(static_cast<float>(id1), xs, facc1);
+        if (t == 0) bias_acc = fmaf(__ldg(&Xq[b].sum_a), xs, bias_acc);
       }
     }
     facc0 += __shfl_xor_sync(0xFFFFFFFFu, facc0, 1);
@@ -1657,8 +1675,9 @@ __global__ void __launch_bounds__(NWARPS * 32) k_txq_dp4a_gemv(
     facc1 += __shfl_xor_sync(0xFFFFFFFFu, facc1, 1);
     facc1 += __shfl_xor_sync(0xFFFFFFFFu, facc1, 2);
     if (t == 0) {
-      sm_red[warp][g] = facc0;
-      sm_red[warp][g + 8] = facc1;
+      const float b30 = static_cast<float>(xq::txq::kTxqCenterU8) * bias_acc;
+      sm_red[warp][g] = facc0 - b30;
+      sm_red[warp][g + 8] = facc1 - b30;
     }
     __syncthreads();
     if (threadIdx.x < 16) {
@@ -1671,7 +1690,11 @@ __global__ void __launch_bounds__(NWARPS * 32) k_txq_dp4a_gemv(
         const float rs = out_segs.row_scales ? __ldg(out_segs.row_scales + row) : 1.0f;
         const float val = tot * rs * out_segs.scale_at(row);
         float* dst = out_segs.ptr(0, row);
-        *dst = accumulate ? (*dst + val) : val;
+        if constexpr (SK > 1) {
+          atomicAdd(dst, val);
+        } else {
+          *dst = accumulate ? (*dst + val) : val;
+        }
       }
     }
   } else {

@@ -9229,18 +9229,24 @@ inline void dispatch_txq_linear_typed(
           })) {
     return;
   }
-  // Low-latency Coalesced LDG.128 Zero-SHFL SMEM-W dp4a (M=1 Split-K, M=2..47 Single-Weight-Read Batched SMEM-X!)
+  // Low-latency Coalesced LDG.128 Zero-SHFL SMEM-W dp4a (M=1 Split-K u8 + sum_a, M=2..47 Single-Weight-Read Batched SMEM-X!)
   if (d_xq != nullptr && (N & 15) == 0) {
     if (M == 1) {
       const int grid = N >> 4;
-      if (N <= 8192 && nb >= 8) {
-        xq_gpu::k_txq_dp4a_gemv<KS, 1, 4, FitqAct128, OutSeg4><<<grid, 128, 0, stream>>>(
+      if (accumulate && N <= 4096 && nb >= 24) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 8, FitqAct128, OutSeg4, 3><<<dim3(grid, 3), 256, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, true);
+      } else if (nb >= 16) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 8, FitqAct128, OutSeg4, 1><<<grid, 256, 0, stream>>>(
+            d_w32, N, nb, d_xq, 1, out_segs, accumulate);
+      } else if (nb >= 8) {
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 4, FitqAct128, OutSeg4, 1><<<grid, 128, 0, stream>>>(
             d_w32, N, nb, d_xq, 1, out_segs, accumulate);
       } else if (nb >= 4) {
-        xq_gpu::k_txq_dp4a_gemv<KS, 1, 2, FitqAct128, OutSeg4><<<grid, 64, 0, stream>>>(
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 2, FitqAct128, OutSeg4, 1><<<grid, 64, 0, stream>>>(
             d_w32, N, nb, d_xq, 1, out_segs, accumulate);
       } else {
-        xq_gpu::k_txq_dp4a_gemv<KS, 1, 1, FitqAct128, OutSeg4><<<grid, 32, 0, stream>>>(
+        xq_gpu::k_txq_dp4a_gemv<KS, 1, 1, FitqAct128, OutSeg4, 1><<<grid, 32, 0, stream>>>(
             d_w32, N, nb, d_xq, 1, out_segs, accumulate);
       }
     } else if (M <= 8) {
