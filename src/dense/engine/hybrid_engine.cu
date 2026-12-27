@@ -4286,7 +4286,7 @@ struct GgufEngineImpl {
             kern::gpu::launch_rmsnorm_and_fitq_act(
                 compute_stream, d_x, spec.n_embd, rt.d_ffn_norm, spec.n_embd, M,
                 spec.rms_eps, spec.norm_add_unit_offset,
-                (rt.has_ffn_in_lora || (has_extra_ffn_slices && (cfg.exact_fp32_fitq || use_wmma_fp16 || !rt.dma_is_sp))) ? d_x_norm : nullptr,
+                (rt.has_ffn_in_lora || (has_extra_ffn_slices && (cfg.exact_fp32_fitq || need_xq_fp32_fallback || use_wmma_fp16 || !rt.dma_is_sp))) ? d_x_norm : nullptr,
                 spec.n_embd,
                 (run_cpu_avx2 && !cpu_use_prequant) ? d_x_pin_mapped : nullptr, spec.n_embd,
                 need_xq ? ffn_xq_dst : nullptr,
