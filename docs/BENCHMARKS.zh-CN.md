@@ -185,9 +185,9 @@
 
 ### 5.4 XQ v2.2（`VXQ v2.1` / `ATXQ v2` / `TXQ v1` + `XQ-Forge v2.2`）：`Qwen3-8B` 质量与真实硅片速度
 
-全部 `Qwen3-8B`（36 层 / 252 个线性层，`Q8_0` LM 头）检查点均使用 `XQ-Forge v2.2`（Block-ActOrder 舒尔补 LDLQ + 非对称 GPTAQ + 基于严格互不重叠 `wiki.train.raw` `64 × 2048 = 131,072` tokens 的 `+0 B` 无量纲乘法增益端到端 Forward-KL 修复）量化，并在全量 `146` 块（`299,078` tokens）`wiki.test.raw` 测试集（`seq = 2048`）上评测。全部 9 个 GPU 架构（`sm_70`、`sm_75`、`sm_80`、`sm_86`、`sm_89`、`sm_90a`、`sm_100a`、`sm_103a`、`sm_120a`）均以 `0 B` 寄存器溢出（`40–57 regs`，`<= 8.5 KiB` SMEM）编译通过。
+全部 `Qwen3-8B`（36 层 / 252 个线性层，`Q8_0` LM 头）检查点均使用 `XQ-Forge v2.2`（Block-ActOrder 舒尔补 LDLQ + 非对称 GPTAQ `asym_alpha=0.25` + 基于严格互不重叠 `wiki.train.raw` `64 × 2048 = 131,072` tokens 的 `+0 B` 无量纲乘法增益端到端 Forward-KL 修复）量化，并在 `wiki.test.raw` 上评测（总分词 `299,078` BPE tokens → 切分为 `146 × 2048 = 299,008` 互不重叠输入 token 并丢弃末尾 `70` 余数 token；PPL 与全词表 Top-64+残余尾 Forward-KL 均以 `146 × 2047 = 298,862` 个下一 token 预测为分母汇总）。`TXQ v1` 屋顶线解码内核（`src/dense/kern/gpu_xq_v22.cuh` `k_txq_dp4a_m1_splitk`）覆盖全部 9 个 GPU 架构（`sm_70`、`sm_75`、`sm_80`、`sm_86`、`sm_89`、`sm_90a`、`sm_100a`、`sm_103a`、`sm_120a`）的全部 72 个特化实例均以 `0 B` 寄存器溢出（`40–57 regs`，`<= 8,704 B` SMEM）编译通过。
 
-#### 5.4.1 `Qwen3-8B` WikiText-2 测试质量（`seq = 2048`，`146` 块 = `299,078` Tokens）
+#### 5.4.1 `Qwen3-8B` WikiText-2 测试质量（`seq = 2048`，`146` 块 = 输入 `299,008` / 计分 `298,862` Tokens）
 
 | 配置 | 有效 `bpw` | GGUF 体积 | 缩放模式 | Pre-Heal PPL | Pre-Heal Test KL | Post `+0 B` Heal PPL | Post-Heal Test KL |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |

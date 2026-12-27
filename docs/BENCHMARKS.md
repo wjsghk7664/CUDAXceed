@@ -185,9 +185,9 @@ Verified parity: `cos >= 0.999978`, `max_spill_bytes = 0`.
 
 ### 5.4 XQ v2.2 (`VXQ v2.1` / `ATXQ v2` / `TXQ v1` + `XQ-Forge v2.2`): `Qwen3-8B` Quality & Real-Silicon Speed
 
-All `Qwen3-8B` (36 layers / 252 linear projections, `Q8_0` LM head) checkpoints were quantized with `XQ-Forge v2.2` (Block-ActOrder Schur-Complement LDLQ + Asymmetric GPTAQ + `+0 B` Dimensionless Multiplicative-Gain E2E Forward-KL Healing on strictly disjoint `wiki.train.raw`, `64 × 2048 = 131,072` tokens) and evaluated on the full `146`-chunk (`299,078`-token) `wiki.test.raw` split (`seq = 2048`). All 9 GPU architectures (`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) compile with `0 B` register spills (`40–57 regs`, `<= 8.5 KiB` SMEM).
+All `Qwen3-8B` (36 layers / 252 linear projections, `Q8_0` LM head) checkpoints were quantized with `XQ-Forge v2.2` (Block-ActOrder Schur-Complement LDLQ + Asymmetric GPTAQ `asym_alpha=0.25` + `+0 B` Dimensionless Multiplicative-Gain E2E Forward-KL Healing on strictly disjoint `wiki.train.raw`, `64 × 2048 = 131,072` tokens) and evaluated on `wiki.test.raw` (`299,078` total BPE tokens → `146` non-overlapping `2048`-token chunks = `299,008` input tokens with trailing `70` tokens dropped; `146 × 2047 = 298,862` scored next-token targets for both PPL and full-vocab Top-64+tail Forward-KL). All 72 instantiations of the `TXQ v1` Roofline decode kernel (`k_txq_dp4a_m1_splitk` in `src/dense/kern/gpu_xq_v22.cuh`) across all 9 GPU architectures (`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) compile with `0 B` register spills (`40–57 regs`, `<= 8,704 B` SMEM).
 
-#### 5.4.1 `Qwen3-8B` WikiText-2 Test Quality (`seq = 2048`, `146` Chunks = `299,078` Tokens)
+#### 5.4.1 `Qwen3-8B` WikiText-2 Test Quality (`seq = 2048`, `146` Chunks = `299,008` Input / `298,862` Scored Tokens)
 
 | Configuration | Eff. `bpw` | GGUF Size | Scale Mode | Pre-Heal PPL | Pre-Heal Test KL | Post `+0 B` Heal PPL | Post-Heal Test KL |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |

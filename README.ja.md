@@ -43,11 +43,11 @@
   - 5 つのネイティブアーキテクチャパック（`volta`、`turing`、`ampere`、`ada`、`blackwell`）を 1 本のファットバイナリに収録し、実行時に GPU ごとに独立ディスパッチします（`RankRoute` + `PerDeviceOnce`、グローバル静的 CUDA キャッシュゼロ）。
   - 汎用 `portable` パックにより Pascal（`sm_61`）や未特化組み合わせもそのまま動作します（`✅ Portable Compat`）。
 - **外部ランタイム依存ゼロと専用量子化コーデック**：
-  - 自己完結型 C++20/CUDA Tensor Core PTX/SASS（`HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` ビットスライス `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + フルレート `FP8 E4M3/128` QMMA、Blackwell 第 5 世代 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`、さらに **XQ v2.2** 9 アーキテクチャ `0`-スピルスイート：`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117` を Dense・MoE・CPU AVX2 オフロード・`TP=2/4` NVLink・`DFlash-2` 共有ヘッドまで統合）と 3 階層 `VRAM ↔ RAM ↔ NVMe SSD` オフロードを内蔵。
+  - 自己完結型 C++20/CUDA Tensor Core PTX/SASS（`HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` ビットスライス `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + フルレート `FP8 E4M3/128` QMMA、Blackwell 第 5 世代 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`、さらに **XQ v2.2**：`VXQ v2.1` `80..92`・`ATXQ v2` `96..108` を Dense・MoE・CPU AVX2 オフロード・`TP=2/4` NVLink・`DFlash-2` に、`TXQ v1` `112..117` を Dense・CPU AVX2 オフロード・`TP=2/4` NVLink・`DFlash-2` に統合）と 3 階層 `VRAM ↔ RAM ↔ NVMe SSD` オフロードを内蔵。
   - ロスレス投機デコーディング（`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`）および OpenAI / Anthropic / Responses / Ollama マルチプロトコル HTTP サービングとアトミックな Router Mode ホットスワップに対応。
 
 > [!NOTE]
-> **量子化対応範囲**：実機検証済みの **`XQ v2.2`**（`VXQ v2.1`・`ATXQ v2`・`TXQ v1`、`0.5–6.0 bpw` + `XQ-Forge v2.2`、`sm_70..sm_120a`/`sm_103a` 全 9 アーキテクチャ `0 B` スピル、Dense + MoE）、`VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`MXFP8`、`NL3`/`NL4` および 30 種類以上の標準 GGUF フォーマットを提供します。専用 **`FITQ 2.0`** フォーマットは `v1.1` で対応予定です。
+> **量子化対応範囲**：実機検証済みの **`XQ v2.2`**（`VXQ v2.1` `80..92`・`ATXQ v2` `96..108` は Dense + MoE + CPU AVX2、`TXQ v1` `112..117` は Dense + CPU AVX2、`0.5–6.0 bpw` + `XQ-Forge v2.2`）、`VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`MXFP8`、`NL3`/`NL4` および 30 種類以上の標準 GGUF フォーマットを提供します。専用 **`FITQ 2.0`** フォーマットは `v1.1` で対応予定です。
 
 > [!NOTE]
 > **スコープ境界**：動画拡散推論（Wan 2.1/2.2 向け **[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)**）は LLM/VLM コア外の独立リポジトリとして保守されます。
@@ -272,7 +272,7 @@ flowchart TD
 
 | 柱 | 内蔵機能の概要 |
 | :--- | :--- |
-| **70+ 重みフォーマットとネイティブコーデック** | **XQ v2.2**（`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117` — Dense・MoE・9 アーキテクチャ `0`-スピル・CPU AVX2・`TP=2/4`・`DFlash-2`）、Volta `VTQ 1.0`、Turing `TuringQ TQ4`、公式 `FITQ 1.0`、`FITQ-128`、Blackwell `NVFP4`/`MXFP4`/`MXFP8`、`NL3`/`NL4`、30+ GGUF、生 SafeTensors *（`FITQ 2.0` は `v1.1` で対応予定）* |
+| **70+ 重みフォーマットとネイティブコーデック** | **XQ v2.2**（`VXQ v2.1` `80..92`・`ATXQ v2` `96..108` — Dense・MoE・CPU AVX2・`TP=2/4`・`DFlash-2`；`TXQ v1` `112..117` — Dense・CPU AVX2・`TP=2/4`・`DFlash-2`）、Volta `VTQ 1.0`、Turing `TuringQ TQ4`、公式 `FITQ 1.0`、`FITQ-128`、Blackwell `NVFP4`/`MXFP4`/`MXFP8`、`NL3`/`NL4`、30+ GGUF、生 SafeTensors *（`FITQ 2.0` は `v1.1` で対応予定）* |
 | **ロスレス投機デコーディングと品質ガード** | 厳密ロスレス既定（`--mode default`）、`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`、Grammar Jump-Forward、`--lang-guard`、`--ko-en-penalty`、`--reasoning-replay` |
 | **3 階層メモリ・KV キャッシュ・異種マルチ GPU** | `VRAM ↔ RAM ↔ NVMe`、3-Way ハイブリッド、1× `mmap`、PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`、7 種の KV モード、Paged Radix FP4 KV、`HiCache`、クロスアーキテクチャ `RankRoute` + `PeerLinkPolicy` |
 | **本番向けマルチプロトコルサービングと VLM** | OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`）、Anthropic（`/v1/messages`、`/count_tokens`）、Ollama（`/api/*`）、Prometheus（`/metrics`）、アトミック Router Mode ホットスワップ、27L/50L Vision、実行時 LoRA |

@@ -2363,7 +2363,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
 }
 
 int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer, bool all_vram) {
-  if ((vx::quant::fitq::is_fitq(gu_type) || vx::kern::xq_k::is_xq_blk128(gu_type)) && (d.H % 128) != 0) return 0;
+  if (needs_r128_act(gu_type) && (d.H % 128) != 0) return 0;
   static const bool av_q8 = [] {
     const char* e = std::getenv("VX_HC3_ALL_VRAM_Q8");
     return !e || !*e || std::atoi(e) != 0;

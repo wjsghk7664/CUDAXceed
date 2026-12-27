@@ -427,7 +427,9 @@ inline bool launch_xq_hopper_fp8_prefill_sm90(
   int m_chunk = M;
   if (al256(static_cast<size_t>(M) * K) + al256(static_cast<size_t>(M) * nb * sizeof(float)) + want_w > scratch_bytes) {
     const size_t budget = (scratch_bytes > want_w + 512ull) ? (scratch_bytes - want_w - 512ull) : 0ull;
-    m_chunk = std::clamp(static_cast<int>(budget / row_b) & ~127, 64, M);
+    const int mc = static_cast<int>(budget / row_b) & ~127;
+    if (mc < 64 || M < 64) return false;
+    m_chunk = std::min(mc, M);
   }
   const size_t ac_b = al256(static_cast<size_t>(m_chunk) * K);
   const size_t as_b = al256(static_cast<size_t>(m_chunk) * nb * sizeof(float));

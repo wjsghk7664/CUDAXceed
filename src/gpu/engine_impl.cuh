@@ -5327,7 +5327,7 @@ struct Engine::Impl {
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,
-        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu),
+        kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
         true, rp_gum == 2, shg_w, shg_type);
     ck();
     return true;
@@ -5427,7 +5427,7 @@ struct Engine::Impl {
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,
-          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu),
+          kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
           true, rp_gum == 2,
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();

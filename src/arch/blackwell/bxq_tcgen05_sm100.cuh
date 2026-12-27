@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "arch/blackwell/bxq_xq_mxfp8_sm120.cuh"
 #include "gpu/arch_policy.cuh"
@@ -392,13 +394,15 @@ inline bool launch_xq_tcgen05_mxfp8_sm100(
       d_b_codes, d_b_scales, N_strip, K, row_offset,
       d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
   if (err != cudaSuccess) {
-    (void)cudaGetLastError();
-    return false;
+    throw std::runtime_error(
+        std::string("bxq_tcgen05: cudaLaunchKernelEx failed: ") + cudaGetErrorString(err));
   }
   return true;
 }
 
 // End-to-end Blackwell DC/Ultra (`sm_100a` B200 / `sm_103a` B300) XQ v2.2 -> MXFP8 2-CTA `tcgen05` Prefill Driver.
+// Disabled by default until `k_bxq_tcgen05_mxfp8_2cta_sm100` 2-WG TMEM epilogue coordinate mapping is
+// corrected and silicon-verified on B200/B300; callers fall through to the verified IMMA/cuBLAS path.
 template <typename ActT, typename OutSegT, typename UnpackStripFn>
 inline bool launch_xq_tcgen05_prefill_sm100(
     cudaStream_t stream,
@@ -407,64 +411,76 @@ inline bool launch_xq_tcgen05_prefill_sm100(
     const OutSegT& out_segs, bool accumulate,
     void* d_scratch, size_t scratch_bytes,
     UnpackStripFn&& unpack_strip_fn) {
-  if (!vx::gpu::compiled_binary_has_sm100a_tcgen05(stream)) return false;
-  if (!d_scratch || N_total <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 || (N_total % row_align) != 0) return false;
-  if (!d_x_rot_f16 && !d_xq) return false;
+  constexpr bool kBxqTcgen05PrefillEnabled = false;
+  if constexpr (!kBxqTcgen05PrefillEnabled) {
+    (void)stream; (void)N_total; (void)K; (void)row_align;
+    (void)d_x_rot_f16; (void)d_xq; (void)M; (void)out_segs; (void)accumulate;
+    (void)d_scratch; (void)scratch_bytes; (void)unpack_strip_fn;
+    return false;
+  } else {
+    if (!vx::gpu::compiled_binary_has_sm100a_tcgen05(stream)) return false;
+    if (!d_scratch || N_total <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 || (N_total % row_align) != 0) return false;
+    if (!d_x_rot_f16 && !d_xq) return false;
 
-  auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
-  const int nb = K >> 7;
-  const size_t row_w_bytes = static_cast<size_t>(K) + static_cast<size_t>(K >> 5);
-  const int align_strip = std::max(256, row_align);
-  const size_t min_w_bytes = al256(static_cast<size_t>(align_strip) * K) +
-                             al256(static_cast<size_t>(align_strip) * (K >> 5)) + 512ull;
-  if (scratch_bytes <= min_w_bytes + 4096ull) return false;
+    auto al256 = [](size_t n) { return (n + 255ull) & ~size_t(255ull); };
+    const int nb = K >> 7;
+    const size_t row_w_bytes = static_cast<size_t>(K) + static_cast<size_t>(K >> 5);
+    const int align_strip = std::max(256, row_align);
+    const size_t min_w_bytes = al256(static_cast<size_t>(align_strip) * K) +
+                               al256(static_cast<size_t>(align_strip) * (K >> 5)) + 512ull;
+    if (scratch_bytes <= min_w_bytes + 4096ull) return false;
 
-  const size_t want_w_rows = static_cast<size_t>(std::min(N_total, 2048));
-  const size_t want_w_bytes = std::max<size_t>(
-      min_w_bytes,
-      std::min<size_t>(scratch_bytes / 2ull,
-                       al256(want_w_rows * K) + al256(want_w_rows * (K >> 5)) + 512ull));
-  int m_chunk = M;
-  if (al256(static_cast<size_t>(M) * K) + al256(static_cast<size_t>(M) * (K >> 5)) + want_w_bytes > scratch_bytes) {
-    const size_t budget = (scratch_bytes > want_w_bytes + 512ull) ? (scratch_bytes - want_w_bytes - 512ull) : 0ull;
-    m_chunk = std::clamp(static_cast<int>(budget / row_w_bytes) & ~255, 256, M);
-  }
-  const size_t ac_b = al256(static_cast<size_t>(m_chunk) * K);
-  const size_t as_b = al256(static_cast<size_t>(m_chunk) * (K >> 5));
-  if (scratch_bytes <= ac_b + as_b + min_w_bytes) return false;
-  const int strip_rows = static_cast<int>((scratch_bytes - ac_b - as_b - 512ull) / row_w_bytes) & ~(align_strip - 1);
-  if (strip_rows < align_strip) return false;
-
-  uint8_t* d_a_codes = static_cast<uint8_t*>(d_scratch);
-  uint8_t* d_a_scales = d_a_codes + ac_b;
-  uint8_t* d_w_base = d_a_codes + ac_b + as_b;
-
-  auto quant_act = [&](int m0, int mc) {
-    const int q_grid = std::min(2048, (mc * nb + 7) / 8);
-    if (d_x_rot_f16) {
-      axd::kern::mxfp8_gpu::k_quantize_act_mxfp8_sm120<__half><<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
-          d_x_rot_f16 + static_cast<size_t>(m0) * K, K, mc, K, d_a_codes, d_a_scales);
-    } else {
-      axd::kern::bxq_sm120::k_quantize_fitq_act128_mxfp8_sm120<ActT><<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
-          d_xq + static_cast<size_t>(m0) * nb, mc, K, d_a_codes, d_a_scales);
+    const size_t want_w_rows = static_cast<size_t>(std::min(N_total, 2048));
+    const size_t want_w_bytes = std::max<size_t>(
+        min_w_bytes,
+        std::min<size_t>(scratch_bytes / 2ull,
+                         al256(want_w_rows * K) + al256(want_w_rows * (K >> 5)) + 512ull));
+    int m_chunk = M;
+    if (al256(static_cast<size_t>(M) * K) + al256(static_cast<size_t>(M) * (K >> 5)) + want_w_bytes > scratch_bytes) {
+      const size_t budget = (scratch_bytes > want_w_bytes + 512ull) ? (scratch_bytes - want_w_bytes - 512ull) : 0ull;
+      const int mc = static_cast<int>(budget / row_w_bytes) & ~255;
+      if (mc < 256 || M < 256) return false;
+      m_chunk = std::min(mc, M);
     }
-  };
+    const size_t ac_b = al256(static_cast<size_t>(m_chunk) * K);
+    const size_t as_b = al256(static_cast<size_t>(m_chunk) * (K >> 5));
+    if (scratch_bytes <= ac_b + as_b + min_w_bytes) return false;
+    const int strip_rows = static_cast<int>((scratch_bytes - ac_b - as_b - 512ull) / row_w_bytes) & ~(align_strip - 1);
+    if (strip_rows < align_strip) return false;
 
-  for (int m0 = 0; m0 < M; m0 += m_chunk) {
-    const int mc = std::min(m_chunk, M - m0);
-    quant_act(m0, mc);
-    for (int r0 = 0; r0 < N_total; r0 += strip_rows) {
-      const int n_strip = std::min(strip_rows, N_total - r0);
-      const size_t wc_b = al256(static_cast<size_t>(n_strip) * K);
-      uint8_t* d_w_codes = d_w_base;
-      uint8_t* d_w_scales = d_w_base + wc_b;
-      unpack_strip_fn(r0, n_strip, d_w_codes, d_w_scales);
-      launch_xq_tcgen05_mxfp8_sm100<OutSegT>(
-          stream, d_w_codes, d_w_scales, n_strip, K, r0,
-          d_a_codes, d_a_scales, mc, out_segs, accumulate, m0);
+    uint8_t* d_a_codes = static_cast<uint8_t*>(d_scratch);
+    uint8_t* d_a_scales = d_a_codes + ac_b;
+    uint8_t* d_w_base = d_a_codes + ac_b + as_b;
+
+    auto quant_act = [&](int m0, int mc) {
+      const int q_grid = std::min(2048, (mc * nb + 7) / 8);
+      if (d_x_rot_f16) {
+        axd::kern::mxfp8_gpu::k_quantize_act_mxfp8_sm120<__half><<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
+            d_x_rot_f16 + static_cast<size_t>(m0) * K, K, mc, K, d_a_codes, d_a_scales);
+      } else {
+        axd::kern::bxq_sm120::k_quantize_fitq_act128_mxfp8_sm120<ActT><<<static_cast<unsigned>(q_grid), 256, 0, stream>>>(
+            d_xq + static_cast<size_t>(m0) * nb, mc, K, d_a_codes, d_a_scales);
+      }
+    };
+
+    for (int m0 = 0; m0 < M; m0 += m_chunk) {
+      const int mc = std::min(m_chunk, M - m0);
+      quant_act(m0, mc);
+      for (int r0 = 0; r0 < N_total; r0 += strip_rows) {
+        const int n_strip = std::min(strip_rows, N_total - r0);
+        const size_t wc_b = al256(static_cast<size_t>(n_strip) * K);
+        uint8_t* d_w_codes = d_w_base;
+        uint8_t* d_w_scales = d_w_base + wc_b;
+        unpack_strip_fn(r0, n_strip, d_w_codes, d_w_scales);
+        if (!launch_xq_tcgen05_mxfp8_sm100<OutSegT>(
+                stream, d_w_codes, d_w_scales, n_strip, K, r0,
+                d_a_codes, d_a_scales, mc, out_segs, accumulate, m0)) {
+          throw std::runtime_error("bxq_tcgen05: unexpected precondition failure during strip prefill");
+        }
+      }
     }
+    return true;
   }
-  return true;
 }
 
 }  // namespace vx::arch::blackwell_dc

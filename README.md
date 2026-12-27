@@ -43,11 +43,11 @@
   - All 5 native architecture packs (`volta`, `turing`, `ampere`, `ada`, `blackwell`) compile into one fat binary and dispatch at runtime per GPU (`RankRoute` + `PerDeviceOnce`, zero global static CUDA caches).
   - The universal `portable` pack runs Pascal (`sm_61`) and unspecialized combinations out-of-the-box (`✅ Portable Compat`).
 - **Zero External Runtime Frameworks & Dedicated Quantization Codecs**:
-  - Self-contained C++20/CUDA Tensor Core PTX/SASS (`HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` bit-sliced `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + full-rate `FP8 E4M3/128` QMMA, Blackwell 5th-gen `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`, plus full **XQ v2.2** 9-architecture `0`-spill suite: `VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117` across Dense, MoE, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2` shared head) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
+  - Self-contained C++20/CUDA Tensor Core PTX/SASS (`HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` bit-sliced `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + full-rate `FP8 E4M3/128` QMMA, Blackwell 5th-gen `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`, plus **XQ v2.2**: `VXQ v2.1` `80..92` & `ATXQ v2` `96..108` across Dense, MoE, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`, and `TXQ v1` `112..117` across Dense, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
   - Lossless speculative decoding (`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`) and multi-protocol OpenAI / Anthropic / Responses / Ollama HTTP serving with atomic Router Mode hot-swap.
 
 > [!NOTE]
-> **Quantization Coverage**: Ships with verified **`XQ v2.2`** (`VXQ v2.1`, `ATXQ v2`, `TXQ v1` across `0.5–6.0 bpw` with `XQ-Forge v2.2`, `0 B` spill across `sm_70..sm_120a`/`sm_103a`, Dense + MoE), `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `MXFP8`, `NL3`/`NL4`, and 30+ standard GGUF formats. Dedicated **`FITQ 2.0`** format support is scheduled for `v1.1`.
+> **Quantization Coverage**: Ships with verified **`XQ v2.2`** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` for Dense + MoE + CPU AVX2; `TXQ v1` `112..117` for Dense + CPU AVX2; `0.5–6.0 bpw` with `XQ-Forge v2.2`), `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `MXFP8`, `NL3`/`NL4`, and 30+ standard GGUF formats. Dedicated **`FITQ 2.0`** format support is scheduled for `v1.1`.
 
 > [!NOTE]
 > **Scope Boundary**: Video diffusion inference (**[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)** for Wan 2.1/2.2) is maintained as a standalone repository outside the LLM/VLM core.
@@ -272,7 +272,7 @@ flowchart TD
 
 | Pillar | Summary of Built-In Capabilities |
 | :--- | :--- |
-| **70+ Weight Formats & Native Codecs** | **XQ v2.2** (`VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117` — Dense, MoE, 9-arch `0`-spill, CPU AVX2, `TP=2/4`, `DFlash-2`), Volta `VTQ 1.0`, Turing `TuringQ TQ4`, Official `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 30+ GGUF, raw SafeTensors *(`FITQ 2.0` scheduled for `v1.1`)* |
+| **70+ Weight Formats & Native Codecs** | **XQ v2.2** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` — Dense, MoE, CPU AVX2, `TP=2/4`, `DFlash-2`; `TXQ v1` `112..117` — Dense, CPU AVX2, `TP=2/4`, `DFlash-2`), Volta `VTQ 1.0`, Turing `TuringQ TQ4`, Official `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 30+ GGUF, raw SafeTensors *(`FITQ 2.0` scheduled for `v1.1`)* |
 | **Lossless Speculative Decoding & Quality** | Strict lossless default (`--mode default`), `DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`, Grammar Jump-Forward, `--lang-guard`, `--ko-en-penalty`, `--reasoning-replay` |
 | **3-Tier Memory, KV Cache & Heterogeneous Multi-GPU** | `VRAM ↔ RAM ↔ NVMe`, 3-Way Hybrid, 1× `mmap`, PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`, 7 KV modes, Paged Radix FP4 KV, `HiCache`, cross-arch `RankRoute` + `PeerLinkPolicy` |
 | **Production Multi-Protocol Serving & VLM** | OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`), Anthropic (`/v1/messages`, `/count_tokens`), Ollama (`/api/*`), Prometheus (`/metrics`), atomic Router Mode hot-swap, 27L/50L Vision, Runtime LoRA |

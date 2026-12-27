@@ -374,7 +374,8 @@ inline bool launch_xq_mxfp8_prefill_sm120(
     if (m_chunk >= 128) m_chunk &= ~127;
     else if (m_chunk >= 64) m_chunk &= ~63;
     else m_chunk &= ~31;
-    m_chunk = std::clamp(m_chunk, 32, M);
+    if (m_chunk < 32 || M < 32) return false;
+    m_chunk = std::min(m_chunk, M);
   }
   const size_t ac_b = al256(static_cast<size_t>(m_chunk) * K);
   const size_t as_b = al256(static_cast<size_t>(m_chunk) * (K >> 5));

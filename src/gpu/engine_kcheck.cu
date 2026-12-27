@@ -892,6 +892,63 @@ void check_tc2_16816(Checker& ck, int device, bool timing) {
       std::vector<float> got_hc1(static_cast<size_t>(n_used) * n_embd);
       VX_CK(cudaMemcpy(got_hc1.data(), ddbuf, got_hc1.size() * sizeof(float), cudaMemcpyDeviceToHost));
 
+      // 3b) Regression: fused route+prep (`launch_fused_route_prep_ep4` with `needs_r128_act`) + `skip_prep=true`
+      //     must match non-fused `skip_prep=false` bit-for-bit on VXQ/ATXQ!
+      double rel_frp = 0.0;
+      {
+        Dims xdf{};
+        xdf.H = n_embd;
+        xdf.ff = n_ff;
+        xdf.n_expert = 8;
+        xdf.n_used = 8;
+        std::vector<void*> frp_allocs;
+        auto frp_alloc = [&](size_t bytes) -> void* {
+          void* p = nullptr;
+          VX_CK(cudaMalloc(&p, bytes));
+          frp_allocs.push_back(p);
+          return p;
+        };
+        const hc3::Scratch sc_f = hc3::make_scratch(frp_alloc, 1, xdf);
+        std::vector<float> hrlog(8), hshl(1, 0.25f);
+        for (int e = 0; e < 8; ++e) hrlog[e] = 1.0f - 0.05f * static_cast<float>(e);
+        uint64_t hvptr[8];
+        for (int e = 0; e < 8; ++e) hvptr[e] = reinterpret_cast<uint64_t>((e & 1) ? dblob1 : dblob0);
+        float* d_rlog_f = dev_copy(hrlog.data(), hrlog.size() * sizeof(float));
+        float* d_shl_f = dev_copy(hshl.data(), hshl.size() * sizeof(float));
+        uint64_t* d_vptr_f = dev_copy(hvptr, sizeof(hvptr));
+        int32_t* d_ch_f = static_cast<int32_t*>(frp_alloc(8 * sizeof(int32_t)));
+        float* d_wt_f = static_cast<float*>(frp_alloc(8 * sizeof(float)));
+        float* d_sg_f = static_cast<float*>(frp_alloc(sizeof(float)));
+        uint64_t* d_cp_f = static_cast<uint64_t*>(frp_alloc(8 * sizeof(uint64_t)));
+        float* d_h_f = static_cast<float*>(frp_alloc(8 * n_ff * sizeof(float)));
+        float* d_d_fused = static_cast<float*>(frp_alloc(8 * n_embd * sizeof(float)));
+        float* d_d_plain = static_cast<float*>(frp_alloc(8 * n_embd * sizeof(float)));
+        VX_CK(cudaMemset(d_d_fused, 0, 8 * n_embd * sizeof(float)));
+        VX_CK(cudaMemset(d_d_plain, 0, 8 * n_embd * sizeof(float)));
+
+        hc3::launch_fused_route_prep_ep4(
+            1, dhdr_1, d_rlog_f, d_shl_f, 0, d_vptr_f, 0, 8,
+            d_ch_f, d_wt_f, d_sg_f, d_cp_f, nullptr, sc_f, dx_hc, xdf, nullptr,
+            hc3::needs_r128_act(xtype), nullptr, T_F32, false);
+        hc3::launch(xtype, xtype, dhdr_1, d_cp_f, slab, dn_rb, dx_hc, xdf, d_h_f, d_d_fused, 8, sc_f, nullptr, -1, true, true, nullptr);
+        hc3::launch(xtype, xtype, dhdr_1, d_cp_f, slab, dn_rb, dx_hc, xdf, d_h_f, d_d_plain, 8, sc_f, nullptr, -1, true, false, nullptr);
+        VX_CK(cudaGetLastError());
+        std::vector<float> hf(8 * n_embd), hp(8 * n_embd);
+        VX_CK(cudaMemcpy(hf.data(), d_d_fused, hf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy(hp.data(), d_d_plain, hp.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        double se_f = 0.0, sr_f = 0.0;
+        for (size_t i = 0; i < hf.size(); ++i) {
+          const double d = static_cast<double>(hf[i]) - static_cast<double>(hp[i]);
+          se_f += d * d;
+          sr_f += static_cast<double>(hp[i]) * static_cast<double>(hp[i]);
+        }
+        rel_frp = std::sqrt(se_f / std::max(sr_f, 1e-12));
+        cudaFree(d_rlog_f);
+        cudaFree(d_shl_f);
+        cudaFree(d_vptr_f);
+        for (void* p : frp_allocs) cudaFree(p);
+      }
+
       double rel_ex2 = 0.0, rel_hc4 = 0.0, rel_hc1 = 0.0;
       for (int c : {0, 1, 5}) {
         const int r = c / n_used;
@@ -991,10 +1048,10 @@ void check_tc2_16816(Checker& ck, int device, bool timing) {
 
       const bool ok = (deq_diffs == 0) && (gemv_inv_diffs == 0) && (gemv_err < 1e-5) &&
                       (rel_ex2 < 1e-4) && (rel_hc4 < 2.5e-2) && (rel_hc1 < 2.5e-2) &&
-                      (rel_pf < 2e-4) && (rel_fx < 1.5e-2);
-      ck.line(ok, std::format("xq-v22-moe {:9} deq={} inv={} gemv={:.2e} ex2={:.2e} hc3(4/1)={:.2e}/{:.2e} pf(hilo/fx)={:.2e}/{:.2e}",
+                      (rel_frp < 1e-5) && (rel_pf < 2e-4) && (rel_fx < 1.5e-2);
+      ck.line(ok, std::format("xq-v22-moe {:9} deq={} inv={} gemv={:.2e} ex2={:.2e} hc3(4/1/frp)={:.2e}/{:.2e}/{:.2e} pf(hilo/fx)={:.2e}/{:.2e}",
                               ggml_type_name(static_cast<uint32_t>(xtype)), deq_diffs, gemv_inv_diffs, gemv_err,
-                              rel_ex2, rel_hc4, rel_hc1, rel_pf, rel_fx));
+                              rel_ex2, rel_hc4, rel_hc1, rel_frp, rel_pf, rel_fx));
 
       cudaFree(dtl);
       cudaFree(dnt);

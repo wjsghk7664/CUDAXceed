@@ -8883,17 +8883,8 @@ inline void dispatch_vxq2_linear_typed(
   }
   const int cc = current_device_cc();
   const int cc_maj = cc / 10;
-  // 1a) Blackwell DC/Ultra sm_100a/sm_103a (B200/B300) 2-CTA tcgen05 MXFP8 Prefill (3,981 TFLOPS)
-  if (allow_tc && !force_wmma_fp16 && (cc == 100 || cc == 103) && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
-      d_w_unpack_scratch != nullptr && vx::arch::blackwell_dc::launch_xq_tcgen05_prefill_sm100<FitqAct128, OutSeg4>(
-          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
-          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
-            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
-            bxq_sm120::k_unpack_vxq2_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
-                d_w, N, r0, n_strip, K, w_codes, w_scales);
-          })) {
-    return;
-  }
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a tcgen05 prefill is disabled pending B200/B300 TMEM epilogue verification
+  //     (routes through the verified IMMA/cuBLAS fallback below).
   // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill (822-1,060 TFLOPS FP32-accum; bypasses GeForce 0.50x plain-FP8 fuse!)
   if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
       d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
@@ -9011,17 +9002,8 @@ inline void dispatch_atxq_linear_typed(
     return;
   }
   const int cc = current_device_cc();
-  // 1a) Blackwell DC/Ultra sm_100a/sm_103a (B200/B300) 2-CTA tcgen05 MXFP8 Prefill (3,981 TFLOPS)
-  if (allow_tc && !force_wmma_fp16 && (cc == 100 || cc == 103) && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
-      d_w_unpack_scratch != nullptr && vx::arch::blackwell_dc::launch_xq_tcgen05_prefill_sm100<FitqAct128, OutSeg4>(
-          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
-          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
-            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
-            bxq_sm120::k_unpack_atxq_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
-                d_w, N, r0, n_strip, K, w_codes, w_scales);
-          })) {
-    return;
-  }
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a tcgen05 prefill is disabled pending B200/B300 TMEM epilogue verification
+  //     (routes through the verified IMMA/cuBLAS fallback below).
   // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill (822-1,060 TFLOPS FP32-accum!)
   if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
       d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
@@ -9142,17 +9124,8 @@ inline void dispatch_txq_linear_typed(
     return;
   }
   const int cc = current_device_cc();
-  // 1a) Blackwell DC/Ultra sm_100a/sm_103a (B200/B300) 2-CTA tcgen05 MXFP8 Prefill for TXQ v1!
-  if (allow_tc && !force_wmma_fp16 && (cc == 100 || cc == 103) && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
-      d_w_unpack_scratch != nullptr && vx::arch::blackwell_dc::launch_xq_tcgen05_prefill_sm100<FitqAct128, OutSeg4>(
-          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
-          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
-            const int up_grid = std::min(2048, ((n_strip >> 4) * (K >> 5) + 7) / 8);
-            bxq_sm120::k_unpack_txq_strip_mxfp8_sm120<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
-                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
-          })) {
-    return;
-  }
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a tcgen05 prefill is disabled pending B200/B300 TMEM epilogue verification
+  //     (routes through the verified IMMA/cuBLAS fallback below).
   // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill for TXQ v1!
   if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
       d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(

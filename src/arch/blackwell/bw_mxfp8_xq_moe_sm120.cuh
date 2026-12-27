@@ -270,7 +270,8 @@ inline bool launch_bw_pf_xq_mxfp8(
   if (hilo || !is_blackwell_sm12x(cc)) return false;
   if (!vx::kern::xq_k::is_xq_blk128(xtype)) return false;
   if (a.K <= 0 || (a.K & 127) != 0 || a.M <= 0 || !a.xh || !a.xs) return false;
-  static const int env_on = bw_env_int("VX_BW_XQ_MXFP8_PF", 1);
+  // Opt-in until sm_120a silicon quality & PF_OUT_FX tolerance are validated (default uses exact FP16-accum XQ prefill).
+  static const int env_on = bw_env_int("VX_BW_XQ_MXFP8_PF", 0);
   if (env_on == 0) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
