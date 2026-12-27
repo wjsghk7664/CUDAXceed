@@ -185,7 +185,7 @@
 
 ### 5.4 XQ v2.2 (`VXQ v2.1` / `ATXQ v2` / `TXQ v1` + `XQ-Forge v2.2`): `Qwen3-8B` 품질 및 실제 실리콘 속도
 
-모든 `Qwen3-8B` (36레이어 / 252개 선형 행렬, `Q8_0` LM 헤드) 체크포인트는 `XQ-Forge v2.2`(Block-ActOrder 슈어 보수 LDLQ + 비대칭 GPTAQ `asym_alpha=0.25` + 완전 분리 `wiki.train.raw` `64 × 2048 = 131,072` 토큰 기반 `+0 B` 무차원 곱셈 게인 E2E Forward-KL 힐링)로 양자화하고, `wiki.test.raw`(원본 `299,078` BPE 토큰 → 비중복 `146 × 2048 = 299,008` 입력 토큰, 마지막 `70` 토큰 제외; PPL 및 전 어휘 Top-64+꼬리 Forward-KL 채점 분모 `146 × 2047 = 298,862` 다음 토큰 예측)에서 평가했습니다. `TXQ v1` 루프라인 디코드 커널(`src/dense/kern/gpu_xq_v22.cuh` `k_txq_dp4a_m1_splitk`)의 전 9개 GPU 아키텍처(`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) 72개 특수화 인스턴스 전부가 `0 B` 레지스터 스필(`40–57 regs`, `<= 8,704 B` SMEM)로 컴파일됩니다.
+모든 `Qwen3-8B` (36레이어 / 252개 선형 행렬, `Q8_0` LM 헤드) 체크포인트는 `XQ-Forge v2.2`(Block-ActOrder 슈어 보수 LDLQ + 비대칭 GPTAQ `asym_alpha=0.25` + 완전 분리 `wiki.train.raw` `64 × 2048 = 131,072` 토큰 기반 `+0 B` 무차원 곱셈 게인 E2E Forward-KL 힐링)로 양자화하고, `wiki.test.raw`(원본 `299,078` BPE 토큰 → 비중복 `146 × 2048 = 299,008` 입력 토큰, 마지막 `70` 토큰 제외; PPL 및 전 어휘 Top-64+꼬리 Forward-KL 채점 분모 `146 × 2047 = 298,862` 다음 토큰 예측)에서 평가했습니다. `TXQ v1` 루프라인 디코드 커널(`src/dense/kern/gpu_xq_v22.cuh` `k_txq_dp4a_gemv<KS, 1, NWARPS, ..., SK>`, `KS=3..8`, `(NWARPS, SK) ∈ {(1,1),(2,1),(4,1),(8,1),(8,3)}`)의 전 9개 GPU 아키텍처(`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) `M=1` 특수화 270개 인스턴스 전부가 `0 B` 레지스터 스필(`39–66 regs`, `<= 8,704 B` SMEM)로 컴파일됩니다.
 
 #### 5.4.1 `Qwen3-8B` WikiText-2 테스트 품질 (`seq = 2048`, `146` 청크 = 입력 `299,008` / 채점 `298,862` 토큰)
 
