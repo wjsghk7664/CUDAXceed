@@ -112,7 +112,9 @@ inline constexpr bool df_is_vtq(uint32_t t) {
 }
 
 inline constexpr bool df_is_trellis128(uint32_t t) {
-  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+  return vx::quant::fitq::is_fitq(static_cast<int>(t)) ||
+         vx::quant::vtq::is_vtq(static_cast<int>(t)) ||
+         vx::ggml_is_xq_v22(t);
 }
 
 DeviceWeight2D df_upload_2d_tensor(const vx::gguf::ModelFiles& mf,
@@ -153,6 +155,20 @@ DeviceWeight2D df_upload_2d_tensor(const vx::gguf::ModelFiles& mf,
       kern::vtq_gpu::pack_vtq_qp(w.type, src, w.nrows, w.row_bytes, qp_buf.data(), w.ncols / 128);
     }
     AXD_DF_CK(cudaMemcpy(w.d_ptr, qp_buf.data(), total_b, cudaMemcpyHostToDevice));
+    w.fitq_sp = true;
+  } else if (allow_fitq_sp && vx::ggml_is_vxq2(w.type) && (w.ncols % 128 == 0)) {
+    std::vector<uint8_t> qp_buf(total_b);
+    const std::pair<const uint8_t*, int> one{src, w.nrows};
+    kern::xq_gpu::pack_vxq2_concat_qp(
+        w.type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), w.row_bytes, qp_buf.data(), w.ncols / 128);
+    AXD_DF_CK(cudaMemcpy(w.d_ptr, qp_buf.data(), total_b, cudaMemcpyHostToDevice));
+    w.fitq_sp = true;
+  } else if (allow_fitq_sp && vx::ggml_is_atxq(w.type) && (w.ncols % 128 == 0)) {
+    std::vector<uint8_t> al_buf(total_b);
+    const std::pair<const uint8_t*, int> one{src, w.nrows};
+    kern::xq_gpu::pack_atxq_concat_aligned(
+        w.type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), w.row_bytes, al_buf.data(), w.ncols / 128);
+    AXD_DF_CK(cudaMemcpy(w.d_ptr, al_buf.data(), total_b, cudaMemcpyHostToDevice));
     w.fitq_sp = true;
   } else if (allow_fitq_sp && vx::quant::nvfp4::is_nvfp4(static_cast<int>(w.type)) && (w.ncols % 64 == 0)) {
     std::vector<uint8_t> sp_buf(total_b);
@@ -225,6 +241,12 @@ bool df_try_upload_concat2_fitq_sp(const vx::gguf::ModelFiles& mf,
     } else {
       kern::vtq_gpu::pack_vtq_concat_qp(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
     }
+  } else if (vx::ggml_is_vxq2(out_w.type)) {
+    kern::xq_gpu::pack_vxq2_concat_qp(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
+  } else if (vx::ggml_is_atxq(out_w.type)) {
+    kern::xq_gpu::pack_atxq_concat_aligned(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
+  } else if (vx::ggml_is_txq(out_w.type)) {
+    return false;
   } else {
     kern::fitq_sp::pack_fitq_concat_sp(out_w.type, segs, out_w.row_bytes, sp_buf.data(), ncols / 128);
   }
@@ -2985,7 +3007,10 @@ struct DFlashDrafter::Impl {
   int32_t* d_slots_swa = nullptr;
   uint32_t* d_bidir_mask = nullptr;
   kern::gpu::FitqAct128* d_xq = nullptr;
+  float* d_x_rot = nullptr;
   __half* d_x_rot_f16 = nullptr;
+  bool any_xq_v22 = false;
+  bool need_xq_fp32_fallback = false;
   void* d_w_unpack_scratch = nullptr;
   size_t unpack_scratch_bytes = 0;
 
@@ -3153,10 +3178,6 @@ struct DFlashDrafter::Impl {
     if (!init_head.d_weight || init_head.n_vocab != target.spec().n_vocab) {
       vx::fail("DFlashDrafter: target rank {} does not expose a full shared LM head ({} != {})",
                tp_rank, init_head.n_vocab, target.spec().n_vocab);
-    }
-    if (!init_head.is_fitq1 && vx::ggml_is_xq_v22(init_head.type)) {
-      vx::fail("DFlashDrafter: XQ v2.2 shared LM head ({}) is not yet supported; keep output.weight in Q8_0/F16 or run with --drafter none",
-               vx::ggml_type_name(init_head.type));
     }
     if (spec.n_embd != target.spec().n_embd) {
       vx::fail("DFlash n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
@@ -3561,6 +3582,17 @@ struct DFlashDrafter::Impl {
       vx::fail("DFlashDrafter: target shared LM head uses AdaPair-S8 layout, which is not enabled on drafter device {}",
                device);
     }
+    auto note_xq_w = [&](uint32_t t, int nrows, bool is_sp) {
+      if (vx::ggml_is_xq_v22(t)) any_xq_v22 = true;
+      if (vx::ggml_is_vxq2(t) || vx::ggml_is_atxq(t)) {
+        if (!is_sp || (nrows & 7) != 0) need_xq_fp32_fallback = true;
+      } else if (vx::ggml_is_txq(t)) {
+        if (!is_sp || (nrows & 15) != 0) need_xq_fp32_fallback = true;
+      }
+    };
+    if (!head_view.is_fitq1) note_xq_w(head_view.type, head_view.n_vocab, head_view.fitq_sp);
+    note_xq_w(w_fc.type, w_fc.nrows, w_fc.fitq_sp);
+    if (has_selector) note_xq_w(w_sel_hidden.type, w_sel_hidden.nrows, w_sel_hidden.fitq_sp);
     bool any_fitq = (!head_view.is_fitq1 && df_type_is_fitq(head_view.type)) || df_type_is_fitq(w_fc.type) ||
                     (has_selector && df_type_is_fitq(w_sel_hidden.type));
     bool any_vtq = (!head_view.is_fitq1 && df_type_is_vtq(head_view.type)) || df_type_is_vtq(w_fc.type) ||
@@ -3581,6 +3613,7 @@ struct DFlashDrafter::Impl {
     for (const auto& lg : layers) {
       auto check_w = [&](const DeviceWeight2D& w) {
         if (!w.d_ptr) return;
+        note_xq_w(w.type, w.nrows, w.fitq_sp);
         if (df_type_is_fitq(w.type)) any_fitq = true;
         if (df_type_is_vtq(w.type)) any_vtq = true;
         if (is_raw_f16_fp(w.type)) any_raw_f16 = true;
@@ -3599,13 +3632,16 @@ struct DFlashDrafter::Impl {
     }
     fitq_uses_wmma = kern::gpu::device_prefers_wmma_fp16();
     use_wmma_fp16 = fitq_uses_wmma || any_vtq || any_raw_f16;
-    if ((any_fitq || any_vtq) && !fitq_uses_wmma) {
+    if (((any_fitq || any_vtq) && !fitq_uses_wmma) || any_xq_v22) {
       AXD_DF_CK(cudaMalloc(&d_xq, act_cap * max_nb128 * sizeof(kern::gpu::FitqAct128)));
+    }
+    if (need_xq_fp32_fallback) {
+      AXD_DF_CK(cudaMalloc(&d_x_rot, act_cap * max_nb128 * 128 * sizeof(float)));
     }
     if (use_wmma_fp16) {
       AXD_DF_CK(cudaMalloc(&d_x_rot_f16, act_cap * max_nb128 * 128 * sizeof(__half)));
     }
-    if (use_wmma_fp16 || any_std_ggml) {
+    if (use_wmma_fp16 || any_std_ggml || any_xq_v22) {
       size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         size_t min_ada = 0;
@@ -3782,7 +3818,7 @@ struct DFlashDrafter::Impl {
     cf(d_topk_s1_val); cf(d_topk_s1_idx); cf(d_topk_s1_lse);
     cf(d_cand_unary); cf(d_cand_ids); cf(d_row_mass);
     cf(d_cand_probs); cf(d_sel_hidden); cf(d_proposal);
-    cf(d_xq); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
+    cf(d_xq); cf(d_x_rot); cf(d_x_rot_f16); cf(d_w_unpack_scratch);
     cf(d_fitq1_i8); cf(d_fitq1_scale); cf(d_fitq1_sum); cf(d_fitq1_rot_tmp);
     cf(svd_head.d_vt_u8); cf(svd_head.d_vt_srow); cf(svd_head.d_u_u8); cf(svd_head.d_u_srow);
     cf(svd_head.d_z_f32); cf(svd_head.d_z_i8); cf(svd_head.d_z_scale); cf(svd_head.d_z_sum);
@@ -3876,7 +3912,8 @@ struct DFlashDrafter::Impl {
   }
 
   kern::gpu::FitqAct128* fitq_xq_dst(bool vtq_r64, int M = 16, bool allow_adapair = true, bool is_sp = true) const {
-    if (fitq_uses_wmma || d_xq == nullptr) return nullptr;
+    if (d_xq == nullptr) return nullptr;
+    if (fitq_uses_wmma) return (!vtq_r64 && any_xq_v22) ? d_xq : nullptr;
     if (!vtq_r64) return d_xq;
     if (!is_sp) return d_xq;  // Canonical (non-SP/non-QP) VTQ falls back to DP4A which requires d_xq even at M=1.
     if (allow_adapair && vx::arch::ada::device_uses_adapair_s8(-1, stream)) return d_xq;
@@ -3895,7 +3932,7 @@ struct DFlashDrafter::Impl {
   void quant_act(const float* d_in, int ncols, int M, bool vtq_r64 = false, bool allow_adapair = true, bool is_sp = true) {
     kern::gpu::launch_quantize_fitq_act(stream, d_in, ncols, M, ncols,
                                         fitq_xq_dst(vtq_r64, M, allow_adapair, is_sp),
-                                        nullptr, nullptr,
+                                        d_x_rot, nullptr,
                                         fitq_f16_dst(vtq_r64, M, allow_adapair),
                                         vtq_r64, allow_adapair);
   }
@@ -3906,7 +3943,7 @@ struct DFlashDrafter::Impl {
       kern::gpu::launch_rmsnorm_and_fitq_act(stream, d_in, D, d_norm_w, D, M, spec.rms_eps,
                                              /*add_unit_offset=*/false, d_out, D, nullptr, 0,
                                              fitq_xq_dst(vtq_r64, M, allow_adapair, is_sp),
-                                             nullptr, nullptr,
+                                             d_x_rot, nullptr,
                                              fitq_f16_dst(vtq_r64, M, allow_adapair),
                                              vtq_r64, nullptr, nullptr, nullptr, 0, allow_adapair);
     } else {
@@ -3919,7 +3956,7 @@ struct DFlashDrafter::Impl {
   void ensure_shared_act(uint32_t weight_type, const float* d_in, int ncols, int M,
                          DFlashSharedActState& st, bool allow_adapair = true, bool is_sp = true) {
     const bool eff_ada = allow_adapair && vx::arch::ada::device_uses_adapair_s8(-1, stream);
-    const auto plan = plan_dflash_shared_act(weight_type, use_wmma_fp16, fitq_uses_wmma, d_xq != nullptr, st, eff_ada, M);
+    const auto plan = plan_dflash_shared_act(weight_type, use_wmma_fp16, fitq_uses_wmma, d_xq != nullptr, st, eff_ada, M, any_xq_v22);
     const bool force_canon_xq = (!is_sp && df_type_is_vtq(weight_type) && !fitq_uses_wmma && d_xq != nullptr && st.xq != DFlashActXqKind::VtqQp);
     if ((plan.run_quant_act || force_canon_xq) && (ncols % 128 == 0)) {
       quant_act(d_in, ncols, M, df_type_is_vtq(weight_type), allow_adapair, is_sp);
@@ -3931,7 +3968,7 @@ struct DFlashDrafter::Impl {
     st = {};
     if (!df_type_is_trellis128(weight_type)) return;
     const bool eff_ada = allow_adapair && vx::arch::ada::device_uses_adapair_s8(-1, stream);
-    (void)plan_dflash_shared_act(weight_type, use_wmma_fp16, fitq_uses_wmma, d_xq != nullptr, st, eff_ada, M);
+    (void)plan_dflash_shared_act(weight_type, use_wmma_fp16, fitq_uses_wmma, d_xq != nullptr, st, eff_ada, M, any_xq_v22);
   }
 
   const __half* prepare_act_f16(uint32_t wtype, const float* d_in, int ncols, int M, bool allow_adapair = true) const {
@@ -3967,7 +4004,7 @@ struct DFlashDrafter::Impl {
     kern::gpu::launch_dense_linear_cuda(stream, w.type, w.d_ptr, w.row_bytes, w.nrows, w.ncols,
                                         d_in, w.ncols,
                                         fitq_xq_dst(is_vtq, M, w_ada, w.fitq_sp),
-                                        nullptr, nullptr, M, d_out, w.nrows,
+                                        d_x_rot, nullptr, M, d_out, w.nrows,
                                         accumulate, /*exact_fp32=*/false, /*allow_tc=*/true,
                                         act_f16, /*force_wmma_fp16=*/false,
                                         d_w_unpack_scratch, unpack_scratch_bytes, w.fitq_sp,
@@ -5065,13 +5102,13 @@ void DFlashDrafter::propose_block(int32_t root_token,
         kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
                                             head.n_vocab, s.n_embd, impl_->d_x_norm, s.n_embd,
                                             impl_->fitq_xq_dst(head_vtq, n_draft, head_ada, head.fitq_sp),
-                                            nullptr, nullptr, n_draft, impl_->d_logits, head.n_vocab,
+                                            impl_->d_x_rot, nullptr, n_draft, impl_->d_logits, head.n_vocab,
                                             /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                             head_f16,
                                             /*force_wmma_fp16=*/false,
                                             impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
                                             head.fitq_sp, head_ada, head.scale2, /*allow_imma4=*/false,
-                                            axd::spec::dflash2::volta_q4k_draft_tc());
+                                            axd::spec::dflash2::volta_q4k_draft_tc(), head.d_row_scales);
       }
     }
     prof_add(prof_head_ms);
@@ -5591,14 +5628,15 @@ void DFlashDrafter::propose_chained_continuation(int32_t root_token,
     } else {
       kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
                                           head.n_vocab, s.n_embd, impl_->d_x_norm, s.n_embd,
-                                          impl_->fitq_xq_dst(head_vtq, n_draft),
-                                          nullptr, nullptr, n_draft, impl_->d_logits, head.n_vocab,
+                                          impl_->fitq_xq_dst(head_vtq, n_draft, /*allow_adapair=*/true, head.fitq_sp),
+                                          impl_->d_x_rot, nullptr, n_draft, impl_->d_logits, head.n_vocab,
                                           /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
                                           impl_->fitq_f16_dst(head_vtq, n_draft),
                                           /*force_wmma_fp16=*/false,
                                           impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes,
-                                          head.fitq_sp, /*allow_adapair=*/true, /*out_scale=*/1.0f,
-                                          /*allow_imma4=*/false, axd::spec::dflash2::volta_q4k_draft_tc());
+                                          head.fitq_sp, /*allow_adapair=*/true, head.scale2,
+                                          /*allow_imma4=*/false, axd::spec::dflash2::volta_q4k_draft_tc(),
+                                          head.d_row_scales);
     }
 
     const int top_k = impl_->proposal_top_k_val;
@@ -6224,11 +6262,11 @@ void DFlashDrafter::propose_batch_single(std::span<const BatchDraftRequest> reqs
         kern::gpu::launch_dense_linear_cuda(impl_->stream, head.type, head.d_weight, head.row_bytes,
                                             head.n_vocab, s.n_embd, d_in_chunk, s.n_embd,
                                             impl_->fitq_xq_dst(head_vtq, cur, head_ada, head.fitq_sp),
-                                            nullptr, nullptr, cur, impl_->d_logits, head.n_vocab,
+                                            impl_->d_x_rot, nullptr, cur, impl_->d_logits, head.n_vocab,
                                             false, false, true, head_f16,
                                             false, impl_->d_w_unpack_scratch, impl_->unpack_scratch_bytes, head.fitq_sp,
                                             head_ada, head.scale2, /*allow_imma4=*/false,
-                                            axd::spec::dflash2::volta_q4k_draft_tc());
+                                            axd::spec::dflash2::volta_q4k_draft_tc(), head.d_row_scales);
       }
       prof_add(prof_head_ms);
 

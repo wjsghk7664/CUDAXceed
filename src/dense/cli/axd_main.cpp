@@ -2146,6 +2146,11 @@ int cmd_quantize(int argc, char** argv) {
                                      int r0, int rn, int ncols, std::vector<float>& dst) {
     dst.resize(static_cast<size_t>(rn) * ncols);
     if (vx::ggml_is_txq(src_ti.type)) {
+      if (src_ti.shape.size() != 2 || src_ti.shape[0] == 0 || src_ti.shape[1] == 0 ||
+          (src_ti.shape[0] % 128) != 0 || (src_ti.shape[1] % 16) != 0) {
+        vx::fail("axd quantize: source TXQ tensor '{}' requires 2D shape [ncols%128==0, nrows%16==0]",
+                 src_ti.name);
+      }
       const auto* rs_ti = mf.tensor(src_ti.name + ".row_scale");
       if (!rs_ti || static_cast<uint64_t>(src_ti.shape[1]) != rs_ti->n_elems) {
         vx::fail("axd quantize: source TXQ tensor '{}' is missing valid '{}.row_scale'", src_ti.name, src_ti.name);

@@ -5061,6 +5061,189 @@ static void test_ddtree_draft_depths() {
 }
 #endif
 
+void test_xq_v22_cpu_avx2_and_dflash_state() {
+  using namespace axd::kern::cpu;
+  const int N = 32;   // multiple of 16 for TXQ
+  const int K = 256;  // multiple of 128
+  const int M = 16;
+
+  std::mt19937 rng(4242u);
+  std::normal_distribution<float> nd(0.0f, 0.25f);
+  std::vector<float> x(static_cast<size_t>(M) * K);
+  for (float& v : x) v = nd(rng);
+
+  auto fill_xq_blocks = [](uint32_t tp, int nrows, int ncols, std::vector<uint8_t>& buf, uint32_t seed) {
+    const size_t rb = vx::quant::row_bytes(tp, ncols);
+    buf.resize(static_cast<size_t>(nrows) * rb);
+    const int nb_loc = ncols / 128;
+    const size_t bb = rb / static_cast<size_t>(nb_loc);
+    uint32_t s = seed;
+    for (int r = 0; r < nrows; ++r) {
+      for (int b = 0; b < nb_loc; ++b) {
+        uint8_t* blk = buf.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bb;
+        // Valid positive FP16 scale in ~[0.0156, 0.0468]
+        const uint16_t sc16 = static_cast<uint16_t>(0x2400u + (((r * 13 + b * 7 + static_cast<int>(seed)) & 7) << 8));
+        blk[0] = static_cast<uint8_t>(sc16 & 0xFFu);
+        blk[1] = static_cast<uint8_t>((sc16 >> 8) & 0xFFu);
+        for (size_t i = 2; i < bb; ++i) {
+          s = s * 1664525u + 1013904223u;
+          blk[i] = static_cast<uint8_t>((s >> 24) & 0xFFu);
+        }
+      }
+    }
+  };
+
+  const uint32_t xq_types[] = {
+      static_cast<uint32_t>(vx::GgmlType::VXQ_T4F),
+      static_cast<uint32_t>(vx::GgmlType::VXQ_T6),
+      static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F),
+      static_cast<uint32_t>(vx::GgmlType::ATXQ_T3P5),
+      static_cast<uint32_t>(vx::GgmlType::ATXQ_T6),
+      static_cast<uint32_t>(vx::GgmlType::TXQ_T3),
+      static_cast<uint32_t>(vx::GgmlType::TXQ_T2),
+  };
+
+  for (uint32_t tp : xq_types) {
+    const size_t rb = vx::quant::row_bytes(tp, K);
+    std::vector<uint8_t> w_q(static_cast<size_t>(N) * rb);
+    std::vector<float> row_scales;
+    if (vx::ggml_is_txq(tp)) {
+      row_scales.resize(static_cast<size_t>(N));
+      for (int r = 0; r < N; ++r) row_scales[static_cast<size_t>(r)] = 0.02f + 0.001f * static_cast<float>(r % 7);
+      // Fill deterministic non-zero TXQ tile bytes
+      for (size_t i = 0; i < w_q.size(); ++i) w_q[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    } else {
+      fill_xq_blocks(tp, N, K, w_q, 1001u + tp);
+    }
+
+    // Golden reference matmul
+    std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> w_row(static_cast<size_t>(K));
+    for (int r = 0; r < N; ++r) {
+      if (vx::ggml_is_txq(tp)) {
+        vx::quant::dequant_txq_row(tp, w_q.data(), row_scales[static_cast<size_t>(r)], K, r, w_row.data());
+      } else {
+        vx::quant::dequant_row(tp, w_q.data() + static_cast<size_t>(r) * rb, K, w_row.data());
+      }
+      for (int m = 0; m < M; ++m) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += static_cast<double>(w_row[static_cast<size_t>(k)]) * x[static_cast<size_t>(m) * K + k];
+        y_ref[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+      }
+    }
+
+    const float* rs_ptr = row_scales.empty() ? nullptr : row_scales.data();
+    std::vector<float> y_ex(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_i8_m16(static_cast<size_t>(M) * N, 0.0f);
+    std::vector<float> y_i8_m1(static_cast<size_t>(N), 0.0f);
+    dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x.data(), K, M, y_ex.data(), N, false, /*exact_fp32=*/true, 1.0f, rs_ptr);
+    dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x.data(), K, M, y_i8_m16.data(), N, false, /*exact_fp32=*/false, 1.0f, rs_ptr);
+    dense_linear_cpu(tp, w_q.data(), rb, 0, N, K, x.data(), K, 1, y_i8_m1.data(), N, false, /*exact_fp32=*/false, 1.0f, rs_ptr);
+
+    auto rel_l2 = [](const float* a, const float* b, size_t n) {
+      double e = 0.0, s = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        e += d * d; s += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+      }
+      return std::sqrt(e / std::max(s, 1e-30));
+    };
+    double max_m1_m16 = 0.0;
+    for (int r = 0; r < N; ++r) {
+      max_m1_m16 = std::max(max_m1_m16, std::fabs(static_cast<double>(y_i8_m1[r]) - static_cast<double>(y_i8_m16[r])));
+    }
+    const double e_ex = rel_l2(y_ex.data(), y_ref.data(), y_ref.size());
+    const double e_i8 = rel_l2(y_i8_m16.data(), y_ref.data(), y_ref.size());
+    AXD_EXPECT(e_ex < 1e-5, "CPU AVX2 XQ v2.2 exact_fp32 matches golden reference");
+    AXD_EXPECT(e_i8 < 1.5e-2, "CPU AVX2 XQ v2.2 vpmaddubsw matches golden reference");
+    AXD_EXPECT(max_m1_m16 == 0.0, "CPU AVX2 XQ v2.2 M=1 vs M=16 is bit-exact invariant");
+
+    // Pre-unpacked CpuFfnPool test (128x256 FFN -> 256)
+    const int FFN_D = 128;
+    const int FFN_H = 128;
+    const size_t rb_gu = vx::quant::row_bytes(tp, FFN_D);
+    const size_t rb_dn = vx::quant::row_bytes(tp, FFN_H);
+    std::vector<uint8_t> wg(static_cast<size_t>(FFN_H) * rb_gu), wu(static_cast<size_t>(FFN_H) * rb_gu), wd(static_cast<size_t>(FFN_D) * rb_dn);
+    std::vector<float> g_rs, u_rs, d_rs;
+    if (vx::ggml_is_txq(tp)) {
+      g_rs.assign(FFN_H, 0.025f); u_rs.assign(FFN_H, 0.03f); d_rs.assign(FFN_D, 0.02f);
+      for (size_t i = 0; i < wg.size(); ++i) { wg[i] = static_cast<uint8_t>((i * 37u + 5u) & 0xFFu); wu[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu); }
+      for (size_t i = 0; i < wd.size(); ++i) wd[i] = static_cast<uint8_t>((i * 61u + 3u) & 0xFFu);
+    } else {
+      fill_xq_blocks(tp, FFN_H, FFN_D, wg, 2001u + tp);
+      fill_xq_blocks(tp, FFN_H, FFN_D, wu, 3001u + tp);
+      fill_xq_blocks(tp, FFN_D, FFN_H, wd, 4001u + tp);
+    }
+    std::vector<int8_t> g_s8(FFN_H * FFN_D), u_s8(FFN_H * FFN_D), d_s8(FFN_D * FFN_H);
+    std::vector<float> g_d(FFN_H * (FFN_D / 128)), u_d(FFN_H * (FFN_D / 128)), d_d(FFN_D * (FFN_H / 128));
+    unpack_fitq_rows_to_i8(tp, wg.data(), rb_gu, FFN_H, FFN_D, g_s8.data(), g_d.data(), g_rs.empty() ? nullptr : g_rs.data());
+    unpack_fitq_rows_to_i8(tp, wu.data(), rb_gu, FFN_H, FFN_D, u_s8.data(), u_d.data(), u_rs.empty() ? nullptr : u_rs.data());
+    unpack_fitq_rows_to_i8(tp, wd.data(), rb_dn, FFN_D, FFN_H, d_s8.data(), d_d.data(), d_rs.empty() ? nullptr : d_rs.data());
+
+    CpuNumaStripe st{};
+    st.numa_node = -1;
+    st.p1_r0 = 0; st.p1_r1 = FFN_H; st.p2_r0 = 0; st.p2_r1 = FFN_D;
+    st.gate = wg.data(); st.up = wu.data(); st.down = wd.data();
+    st.gate_s8 = g_s8.data(); st.gate_d = g_d.data();
+    st.up_s8 = u_s8.data(); st.up_d = u_d.data();
+    st.down_s8 = d_s8.data(); st.down_d = d_d.data();
+
+    CpuFfnSlice sl{};
+    sl.type = tp; sl.gate_type = tp; sl.up_type = tp; sl.down_type = tp;
+    sl.has_gate = true; sl.n_embd = FFN_D; sl.n_cpu = FFN_H;
+    sl.rb_gu = rb_gu; sl.rb_gate = rb_gu; sl.rb_up = rb_gu; sl.rb_down = rb_dn;
+    sl.gate = wg.data(); sl.up = wu.data(); sl.down = wd.data();
+    sl.stripes = &st; sl.num_stripes = 1;
+    sl.gate_row_scales = g_rs.empty() ? nullptr : g_rs.data();
+    sl.up_row_scales = u_rs.empty() ? nullptr : u_rs.data();
+    sl.down_row_scales = d_rs.empty() ? nullptr : d_rs.data();
+
+    const int FM = 8;
+    std::vector<float> fx(static_cast<size_t>(FM) * FFN_D);
+    for (float& v : fx) v = nd(rng);
+    std::vector<float> y_pool_ex(static_cast<size_t>(FM) * FFN_D, 0.0f);
+    std::vector<float> y_pool_fast(static_cast<size_t>(FM) * FFN_D, 0.0f);
+    std::vector<float> y_pool_m1(static_cast<size_t>(FFN_D), 0.0f);
+    CpuFfnPool pool_ex(2, {}, /*exact_fp32=*/true);
+    pool_ex.compute_sync(axd::model::ActKind::SwiGLU, sl, fx.data(), FFN_D, FM, y_pool_ex.data(), FFN_D);
+    CpuFfnPool pool_fast(2, {}, /*exact_fp32=*/false);
+    pool_fast.compute_sync(axd::model::ActKind::SwiGLU, sl, fx.data(), FFN_D, FM, y_pool_fast.data(), FFN_D);
+    pool_fast.compute_sync(axd::model::ActKind::SwiGLU, sl, fx.data(), FFN_D, 1, y_pool_m1.data(), FFN_D);
+    const double e_pool = rel_l2(y_pool_fast.data(), y_pool_ex.data(), y_pool_ex.size());
+    double max_pm1 = 0.0;
+    for (int i = 0; i < FFN_D; ++i) max_pm1 = std::max(max_pm1, std::fabs(static_cast<double>(y_pool_m1[i]) - static_cast<double>(y_pool_fast[i])));
+    AXD_EXPECT(e_pool < 2.5e-2, "CpuFfnPool pre-unpacked XQ v2.2 AVX2 matches exact FP32 FFN");
+    AXD_EXPECT(max_pm1 == 0.0, "CpuFfnPool XQ v2.2 M=1 vs M=8 is bit-exact invariant");
+  }
+
+  // Verify DFlash shared activation state machine populates d_xq for XQ v2.2 on Volta WMMA
+  {
+    using namespace axd::spec;
+    DFlashSharedActState dst{};
+    const auto p_atxq = plan_dflash_shared_act(static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F),
+                                               /*use_wmma_fp16=*/true, /*fitq_uses_wmma=*/true,
+                                               /*has_d_xq=*/true, dst, false, 16, /*need_xq_on_wmma=*/true);
+    AXD_EXPECT(p_atxq.run_quant_act && !p_atxq.quant_vtq_r64 &&
+                   dst.f16 == DFlashActF16Kind::FitqRot128 && dst.xq == DFlashActXqKind::Fitq,
+               "DFlash shared act state populates BOTH FitqRot128 and Fitq d_xq for XQ v2.2 on Volta WMMA");
+  }
+
+  // Verify dense_planner allows CPU AVX2 offload for overflowing XQ v2.2 models
+  {
+    const auto muse_atxq = axd::model::make_preset_spec(
+        "muse-glimmer-30b",
+        static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F),
+        static_cast<uint32_t>(vx::GgmlType::ATXQ_T3P5),
+        static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F));
+    auto hw_3060 = axd::plan::make_preset_card("rtx3060-12g");
+    axd::plan::PlanOptions po;
+    po.max_context = 4096;
+    const auto sp_atxq = axd::plan::build_split_plan(muse_atxq, hw_3060, po);
+    AXD_EXPECT(sp_atxq.host_avx2_ram_bytes > 0, "dense_planner routes XQ v2.2 overflow to Dual-NUMA CPU AVX2 + PCIe DMA");
+  }
+  std::printf(" [PASS] XQ v2.2 CPU AVX2 (VXQ/ATXQ/TXQ bit-exact M=1..16), CpuFfnPool, Planner & DFlash State\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Running AmpereXceed-Dense Host Unit Tests...\n");
@@ -5089,6 +5272,7 @@ int main() {
     test_v101_codex_r1_fixes();
     test_v101_codex_r3_lane2_fixes();
     test_v101_codex_r3_lane1_fixes();
+    test_xq_v22_cpu_avx2_and_dflash_state();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();
     test_adaptive_relax_recycling_and_grammar_jump();

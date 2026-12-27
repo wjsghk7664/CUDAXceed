@@ -51,6 +51,11 @@ RawTensor bind_raw_tensor(const vx::gguf::ModelFiles& mf, const vx::gguf::Tensor
       if (!v.empty()) rt.input_scale = v[0];
     }
   } else if (vx::ggml_is_txq(ti->type)) {
+    if (ti->shape.size() != 2 || rt.nrows <= 0 || rt.ncols <= 0 ||
+        (rt.nrows % 16) != 0 || (rt.ncols % 128) != 0) {
+      vx::fail("bind_raw_tensor: TXQ tensor '{}' requires 2D shape [ncols%128==0, nrows%16==0], got dim={} [{} x {}]",
+               ti->name, ti->shape.size(), rt.ncols, rt.nrows);
+    }
     const auto* rs = mf.tensor(ti->name + ".row_scale");
     if (!rs) {
       vx::fail("bind_raw_tensor: TXQ tensor '{}' is missing companion '{}.row_scale' FP32 tensor",
@@ -113,6 +118,9 @@ void encode_matrix_fitq(uint32_t fitq_type, const std::vector<float>& f32, int n
     }
   }
   if (use_gpu_encoder && vx::ggml_is_txq(fitq_type)) {
+    if ((nrows % 16) != 0 || (ncols % 128) != 0) {
+      vx::fail("encode_matrix_fitq: TXQ requires nrows%16==0 and ncols%128==0 (got {}x{})", nrows, ncols);
+    }
     out.row_scales.assign(static_cast<size_t>(nrows), 1.0f);
     double sqnr = 0.0;
     if (xq_v22_encode_txq_f32(cur_dev, static_cast<int>(fitq_type), f32.data(), nrows, ncols,

@@ -142,6 +142,7 @@ struct SharedHeadView {
   bool fitq_sp = false;
   bool adapair_s8 = false;
   float scale2 = 1.0f;
+  const float* d_row_scales = nullptr;  // Optional per-row FP32 scales for TXQ v1 shared LM head
 
   // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
   bool is_fitq1 = false;
