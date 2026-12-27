@@ -818,6 +818,31 @@ int run_gpu_kcheck(int device) {
                   exact_greedy, toks.size(), exact_kl, fast_greedy, toks.size(), fast_kl, pf_kl, pf_dec_kl, pf_tok, dec_tok);
       std::fflush(stdout);
     }
+    // Unaligned output rows (`n_vocab = 259`, `259 % 8 != 0`) regression gate for VXQ/ATXQ FP32 fallback allocation!
+    for (uint32_t tp : {static_cast<uint32_t>(vx::GgmlType::VXQ_T4F), static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F)}) {
+      auto rw = ref::make_synthetic_muse_glimmer_fitq(/*n_layer=*/1, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/259, tp, /*swa=*/16, true);
+      plan::HardwareEnvelope hw = plan::make_preset_card("v100-16g");
+      plan::PlanOptions popts;
+      popts.max_context = 64;
+      popts.kv_fp8_or_q8 = false;
+      auto sp = plan::build_split_plan(rw.spec, hw, popts);
+      engine::EngineConfig ecfg;
+      ecfg.device = device;
+      ecfg.max_context = 64;
+      ecfg.kv_int8_override = 0;
+      ecfg.exact_fp32_fitq = false;
+      engine::HybridDenseEngine eng(rw, sp, ecfg);
+      ref::GoldenCpuReference gold(rw, 64, false);
+      std::vector<float> lg_cpu(259), lg_gpu(259);
+      gold.forward_token(7, lg_cpu.data());
+      (void)eng.decode_one(7, lg_gpu.data());
+      const double kl_u = kl_divergence_logits(lg_cpu.data(), lg_gpu.data(), 259);
+      const bool ok_u = std::isfinite(kl_u) && (kl_u < 5e-4);
+      if (!ok_u) ++failures;
+      std::printf(" [%s] XQ-v2.2 Unaligned-N=259 (%s): KL=%.2e\n",
+                  ok_u ? "PASS" : "FAIL", std::string(vx::ggml_type_name(tp)).c_str(), kl_u);
+      std::fflush(stdout);
+    }
   };
   if (const char* only_xq = std::getenv("AXD_KCHECK_ONLY_XQ"); only_xq != nullptr && only_xq[0] == '1') {
     run_xq_v22_suite();

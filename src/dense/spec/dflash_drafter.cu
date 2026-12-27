@@ -3154,6 +3154,10 @@ struct DFlashDrafter::Impl {
       vx::fail("DFlashDrafter: target rank {} does not expose a full shared LM head ({} != {})",
                tp_rank, init_head.n_vocab, target.spec().n_vocab);
     }
+    if (!init_head.is_fitq1 && vx::ggml_is_xq_v22(init_head.type)) {
+      vx::fail("DFlashDrafter: XQ v2.2 shared LM head ({}) is not yet supported; keep output.weight in Q8_0/F16 or run with --drafter none",
+               vx::ggml_type_name(init_head.type));
+    }
     if (spec.n_embd != target.spec().n_embd) {
       vx::fail("DFlash n_embd ({}) != target n_embd ({})", spec.n_embd, target.spec().n_embd);
     }

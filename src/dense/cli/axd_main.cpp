@@ -1801,6 +1801,7 @@ axd::ref::RawDenseWeights build_fast_physical_footprint_weights(const axd::model
     rt.type = tp;
     rt.nrows = nrows;
     rt.ncols = ncols;
+    if (vx::ggml_is_txq(tp)) rt.row_scales.assign(static_cast<size_t>(nrows), 1.0f);
     rt.data = dst;
     return rt;
   };
@@ -1900,7 +1901,11 @@ int cmd_speedbench(int argc, char** argv) {
   vx::probe::probe_gpus(pr, po);
   const auto hw = axd::plan::envelope_from_probe(pr, device);
 
-  const auto mspec = axd::model::make_preset_spec(preset, attn_type, ffn_type, head_type, global_ffn_type);
+  auto mspec = axd::model::make_preset_spec(preset, attn_type, ffn_type, head_type, global_ffn_type);
+  if (vx::ggml_is_txq(mspec.embd_type)) {
+    mspec.embd_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);
+    mspec.tied_lm_head = false;
+  }
   SeedArena arena;
   const auto rw = build_fast_physical_footprint_weights(mspec, device, arena);
 
@@ -2129,12 +2134,51 @@ int cmd_quantize(int argc, char** argv) {
     return t.type;
   };
 
+  auto resolve_target_type = [&](const vx::gguf::TensorInfo& t) -> uint32_t {
+    uint32_t dt = classify_target_type(t);
+    if (vx::ggml_is_txq(dt) && (t.shape.size() != 2 || (t.shape[0] % 128) != 0 || (t.shape[1] % 16) != 0)) {
+      dt = t.type;
+    }
+    return dt;
+  };
+
+  auto dequant_source_rows_f32 = [&](const vx::gguf::TensorInfo& src_ti, const uint8_t* src_ptr,
+                                     int r0, int rn, int ncols, std::vector<float>& dst) {
+    dst.resize(static_cast<size_t>(rn) * ncols);
+    if (vx::ggml_is_txq(src_ti.type)) {
+      const auto* rs_ti = mf.tensor(src_ti.name + ".row_scale");
+      if (!rs_ti || static_cast<uint64_t>(src_ti.shape[1]) != rs_ti->n_elems) {
+        vx::fail("axd quantize: source TXQ tensor '{}' is missing valid '{}.row_scale'", src_ti.name, src_ti.name);
+      }
+      std::vector<float> rs_vals(static_cast<size_t>(rs_ti->n_elems));
+      vx::quant::dequant_row(rs_ti->type, mf.tensor_data(*rs_ti), static_cast<int>(rs_ti->n_elems), rs_vals.data());
+      for (int r = 0; r < rn; ++r) {
+        vx::quant::dequant_txq_row(src_ti.type, src_ptr, rs_vals[static_cast<size_t>(r0 + r)],
+                                   ncols, r0 + r, dst.data() + static_cast<size_t>(r) * ncols);
+      }
+      return;
+    }
+    float src_scale2 = 1.0f;
+    if (src_ti.type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
+      if (const auto* s2_ti = mf.tensor(src_ti.name + ".scale2")) {
+        if (s2_ti->n_elems >= 1) {
+          std::vector<float> s2_vals(static_cast<size_t>(s2_ti->n_elems));
+          vx::quant::dequant_row(s2_ti->type, mf.tensor_data(*s2_ti),
+                                 static_cast<int>(s2_ti->n_elems), s2_vals.data());
+          src_scale2 = s2_vals[0];
+        }
+      }
+    }
+    const size_t src_rb = vx::quant::row_bytes(src_ti.type, ncols);
+    for (int r = 0; r < rn; ++r) {
+      vx::quant::dequant_row_scaled(src_ti.type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
+                                    ncols, src_scale2, dst.data() + static_cast<size_t>(r) * ncols);
+    }
+  };
+
   std::unordered_set<std::string> requantized_parents;
   for (const auto* ti : all_tensors) {
-    uint32_t dt = classify_target_type(*ti);
-    if (vx::ggml_is_txq(dt) && (ti->shape.size() != 2 || (ti->shape[0] % 128) != 0 || (ti->shape[1] % 16) != 0)) {
-      dt = ti->type;
-    }
+    const uint32_t dt = resolve_target_type(*ti);
     if (dt != ti->type) requantized_parents.insert(ti->name);
   }
 
@@ -2160,10 +2204,7 @@ int cmd_quantize(int argc, char** argv) {
       return false;
     };
     if (strip_suffix(".scale2") || strip_suffix(".input_scale") || strip_suffix(".row_scale")) continue;
-    uint32_t dt = classify_target_type(*ti);
-    if (vx::ggml_is_txq(dt) && (ti->shape.size() != 2 || (ti->shape[0] % 128) != 0 || (ti->shape[1] % 16) != 0)) {
-      dt = ti->type;
-    }
+    const uint32_t dt = resolve_target_type(*ti);
     const uint64_t db = (dt == ti->type) ? ti->nbytes : vx::ggml_tensor_bytes(dt, ti->n_elems).value();
     std::shared_ptr<std::vector<float>> rs_ptr;
     if (vx::ggml_is_txq(dt) && dt != ti->type) {
@@ -2214,26 +2255,11 @@ int cmd_quantize(int argc, char** argv) {
     } else if (p.dst_type == p.src->type) {
       sl.raw_data = src_ptr;
     } else if (vx::ggml_is_txq(p.dst_type)) {
-      sl.stream_writer = [&mf, src_ptr, p, idx, total_plans, dev](std::ostream& out) {
+      sl.stream_writer = [&dequant_source_rows_f32, src_ptr, p, idx, total_plans, dev](std::ostream& out) {
         const int ncols = static_cast<int>(p.src->shape[0]);
         const int nrows = static_cast<int>(p.src->shape[1]);
-        const size_t src_rb = vx::quant::row_bytes(p.src->type, ncols);
-        float src_scale2 = 1.0f;
-        if (p.src->type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
-          if (const auto* s2_ti = mf.tensor(p.src->name + ".scale2")) {
-            if (s2_ti->n_elems >= 1) {
-              std::vector<float> s2_vals(static_cast<size_t>(s2_ti->n_elems));
-              vx::quant::dequant_row(s2_ti->type, mf.tensor_data(*s2_ti),
-                                     static_cast<int>(s2_ti->n_elems), s2_vals.data());
-              src_scale2 = s2_vals[0];
-            }
-          }
-        }
-        std::vector<float> f32_buf(static_cast<size_t>(nrows) * ncols);
-        for (int r = 0; r < nrows; ++r) {
-          vx::quant::dequant_row_scaled(p.src->type, src_ptr + static_cast<size_t>(r) * src_rb,
-                                        ncols, src_scale2, f32_buf.data() + static_cast<size_t>(r) * ncols);
-        }
+        std::vector<float> f32_buf;
+        dequant_source_rows_f32(*p.src, src_ptr, 0, nrows, ncols, f32_buf);
         std::vector<uint8_t> out_buf(static_cast<size_t>(p.dst_bytes));
         p.shared_rs->assign(static_cast<size_t>(nrows), 1.0f);
         double last_sqnr = 0.0;
@@ -2248,7 +2274,7 @@ int cmd_quantize(int argc, char** argv) {
                     p.dst_bytes / 1048576.0, last_sqnr);
       };
     } else {
-      sl.stream_writer = [&mf, src_ptr, p, idx, total_plans, dev](std::ostream& out) {
+      sl.stream_writer = [&dequant_source_rows_f32, src_ptr, p, idx, total_plans, dev](std::ostream& out) {
         const int ncols = static_cast<int>(p.src->shape[0]);
         const int nrows = static_cast<int>(p.src->shape[1]);
         const size_t src_rb = vx::quant::row_bytes(p.src->type, ncols);
@@ -2265,22 +2291,7 @@ int cmd_quantize(int argc, char** argv) {
           out_buf.resize(static_cast<size_t>(rn) * dst_rb);
           int rc = 0;
           if (dst_is_xq128) {
-            float src_scale2 = 1.0f;
-            if (p.src->type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
-              if (const auto* s2_ti = mf.tensor(p.src->name + ".scale2")) {
-                if (s2_ti->n_elems >= 1) {
-                  std::vector<float> s2_vals(static_cast<size_t>(s2_ti->n_elems));
-                  vx::quant::dequant_row(s2_ti->type, mf.tensor_data(*s2_ti),
-                                         static_cast<int>(s2_ti->n_elems), s2_vals.data());
-                  src_scale2 = s2_vals[0];
-                }
-              }
-            }
-            f32_buf.resize(static_cast<size_t>(rn) * ncols);
-            for (int r = 0; r < rn; ++r) {
-              vx::quant::dequant_row_scaled(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
-                                            ncols, src_scale2, f32_buf.data() + static_cast<size_t>(r) * ncols);
-            }
+            dequant_source_rows_f32(*p.src, src_ptr, r0, rn, ncols, f32_buf);
             rc = xq_v22_encode_trellis128_f32(dev, static_cast<int>(p.dst_type),
                                               f32_buf.data(), n_blks, out_buf.data(), &last_sqnr);
           } else if (p.src->type == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
@@ -2300,22 +2311,7 @@ int cmd_quantize(int argc, char** argv) {
                                    reinterpret_cast<const uint16_t*>(src_ptr + static_cast<size_t>(r0) * src_rb),
                                    n_blks, out_buf.data(), &last_sqnr);
           } else {
-            float src_scale2 = 1.0f;
-            if (p.src->type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
-              if (const auto* s2_ti = mf.tensor(p.src->name + ".scale2")) {
-                if (s2_ti->n_elems >= 1) {
-                  std::vector<float> s2_vals(static_cast<size_t>(s2_ti->n_elems));
-                  vx::quant::dequant_row(s2_ti->type, mf.tensor_data(*s2_ti),
-                                         static_cast<int>(s2_ti->n_elems), s2_vals.data());
-                  src_scale2 = s2_vals[0];
-                }
-              }
-            }
-            f32_buf.resize(static_cast<size_t>(rn) * ncols);
-            for (int r = 0; r < rn; ++r) {
-              vx::quant::dequant_row_scaled(p.src->type, src_ptr + static_cast<size_t>(r0 + r) * src_rb,
-                                            ncols, src_scale2, f32_buf.data() + static_cast<size_t>(r) * ncols);
-            }
+            dequant_source_rows_f32(*p.src, src_ptr, r0, rn, ncols, f32_buf);
             rc = dst_is_vtq
                      ? vtq128_encode_f32(dev, static_cast<int>(p.dst_type),
                                          f32_buf.data(), n_blks, out_buf.data(), &last_sqnr)

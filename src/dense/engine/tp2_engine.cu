@@ -6462,6 +6462,10 @@ bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
       weights.output_head.ncols != spec.n_embd) {
     return reject("output_head tensor missing or shape mismatch");
   }
+  if (vx::ggml_is_xq_v22(weights.output_head.type)) {
+    return reject("XQ v2.2 quantization (" + std::string(vx::ggml_type_name(weights.output_head.type)) +
+                  ") is not yet supported in GGUF TP mode (use single-GPU or --parallel pp)");
+  }
   for (int l = 0; l < spec.n_layer; ++l) {
     const auto& ls = spec.layers[static_cast<size_t>(l)];
     const auto& lw = weights.layers[static_cast<size_t>(l)];
@@ -6486,6 +6490,15 @@ bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
       return reject("layer " + std::to_string(l) + " missing required attention/FFN projection tensor");
     }
     const uint32_t at = lw.wq.type;
+    if (vx::ggml_is_xq_v22(lw.wq.type) || vx::ggml_is_xq_v22(lw.wk.type) ||
+        (!ls.k_eq_v && vx::ggml_is_xq_v22(lw.wv.type)) ||
+        (ls.has_attn_gate && lw.wgate.ptr() && vx::ggml_is_xq_v22(lw.wgate.type)) ||
+        vx::ggml_is_xq_v22(lw.wo.type) ||
+        vx::ggml_is_xq_v22(lw.ffn_gate.type) || vx::ggml_is_xq_v22(lw.ffn_up.type) ||
+        vx::ggml_is_xq_v22(lw.ffn_down.type)) {
+      return reject("layer " + std::to_string(l) +
+                    " uses XQ v2.2 quantization, which is not yet supported in GGUF TP mode (use single-GPU or --parallel pp)");
+    }
     if (lw.wk.type != at ||
         (!ls.k_eq_v && lw.wv.type != at) ||
         (ls.has_attn_gate && lw.wgate.ptr() && lw.wgate.type != at) ||
