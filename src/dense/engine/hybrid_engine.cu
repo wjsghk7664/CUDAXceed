@@ -31,6 +31,7 @@
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "kern/gpu_xq_v22.cuh"
 #include "multi/peer_link_policy.h"
 #include "quant/nvfp4.h"
 #include "platform/platform.h"
@@ -111,7 +112,9 @@ inline constexpr bool is_vtq_type(uint32_t t) {
 }
 
 inline constexpr bool is_trellis128_type(uint32_t t) {
-  return vx::quant::fitq::is_fitq(static_cast<int>(t)) || vx::quant::vtq::is_vtq(static_cast<int>(t));
+  return vx::quant::fitq::is_fitq(static_cast<int>(t)) ||
+         vx::quant::vtq::is_vtq(static_cast<int>(t)) ||
+         vx::ggml_is_xq_v22(t);
 }
 
 uint8_t* upload_fitq_sp_concat(uint32_t type,
@@ -136,6 +139,22 @@ uint8_t* upload_fitq_sp_concat(uint32_t type,
       vx::arch::ada::pack_vtq_concat_adapair(type, segs, src_rb, host_buf.data(), ncols / 128);
     } else {
       kern::vtq_gpu::pack_vtq_concat_qp(type, segs, src_rb, host_buf.data(), ncols / 128);
+    }
+    out_is_sp = true;
+  } else if (vx::ggml_is_vxq2(type) && (ncols % 128 == 0)) {
+    kern::xq_gpu::pack_vxq2_concat_qp(type, segs, src_rb, host_buf.data(), ncols / 128);
+    out_is_sp = true;
+  } else if (vx::ggml_is_atxq(type) && (ncols % 128 == 0)) {
+    kern::xq_gpu::pack_atxq_concat_aligned(type, segs, src_rb, host_buf.data(), ncols / 128);
+    out_is_sp = true;
+  } else if (vx::ggml_is_txq(type) && (ncols % 128 == 0)) {
+    size_t off = 0;
+    for (const auto& sg : segs) {
+      if (sg.first && sg.second > 0) {
+        const size_t nb = static_cast<size_t>(sg.second) * src_rb;
+        std::memcpy(host_buf.data() + off, sg.first, nb);
+        off += nb;
+      }
     }
     out_is_sp = true;
   } else if (vx::quant::nvfp4::is_nvfp4(static_cast<int>(type)) && (ncols % 64 == 0)) {
@@ -446,6 +465,12 @@ struct GgufEngineImpl {
     uint8_t* d_wv = nullptr;
     uint8_t* d_wgate = nullptr;
     uint8_t* d_wo = nullptr;
+    float* d_qkvg_row_scales = nullptr;
+    float* d_wq_row_scales = nullptr;
+    float* d_wk_row_scales = nullptr;
+    float* d_wv_row_scales = nullptr;
+    float* d_wgate_row_scales = nullptr;
+    float* d_wo_row_scales = nullptr;
 
     // KV Cache (VRAM): FP16 (`__half*`) or INT8 (`int8_t*` + `__half*` per-head scale)
     int swa_ring_cap = 0;
@@ -474,6 +499,12 @@ struct GgufEngineImpl {
     uint8_t* d_gate_vram = nullptr;
     uint8_t* d_up_vram = nullptr;
     uint8_t* d_down_vram = nullptr;
+    float* d_gu_vram_row_scales = nullptr;
+    float* d_gate_vram_row_scales = nullptr;
+    float* d_up_vram_row_scales = nullptr;
+    float* d_down_vram_row_scales = nullptr;
+    float* d_gu_dma_row_scales = nullptr;
+    float* d_gu_cpu_row_scales = nullptr;
 
     // Optional VRAM GeGLU Gate Router for CPU-spilled neurons (`[n_cpu, n_embd]` in VRAM!)
     bool cpu_gate_in_vram = false;
@@ -624,11 +655,14 @@ struct GgufEngineImpl {
   bool head_is_sp = false;
   float head_scale2 = 1.0f;
   uint8_t* d_output_head = nullptr;
+  float* d_head_row_scales = nullptr;
 
   std::vector<LayerRuntime> layers;
   LayerKvCommitDesc* d_kv_commit_descs = nullptr;
   bool any_non_sp_gpu_slice = false;
   bool any_offload_slice = false;
+  bool any_xq_v22 = false;
+  bool any_vxq2 = false;
   bool allow_adapair_mode = false;
 
   // Streams & Events for 3-Way Hardware Overlap
@@ -1182,8 +1216,13 @@ struct GgufEngineImpl {
       head_type = rw.output_head.type;
       head_rb = rw.output_head.row_bytes();
       head_scale2 = rw.output_head.scale2;
+      if (vx::ggml_is_atxq(head_type) || vx::ggml_is_txq(head_type)) any_xq_v22 = true;
+      if (vx::ggml_is_vxq2(head_type)) any_vxq2 = true;
       d_output_head = upload_fitq_sp_matrix(
           head_type, rw.output_head.ptr(), spec.n_vocab, head_rb, spec.n_embd, head_is_sp, allow_adapair_upload);
+      if (vx::ggml_is_txq(head_type) && !rw.output_head.row_scales.empty()) {
+        d_head_row_scales = upload_fp32_vec(rw.output_head.row_scales);
+      }
     }
 
     has_ple = (spec.ple_dim > 0 && rw.ple_table.ptr() != nullptr && rw.ple_model_proj.ptr() != nullptr);
@@ -1341,36 +1380,62 @@ struct GgufEngineImpl {
       rt.wo_scale2 = lw.wo.scale2;
       rt.attn_type = rt.wq_type;
       rt.rb_qkv_in = rt.rb_wq;
+      if (vx::ggml_is_atxq(rt.wq_type) || vx::ggml_is_txq(rt.wq_type) ||
+          vx::ggml_is_atxq(rt.wk_type) || vx::ggml_is_txq(rt.wk_type) ||
+          vx::ggml_is_atxq(rt.wv_type) || vx::ggml_is_txq(rt.wv_type) ||
+          vx::ggml_is_atxq(rt.wgate_type) || vx::ggml_is_txq(rt.wgate_type) ||
+          vx::ggml_is_atxq(rt.wo_type) || vx::ggml_is_txq(rt.wo_type)) {
+        any_xq_v22 = true;
+      }
+      if (vx::ggml_is_vxq2(rt.wq_type) || vx::ggml_is_vxq2(rt.wk_type) ||
+          vx::ggml_is_vxq2(rt.wv_type) || vx::ggml_is_vxq2(rt.wgate_type) ||
+          vx::ggml_is_vxq2(rt.wo_type)) {
+        any_vxq2 = true;
+      }
       if (rt.attn_homog) {
         std::vector<std::pair<const uint8_t*, int>> qkvg_segs;
+        std::vector<float> qkvg_rs;
+        const bool is_txq_attn = vx::ggml_is_txq(rt.attn_type);
         int si_sc = 0;
         qkvg_segs.emplace_back(lw.wq.ptr(), ls.q_dim());
         rt.qkvg_scale2[si_sc++] = lw.wq.scale2;
+        if (is_txq_attn) qkvg_rs.insert(qkvg_rs.end(), lw.wq.row_scales.begin(), lw.wq.row_scales.end());
         qkvg_segs.emplace_back(lw.wk.ptr(), ls.kv_dim());
         rt.qkvg_scale2[si_sc++] = lw.wk.scale2;
+        if (is_txq_attn) qkvg_rs.insert(qkvg_rs.end(), lw.wk.row_scales.begin(), lw.wk.row_scales.end());
         if (!ls.k_eq_v) {
           qkvg_segs.emplace_back(lw.wv.ptr(), ls.kv_dim());
           rt.qkvg_scale2[si_sc++] = lw.wv.scale2;
+          if (is_txq_attn) qkvg_rs.insert(qkvg_rs.end(), lw.wv.row_scales.begin(), lw.wv.row_scales.end());
         }
         if (ls.has_attn_gate && lw.wgate.ptr()) {
           qkvg_segs.emplace_back(lw.wgate.ptr(), ls.q_dim());
           rt.qkvg_scale2[si_sc++] = lw.wgate.scale2;
+          if (is_txq_attn) qkvg_rs.insert(qkvg_rs.end(), lw.wgate.row_scales.begin(), lw.wgate.row_scales.end());
         }
         rt.qkvg_rows = 0;
         for (const auto& sg : qkvg_segs) rt.qkvg_rows += sg.second;
         rt.d_qkvg = upload_fitq_sp_concat(rt.attn_type, qkvg_segs, rt.rb_qkv_in, spec.n_embd, rt.qkvg_is_sp, allow_adapair_upload);
+        if (is_txq_attn && !qkvg_rs.empty()) rt.d_qkvg_row_scales = upload_fp32_vec(qkvg_rs);
       } else {
         rt.qkvg_rows = ls.q_dim() + ls.kv_dim() + (ls.k_eq_v ? 0 : ls.kv_dim()) + (ls.has_attn_gate ? ls.q_dim() : 0);
         rt.d_wq = upload_raw_rows(lw.wq.ptr(), static_cast<size_t>(ls.q_dim()) * rt.rb_wq);
+        if (vx::ggml_is_txq(rt.wq_type)) rt.d_wq_row_scales = upload_fp32_vec(lw.wq.row_scales);
         rt.d_wk = upload_raw_rows(lw.wk.ptr(), static_cast<size_t>(ls.kv_dim()) * rt.rb_wk);
+        if (vx::ggml_is_txq(rt.wk_type)) rt.d_wk_row_scales = upload_fp32_vec(lw.wk.row_scales);
         if (!ls.k_eq_v && lw.wv.ptr()) {
           rt.d_wv = upload_raw_rows(lw.wv.ptr(), static_cast<size_t>(ls.kv_dim()) * rt.rb_wv);
+          if (vx::ggml_is_txq(rt.wv_type)) rt.d_wv_row_scales = upload_fp32_vec(lw.wv.row_scales);
         }
         if (ls.has_attn_gate && lw.wgate.ptr()) {
           rt.d_wgate = upload_raw_rows(lw.wgate.ptr(), static_cast<size_t>(ls.q_dim()) * rt.rb_wgate);
+          if (vx::ggml_is_txq(rt.wgate_type)) rt.d_wgate_row_scales = upload_fp32_vec(lw.wgate.row_scales);
         }
       }
       rt.d_wo = upload_fitq_sp_matrix(rt.wo_type, lw.wo.ptr(), spec.n_embd, rt.rb_wo_in, ls.q_dim(), rt.wo_is_sp, allow_adapair_upload);
+      if (vx::ggml_is_txq(rt.wo_type) && !lw.wo.row_scales.empty()) {
+        rt.d_wo_row_scales = upload_fp32_vec(lw.wo.row_scales);
+      }
 
       // Allocate `max(sliding_window) + max_batch` slots in a unified SWA ring across all sliding layers
       // so prefill_slot, prefill_batch, evaluate_batch, and commit_batch_paths share identical per-slot KV layout
@@ -1434,6 +1499,15 @@ struct GgufEngineImpl {
       rt.up_scale2 = lw.ffn_up.scale2;
       rt.down_scale2 = lw.ffn_down.scale2;
       rt.ffn_type = ls.has_ffn_gate ? lw.ffn_gate.type : lw.ffn_up.type;
+      if (vx::ggml_is_atxq(rt.ffn_gate_type) || vx::ggml_is_txq(rt.ffn_gate_type) ||
+          vx::ggml_is_atxq(rt.ffn_up_type) || vx::ggml_is_txq(rt.ffn_up_type) ||
+          vx::ggml_is_atxq(rt.ffn_down_type) || vx::ggml_is_txq(rt.ffn_down_type)) {
+        any_xq_v22 = true;
+      }
+      if (vx::ggml_is_vxq2(rt.ffn_gate_type) || vx::ggml_is_vxq2(rt.ffn_up_type) ||
+          vx::ggml_is_vxq2(rt.ffn_down_type)) {
+        any_vxq2 = true;
+      }
       rt.ffn_homog_gated = ls.has_ffn_gate &&
                            (rt.ffn_gate_type == rt.ffn_up_type) &&
                            (rt.ffn_up_type == rt.ffn_down_type) &&
@@ -1462,21 +1536,51 @@ struct GgufEngineImpl {
           rt.d_gate_up_vram = upload_fitq_sp_concat(
               rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_segs, 2),
               rt.rb_gu, spec.n_embd, rt.gu_vram_is_sp, allow_adapair_upload);
+          if (vx::ggml_is_txq(rt.ffn_type) &&
+              static_cast<int>(lw.ffn_gate.row_scales.size()) >= rt.n_vram &&
+              static_cast<int>(lw.ffn_up.row_scales.size()) >= rt.n_vram) {
+            std::vector<float> gu_rs;
+            gu_rs.reserve(static_cast<size_t>(2 * rt.n_vram));
+            gu_rs.insert(gu_rs.end(), lw.ffn_gate.row_scales.begin(), lw.ffn_gate.row_scales.begin() + rt.n_vram);
+            gu_rs.insert(gu_rs.end(), lw.ffn_up.row_scales.begin(), lw.ffn_up.row_scales.begin() + rt.n_vram);
+            rt.d_gu_vram_row_scales = upload_fp32_vec(gu_rs);
+          }
         } else {
           if (ls.has_ffn_gate) {
             rt.d_gate_vram = upload_raw_rows(lw.ffn_gate.ptr(), static_cast<size_t>(rt.n_vram) * rt.rb_gate);
+            if (vx::ggml_is_txq(rt.ffn_gate_type) && static_cast<int>(lw.ffn_gate.row_scales.size()) >= rt.n_vram) {
+              std::vector<float> grs(lw.ffn_gate.row_scales.begin(), lw.ffn_gate.row_scales.begin() + rt.n_vram);
+              rt.d_gate_vram_row_scales = upload_fp32_vec(grs);
+            }
           }
           rt.d_up_vram = upload_raw_rows(lw.ffn_up.ptr(), static_cast<size_t>(rt.n_vram) * rt.rb_up);
+          if (vx::ggml_is_txq(rt.ffn_up_type) && static_cast<int>(lw.ffn_up.row_scales.size()) >= rt.n_vram) {
+            std::vector<float> urs(lw.ffn_up.row_scales.begin(), lw.ffn_up.row_scales.begin() + rt.n_vram);
+            rt.d_up_vram_row_scales = upload_fp32_vec(urs);
+          }
           rt.gu_vram_is_sp = false;
         }
         std::vector<uint8_t> down_tmp(static_cast<size_t>(spec.n_embd) * rt.rb_down_vram);
-        for (int i = 0; i < spec.n_embd; ++i) {
-          std::memcpy(down_tmp.data() + static_cast<size_t>(i) * rt.rb_down_vram,
-                      lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb,
-                      rt.rb_down_vram);
+        if (vx::ggml_is_txq(rt.ffn_down_type)) {
+          const int n_st = spec.n_embd >> 4;
+          const size_t dst_st = 16u * rt.rb_down_vram;
+          const size_t src_st = 16u * full_down_rb;
+          for (int st = 0; st < n_st; ++st) {
+            std::memcpy(down_tmp.data() + static_cast<size_t>(st) * dst_st,
+                        lw.ffn_down.ptr() + static_cast<size_t>(st) * src_st, dst_st);
+          }
+        } else {
+          for (int i = 0; i < spec.n_embd; ++i) {
+            std::memcpy(down_tmp.data() + static_cast<size_t>(i) * rt.rb_down_vram,
+                        lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb,
+                        rt.rb_down_vram);
+          }
         }
         rt.d_down_vram = upload_fitq_sp_matrix(
             rt.ffn_down_type, down_tmp.data(), spec.n_embd, rt.rb_down_vram, rt.n_vram, rt.down_vram_is_sp, allow_adapair_upload);
+        if (vx::ggml_is_txq(rt.ffn_down_type) && !lw.ffn_down.row_scales.empty()) {
+          rt.d_down_vram_row_scales = upload_fp32_vec(lw.ffn_down.row_scales);
+        }
       }
       if (rt.n_dma > 0 || rt.n_cpu > 0) {
         any_offload_slice = true;
@@ -1493,7 +1597,10 @@ struct GgufEngineImpl {
         const size_t u_bytes = static_cast<size_t>(rt.n_dma) * rt.rb_up;
         const size_t dn_bytes = static_cast<size_t>(spec.n_embd) * rt.rb_down_dma;
         rt.dma_is_sp = rt.ffn_homog_gated &&
-                       vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) &&
+                       (vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) ||
+                        vx::ggml_is_vxq2(rt.ffn_type) ||
+                        vx::ggml_is_atxq(rt.ffn_type) ||
+                        vx::ggml_is_txq(rt.ffn_type)) &&
                        (spec.n_embd % 128 == 0) && (rt.n_dma % 128 == 0);
         if (rt.dma_is_sp) {
           rt.dma_gate_off = 0;
@@ -1523,17 +1630,55 @@ struct GgufEngineImpl {
               {lw.ffn_gate.ptr() + static_cast<size_t>(rt.n_vram) * rt.rb_gu, rt.n_dma},
               {lw.ffn_up.ptr() + static_cast<size_t>(rt.n_vram) * rt.rb_gu, rt.n_dma},
           };
-          kern::fitq_sp::pack_fitq_concat_sp(rt.ffn_type,
-                                             std::span<const std::pair<const uint8_t*, int>>(gu_dma_segs, 2),
-                                             rt.rb_gu, rt.h_dma_slab + rt.dma_gate_off, spec.n_embd / 128);
           std::vector<uint8_t> down_dma_raw(dn_bytes);
-          for (int i = 0; i < spec.n_embd; ++i) {
-            std::memcpy(down_dma_raw.data() + static_cast<size_t>(i) * rt.rb_down_dma,
-                        lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb + down_off_dma_col,
-                        rt.rb_down_dma);
+          if (vx::ggml_is_txq(rt.ffn_type)) {
+            const int n_st = spec.n_embd >> 4;
+            const size_t dst_st = 16u * rt.rb_down_dma;
+            const size_t src_st = 16u * full_down_rb;
+            const size_t off_st = 16u * down_off_dma_col;
+            for (int st = 0; st < n_st; ++st) {
+              std::memcpy(down_dma_raw.data() + static_cast<size_t>(st) * dst_st,
+                          lw.ffn_down.ptr() + static_cast<size_t>(st) * src_st + off_st, dst_st);
+            }
+            std::memcpy(rt.h_dma_slab + rt.dma_gate_off, gu_dma_segs[0].first, g_bytes);
+            std::memcpy(rt.h_dma_slab + rt.dma_gate_off + g_bytes, gu_dma_segs[1].first, u_bytes);
+            std::memcpy(rt.h_dma_slab + rt.dma_down_off, down_dma_raw.data(), dn_bytes);
+            if (static_cast<int>(lw.ffn_gate.row_scales.size()) >= rt.n_vram + rt.n_dma &&
+                static_cast<int>(lw.ffn_up.row_scales.size()) >= rt.n_vram + rt.n_dma) {
+              std::vector<float> grs;
+              grs.reserve(static_cast<size_t>(2 * rt.n_dma));
+              grs.insert(grs.end(), lw.ffn_gate.row_scales.begin() + rt.n_vram, lw.ffn_gate.row_scales.begin() + rt.n_vram + rt.n_dma);
+              grs.insert(grs.end(), lw.ffn_up.row_scales.begin() + rt.n_vram, lw.ffn_up.row_scales.begin() + rt.n_vram + rt.n_dma);
+              rt.d_gu_dma_row_scales = upload_fp32_vec(grs);
+            }
+            if (!rt.d_down_vram_row_scales && !lw.ffn_down.row_scales.empty()) {
+              rt.d_down_vram_row_scales = upload_fp32_vec(lw.ffn_down.row_scales);
+            }
+          } else {
+            for (int i = 0; i < spec.n_embd; ++i) {
+              std::memcpy(down_dma_raw.data() + static_cast<size_t>(i) * rt.rb_down_dma,
+                          lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb + down_off_dma_col,
+                          rt.rb_down_dma);
+            }
+            const std::pair<const uint8_t*, int> dn_one{down_dma_raw.data(), spec.n_embd};
+            if (vx::ggml_is_vxq2(rt.ffn_type)) {
+              kern::xq_gpu::pack_vxq2_concat_qp(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_dma_segs, 2),
+                                                rt.rb_gu, rt.h_dma_slab + rt.dma_gate_off, spec.n_embd / 128);
+              kern::xq_gpu::pack_vxq2_concat_qp(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(&dn_one, 1),
+                                                rt.rb_down_dma, rt.h_dma_slab + rt.dma_down_off, rt.n_dma / 128);
+            } else if (vx::ggml_is_atxq(rt.ffn_type)) {
+              kern::xq_gpu::pack_atxq_concat_aligned(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_dma_segs, 2),
+                                                     rt.rb_gu, rt.h_dma_slab + rt.dma_gate_off, spec.n_embd / 128);
+              kern::xq_gpu::pack_atxq_concat_aligned(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(&dn_one, 1),
+                                                     rt.rb_down_dma, rt.h_dma_slab + rt.dma_down_off, rt.n_dma / 128);
+            } else {
+              kern::fitq_sp::pack_fitq_concat_sp(rt.ffn_type,
+                                                 std::span<const std::pair<const uint8_t*, int>>(gu_dma_segs, 2),
+                                                 rt.rb_gu, rt.h_dma_slab + rt.dma_gate_off, spec.n_embd / 128);
+              kern::fitq_sp::pack_fitq_matrix_sp(rt.ffn_type, down_dma_raw.data(), rt.rb_down_dma,
+                                                 rt.h_dma_slab + rt.dma_down_off, spec.n_embd, rt.n_dma / 128);
+            }
           }
-          kern::fitq_sp::pack_fitq_matrix_sp(rt.ffn_type, down_dma_raw.data(), rt.rb_down_dma,
-                                             rt.h_dma_slab + rt.dma_down_off, spec.n_embd, rt.n_dma / 128);
         } else {
           if (ls.has_ffn_gate && g_bytes > 0) {
             std::memcpy(rt.h_dma_slab + rt.dma_gate_off,
@@ -1646,7 +1791,10 @@ struct GgufEngineImpl {
         const size_t u_full = static_cast<size_t>(rt.n_cpu) * rt.rb_up;
         const size_t dn_full = static_cast<size_t>(spec.n_embd) * rt.rb_down_cpu;
         rt.pf_cpu_is_sp = rt.ffn_homog_gated && (!rt.cpu_gate_in_vram) &&
-                          vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) &&
+                          (vx::quant::fitq::is_fitq(static_cast<int>(rt.ffn_type)) ||
+                           vx::ggml_is_vxq2(rt.ffn_type) ||
+                           vx::ggml_is_atxq(rt.ffn_type) ||
+                           vx::ggml_is_txq(rt.ffn_type)) &&
                           (spec.n_embd % 128 == 0) && (rt.n_cpu % 128 == 0);
         if (rt.pf_cpu_is_sp) {
           rt.pf_cpu_gate_off = 0;
@@ -1677,10 +1825,21 @@ struct GgufEngineImpl {
         std::memset(rt.h_pf_fitq_slab, 0, rt.h_pf_alloc_bytes);
 
         std::vector<uint8_t> down_cpu_raw(dn_full);
-        for (int i = 0; i < spec.n_embd; ++i) {
-          std::memcpy(down_cpu_raw.data() + static_cast<size_t>(i) * rt.rb_down_cpu,
-                      lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb + down_off_cpu_col,
-                      rt.rb_down_cpu);
+        if (vx::ggml_is_txq(rt.ffn_down_type)) {
+          const int n_st = spec.n_embd >> 4;
+          const size_t dst_st = 16u * rt.rb_down_cpu;
+          const size_t src_st = 16u * full_down_rb;
+          const size_t off_st = 16u * down_off_cpu_col;
+          for (int st = 0; st < n_st; ++st) {
+            std::memcpy(down_cpu_raw.data() + static_cast<size_t>(st) * dst_st,
+                        lw.ffn_down.ptr() + static_cast<size_t>(st) * src_st + off_st, dst_st);
+          }
+        } else {
+          for (int i = 0; i < spec.n_embd; ++i) {
+            std::memcpy(down_cpu_raw.data() + static_cast<size_t>(i) * rt.rb_down_cpu,
+                        lw.ffn_down.ptr() + static_cast<size_t>(i) * full_down_rb + down_off_cpu_col,
+                        rt.rb_down_cpu);
+          }
         }
         const uint8_t* raw_gate_cpu = ls.has_ffn_gate ? (lw.ffn_gate.ptr() + row_off_g) : nullptr;
         const uint8_t* raw_up_cpu = lw.ffn_up.ptr() + row_off_u;
@@ -1690,11 +1849,40 @@ struct GgufEngineImpl {
               {raw_gate_cpu, rt.n_cpu},
               {raw_up_cpu, rt.n_cpu},
           };
-          kern::fitq_sp::pack_fitq_concat_sp(rt.ffn_type,
-                                             std::span<const std::pair<const uint8_t*, int>>(gu_pf_segs, 2),
-                                             rt.rb_gu, rt.h_pf_fitq_slab + rt.pf_cpu_gate_off, spec.n_embd / 128);
-          kern::fitq_sp::pack_fitq_matrix_sp(rt.ffn_type, down_cpu_raw.data(), rt.rb_down_cpu,
-                                             rt.h_pf_fitq_slab + rt.pf_cpu_down_off, spec.n_embd, rt.n_cpu / 128);
+          const std::pair<const uint8_t*, int> dn_one{down_cpu_raw.data(), spec.n_embd};
+          if (vx::ggml_is_txq(rt.ffn_type)) {
+            std::memcpy(rt.h_pf_fitq_slab + rt.pf_cpu_gate_off, raw_gate_cpu, g_full);
+            std::memcpy(rt.h_pf_fitq_slab + rt.pf_cpu_gate_off + g_full, raw_up_cpu, u_full);
+            std::memcpy(rt.h_pf_fitq_slab + rt.pf_cpu_down_off, down_cpu_raw.data(), dn_full);
+            const int r0_c = rt.n_vram + rt.n_dma;
+            if (static_cast<int>(lw.ffn_gate.row_scales.size()) >= r0_c + rt.n_cpu &&
+                static_cast<int>(lw.ffn_up.row_scales.size()) >= r0_c + rt.n_cpu) {
+              std::vector<float> crs;
+              crs.reserve(static_cast<size_t>(2 * rt.n_cpu));
+              crs.insert(crs.end(), lw.ffn_gate.row_scales.begin() + r0_c, lw.ffn_gate.row_scales.begin() + r0_c + rt.n_cpu);
+              crs.insert(crs.end(), lw.ffn_up.row_scales.begin() + r0_c, lw.ffn_up.row_scales.begin() + r0_c + rt.n_cpu);
+              rt.d_gu_cpu_row_scales = upload_fp32_vec(crs);
+            }
+            if (!rt.d_down_vram_row_scales && !lw.ffn_down.row_scales.empty()) {
+              rt.d_down_vram_row_scales = upload_fp32_vec(lw.ffn_down.row_scales);
+            }
+          } else if (vx::ggml_is_vxq2(rt.ffn_type)) {
+            kern::xq_gpu::pack_vxq2_concat_qp(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_pf_segs, 2),
+                                              rt.rb_gu, rt.h_pf_fitq_slab + rt.pf_cpu_gate_off, spec.n_embd / 128);
+            kern::xq_gpu::pack_vxq2_concat_qp(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(&dn_one, 1),
+                                              rt.rb_down_cpu, rt.h_pf_fitq_slab + rt.pf_cpu_down_off, rt.n_cpu / 128);
+          } else if (vx::ggml_is_atxq(rt.ffn_type)) {
+            kern::xq_gpu::pack_atxq_concat_aligned(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(gu_pf_segs, 2),
+                                                   rt.rb_gu, rt.h_pf_fitq_slab + rt.pf_cpu_gate_off, spec.n_embd / 128);
+            kern::xq_gpu::pack_atxq_concat_aligned(rt.ffn_type, std::span<const std::pair<const uint8_t*, int>>(&dn_one, 1),
+                                                   rt.rb_down_cpu, rt.h_pf_fitq_slab + rt.pf_cpu_down_off, rt.n_cpu / 128);
+          } else {
+            kern::fitq_sp::pack_fitq_concat_sp(rt.ffn_type,
+                                               std::span<const std::pair<const uint8_t*, int>>(gu_pf_segs, 2),
+                                               rt.rb_gu, rt.h_pf_fitq_slab + rt.pf_cpu_gate_off, spec.n_embd / 128);
+            kern::fitq_sp::pack_fitq_matrix_sp(rt.ffn_type, down_cpu_raw.data(), rt.rb_down_cpu,
+                                               rt.h_pf_fitq_slab + rt.pf_cpu_down_off, spec.n_embd, rt.n_cpu / 128);
+          }
         } else {
           if (ls.has_ffn_gate && !rt.cpu_gate_in_vram && g_full > 0) {
             std::memcpy(rt.h_pf_fitq_slab + rt.pf_cpu_gate_off, raw_gate_cpu, g_full);
@@ -2081,7 +2269,7 @@ struct GgufEngineImpl {
         AXD_CU_CK(cudaMalloc(&d_xq_ffn_in, mb * embd_nb128 * sizeof(kern::gpu::FitqAct128)));
       }
     }
-    if (cfg.exact_fp32_fitq) {
+    if (cfg.exact_fp32_fitq || (any_non_sp_gpu_slice && (any_xq_v22 || any_vxq2))) {
       AXD_CU_CK(cudaMalloc(&d_x_rot, mb * max_nb128 * 128 * sizeof(float)));
       AXD_CU_CK(cudaMalloc(&d_x_sum, mb * max_nb128 * sizeof(float)));
     }
@@ -2306,8 +2494,13 @@ struct GgufEngineImpl {
       cf(rt.d_b_ffn_gate); cf(rt.d_b_ffn_up); cf(rt.d_b_ffn_down);
       cf(rt.d_rope_inv_freq_short); cf(rt.d_rope_inv_freq_long);
       cf(rt.d_qkvg); cf(rt.d_wq); cf(rt.d_wk); cf(rt.d_wv); cf(rt.d_wgate); cf(rt.d_wo);
+      cf(rt.d_qkvg_row_scales); cf(rt.d_wq_row_scales); cf(rt.d_wk_row_scales);
+      cf(rt.d_wv_row_scales); cf(rt.d_wgate_row_scales); cf(rt.d_wo_row_scales);
       cf(rt.d_k_cache); cf(rt.d_v_cache); cf(rt.d_k_scale); cf(rt.d_v_scale);
       cf(rt.d_gate_up_vram); cf(rt.d_gate_vram); cf(rt.d_up_vram); cf(rt.d_down_vram);
+      cf(rt.d_gu_vram_row_scales); cf(rt.d_gate_vram_row_scales);
+      cf(rt.d_up_vram_row_scales); cf(rt.d_down_vram_row_scales);
+      cf(rt.d_gu_dma_row_scales); cf(rt.d_gu_cpu_row_scales);
       cf(rt.d_gate_cpu_router);
       if (rt.h_dma_cuda_host) {
         chf(rt.h_dma_slab);
@@ -2337,7 +2530,7 @@ struct GgufEngineImpl {
       }
     }
     layers.clear();
-    cf(d_output_norm); cf(d_output_norm_bias); cf(d_output_head);
+    cf(d_output_norm); cf(d_output_norm_bias); cf(d_output_head); cf(d_head_row_scales);
     cf(d_ple_model_proj); cf(d_ple_proj_norm); cf(d_ple_tok); cf(d_ple_all); cf(d_ple_gate_buf);
     cf(d_split_val); cf(d_split_meta);
     cf(d_kv_f16_k_tmp); cf(d_kv_f16_v_tmp); cf(d_seq_linear_slots);
@@ -2553,7 +2746,7 @@ struct GgufEngineImpl {
   }
 
   bool skip_int8_xq_for_sp() const {
-    return use_wmma_fp16 && !cfg.exact_fp32_fitq && !any_non_sp_gpu_slice;
+    return use_wmma_fp16 && !cfg.exact_fp32_fitq && !any_non_sp_gpu_slice && !any_xq_v22;
   }
 
   void quant_fitq_act(const float* d_in, int ld, int M, int K, bool force_need_xq = false, bool vtq_r64 = false) {
@@ -2715,6 +2908,10 @@ struct GgufEngineImpl {
       }
       return;
     }
+    if (!fitq_sp && (vx::ggml_is_vxq2(type) || vx::ggml_is_atxq(type)) &&
+        !cfg.exact_fp32_fitq && d_x_rot != nullptr && (K % 128 == 0)) {
+      kern::gpu::launch_quantize_fitq_act(compute_stream, d_in, ld, M, K, nullptr, d_x_rot, nullptr, nullptr, false, false);
+    }
     kern::gpu::launch_dense_linear_segs_cuda(
         compute_stream, type, d_w, rb, N, K,
         d_in, ld, d_xq_override ? d_xq_override : d_xq, d_x_rot, d_x_sum, M, out_segs,
@@ -2732,8 +2929,9 @@ struct GgufEngineImpl {
                   const kern::gpu::FitqAct128* d_xq_override = nullptr,
                   float out_scale = 1.0f,
                   const __half* pre_cast_f16 = nullptr,
-                  bool pre_quant_ada_fp8 = false) {
-    linear_gpu_segs(type, d_w, rb, N, K, d_in, ld, M, kern::gpu::OutSeg4::single(d_out, N, ldy, out_scale),
+                  bool pre_quant_ada_fp8 = false,
+                  const float* row_scales = nullptr) {
+    linear_gpu_segs(type, d_w, rb, N, K, d_in, ld, M, kern::gpu::OutSeg4::single(d_out, N, ldy, out_scale, row_scales),
                     accumulate, in_ffn_phase, fitq_sp, d_xq_override, pre_cast_f16, pre_quant_ada_fp8);
   }
 
@@ -2812,6 +3010,7 @@ struct GgufEngineImpl {
     gu_segs.end_row[1] = 2 * rt.n_vram;
     gu_segs.ldy[1] = rt.n_vram;
     gu_segs.scale[1] = rt.up_scale2;
+    gu_segs.row_scales = rt.d_gu_vram_row_scales;
     gu_segs.nseg = 2;
     linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
                     d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp, d_xq_in, gu_pre_f16, gu_pre_ada_fp8);
@@ -2881,7 +3080,7 @@ struct GgufEngineImpl {
     float* dn_dst = d_down_out_override ? d_down_out_override : d_ffn_accum;
     linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                d_h_buf, rt.n_vram, M, dn_dst, spec.n_embd, down_accumulate, true, rt.down_vram_is_sp,
-               nullptr, rt.down_scale2, h_f16, pre_quant_ada_fp8);
+               nullptr, rt.down_scale2, h_f16, pre_quant_ada_fp8, rt.d_down_vram_row_scales);
     if (rt.has_ffn_dn_lora) {
       apply_lora_target(rt, model::LoraTarget::FfnDown, d_h_buf, rt.n_vram, M, dn_dst, spec.n_embd, 0, rt.n_vram, 0, 0);
     }
@@ -2895,7 +3094,7 @@ struct GgufEngineImpl {
              t == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||
              t == static_cast<uint32_t>(vx::GgmlType::MXFP8);
     };
-    auto run_proj = [&](uint32_t wt, const uint8_t* dw, size_t rb, int n_out, float* y_out, float sc2) {
+    auto run_proj = [&](uint32_t wt, const uint8_t* dw, size_t rb, int n_out, float* y_out, float sc2, const float* rsc = nullptr) {
       if (is_trellis128_type(wt) && (spec.n_embd % 128 == 0)) {
         const PrepKind want = is_vtq_type(wt) ? PrepKind::Vtq : PrepKind::Fitq;
         if (prep != want) {
@@ -2903,19 +3102,19 @@ struct GgufEngineImpl {
           prep = want;
         }
       }
-      linear_gpu(wt, dw, rb, n_out, spec.n_embd, d_x_norm, spec.n_embd, M, y_out, n_out, false, false, false, nullptr, sc2);
+      linear_gpu(wt, dw, rb, n_out, spec.n_embd, d_x_norm, spec.n_embd, M, y_out, n_out, false, false, false, nullptr, sc2, nullptr, false, rsc);
       if (is_raw_f16_t(wt) && use_wmma_fp16) {
         // Raw FP16 cast inside linear_gpu_segs overwrites d_x_rot_f16 when use_wmma_fp16 is active.
         prep = PrepKind::None;
       }
     };
-    run_proj(rt.wq_type, rt.d_wq, rt.rb_wq, ls.q_dim(), d_q, rt.wq_scale2);
-    run_proj(rt.wk_type, rt.d_wk, rt.rb_wk, ls.kv_dim(), d_k_raw, rt.wk_scale2);
+    run_proj(rt.wq_type, rt.d_wq, rt.rb_wq, ls.q_dim(), d_q, rt.wq_scale2, rt.d_wq_row_scales);
+    run_proj(rt.wk_type, rt.d_wk, rt.rb_wk, ls.kv_dim(), d_k_raw, rt.wk_scale2, rt.d_wk_row_scales);
     if (!ls.k_eq_v) {
-      run_proj(rt.wv_type, rt.d_wv, rt.rb_wv, ls.kv_dim(), d_v_raw, rt.wv_scale2);
+      run_proj(rt.wv_type, rt.d_wv, rt.rb_wv, ls.kv_dim(), d_v_raw, rt.wv_scale2, rt.d_wv_row_scales);
     }
     if (ls.has_attn_gate && rt.d_wgate) {
-      run_proj(rt.wgate_type, rt.d_wgate, rt.rb_wgate, ls.q_dim(), d_attn_gate, rt.wgate_scale2);
+      run_proj(rt.wgate_type, rt.d_wgate, rt.rb_wgate, ls.q_dim(), d_attn_gate, rt.wgate_scale2, rt.d_wgate_row_scales);
     }
   }
 
@@ -2928,7 +3127,8 @@ struct GgufEngineImpl {
         quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/true, is_vtq_type(rt.ffn_gate_type));
       }
       linear_gpu(rt.ffn_gate_type, d_gate, rt.rb_gate, n_slice, spec.n_embd,
-                 d_x_norm, spec.n_embd, M, d_gate_buf, n_slice, false, true, gate_is_sp, nullptr, rt.gate_scale2);
+                 d_x_norm, spec.n_embd, M, d_gate_buf, n_slice, false, true, gate_is_sp, nullptr, rt.gate_scale2,
+                 nullptr, false, (r0_slice == 0) ? rt.d_gate_vram_row_scales : nullptr);
       if (rt.d_b_ffn_gate) add_bias_rows(d_gate_buf, n_slice, rt.d_b_ffn_gate + r0_slice, M, n_slice);
       if (rt.has_ffn_in_lora) {
         apply_lora_target(rt, model::LoraTarget::FfnGate, d_x_norm, spec.n_embd, M, d_gate_buf, n_slice, 0, 0, r0_slice, n_slice);
@@ -2938,7 +3138,8 @@ struct GgufEngineImpl {
       quant_fitq_act(d_x_norm, spec.n_embd, M, spec.n_embd, /*force_need_xq=*/true, is_vtq_type(rt.ffn_up_type));
     }
     linear_gpu(rt.ffn_up_type, d_up, rt.rb_up, n_slice, spec.n_embd,
-               d_x_norm, spec.n_embd, M, d_up_buf, n_slice, false, true, false, nullptr, rt.up_scale2);
+               d_x_norm, spec.n_embd, M, d_up_buf, n_slice, false, true, false, nullptr, rt.up_scale2,
+               nullptr, false, (r0_slice == 0) ? rt.d_up_vram_row_scales : nullptr);
     if (rt.d_b_ffn_up) add_bias_rows(d_up_buf, n_slice, rt.d_b_ffn_up + r0_slice, M, n_slice);
     if (rt.has_ffn_in_lora) {
       apply_lora_target(rt, model::LoraTarget::FfnUp, d_x_norm, spec.n_embd, M, d_up_buf, n_slice, 0, 0, r0_slice, n_slice);
@@ -2960,7 +3161,7 @@ struct GgufEngineImpl {
     }
     float* dn_dst = d_out_override ? d_out_override : d_ffn_accum;
     linear_gpu(rt.ffn_down_type, d_down, rb_down, spec.n_embd, n_slice, d_h_buf, n_slice, M,
-               dn_dst, spec.n_embd, accumulate, true, down_is_sp, nullptr, rt.down_scale2);
+               dn_dst, spec.n_embd, accumulate, true, down_is_sp, nullptr, rt.down_scale2, nullptr, false, rt.d_down_vram_row_scales);
     if (rt.has_ffn_dn_lora) {
       apply_lora_target(rt, model::LoraTarget::FfnDown, d_h_buf, n_slice, M, dn_dst, spec.n_embd, r0_slice, n_slice, 0, 0);
     }
@@ -2970,7 +3171,8 @@ struct GgufEngineImpl {
                             size_t rb_gu, size_t rb_down, int n_slice, int M,
                             const kern::gpu::FitqAct128* d_xq_in, bool accumulate,
                             float* d_out_override = nullptr,
-                            float gate_scale2 = 1.0f, float up_scale2 = 1.0f, float down_scale2 = 1.0f) {
+                            float gate_scale2 = 1.0f, float up_scale2 = 1.0f, float down_scale2 = 1.0f,
+                            const float* gu_row_scales = nullptr, const float* down_row_scales = nullptr) {
     const bool is_fq = is_trellis128_type(type);
     const bool is_vtq = is_vtq_type(type);
     const bool reuse_xq_in = (d_xq_in != nullptr) && !cfg.exact_fp32_fitq && !use_wmma_fp16;
@@ -2986,6 +3188,7 @@ struct GgufEngineImpl {
     gu_segs.end_row[1] = 2 * n_slice;
     gu_segs.ldy[1] = n_slice;
     gu_segs.scale[1] = up_scale2;
+    gu_segs.row_scales = gu_row_scales;
     gu_segs.nseg = 2;
     linear_gpu_segs(type, d_gu_sp, rb_gu, 2 * n_slice, spec.n_embd,
                     d_x_norm, spec.n_embd, M, gu_segs, false, true, /*fitq_sp=*/true,
@@ -3007,7 +3210,7 @@ struct GgufEngineImpl {
     }
     linear_gpu(type, d_down_sp, rb_down, spec.n_embd, n_slice,
                d_h_buf, n_slice, M, d_out_override ? d_out_override : d_ffn_accum,
-               spec.n_embd, accumulate, true, /*fitq_sp=*/true, nullptr, down_scale2);
+               spec.n_embd, accumulate, true, /*fitq_sp=*/true, nullptr, down_scale2, nullptr, false, down_row_scales);
   }
 
   void run_gpu_ffn_slice(uint32_t type, const uint8_t* d_gate, const uint8_t* d_up, const uint8_t* d_down,
@@ -3194,7 +3397,7 @@ struct GgufEngineImpl {
       }
       linear_gpu(head_type, d_output_head, head_rb, spec.n_vocab, spec.n_embd,
                  d_x_norm, spec.n_embd, cur_rows, d_logits, spec.n_vocab, false, false, head_is_sp,
-                 nullptr, head_scale2, head_pre_f16);
+                 nullptr, head_scale2, head_pre_f16, false, d_head_row_scales);
       pt1(13);  // FinalNorm+LMHead_Lin
       pt0();
       if (want_top20) {
@@ -3670,6 +3873,7 @@ struct GgufEngineImpl {
             pk_segs.y[si] = d_gate_buf + cur_end; pk_segs.scale[si] = rt.qkvg_scale2[si];
             cur_end += ls.q_dim(); pk_segs.end_row[si] = cur_end; pk_segs.ldy[si] = rt.qkvg_rows; ++si;
           }
+          pk_segs.row_scales = rt.d_qkvg_row_scales;
           pk_segs.nseg = si;
           linear_gpu_segs(rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows, spec.n_embd,
                           d_x_norm, spec.n_embd, M, pk_segs, false, false, rt.qkvg_is_sp, nullptr, attn_pre_f16, attn_pre_ada_fp8);
@@ -3707,6 +3911,7 @@ struct GgufEngineImpl {
             qkvg_segs.ldy[si] = ls.q_dim();
             ++si;
           }
+          qkvg_segs.row_scales = rt.d_qkvg_row_scales;
           qkvg_segs.nseg = si;
           linear_gpu_segs(rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows, spec.n_embd,
                           d_x_norm, spec.n_embd, M, qkvg_segs, false, false, rt.qkvg_is_sp, nullptr, attn_pre_f16, attn_pre_ada_fp8);
@@ -3973,7 +4178,7 @@ struct GgufEngineImpl {
         pt0();
         linear_gpu(rt.wo_type, rt.d_wo, rt.rb_wo_in, spec.n_embd, ls.q_dim(),
                    d_attn_out, ls.q_dim(), M, wo_dst, spec.n_embd,
-                   fuse_wo_res, false, rt.wo_is_sp, nullptr, rt.wo_scale2, wo_pre_f16, wo_pre_ada_fp8);
+                   fuse_wo_res, false, rt.wo_is_sp, nullptr, rt.wo_scale2, wo_pre_f16, wo_pre_ada_fp8, rt.d_wo_row_scales);
         if (rt.has_o_lora) {
           apply_lora_target(rt, model::LoraTarget::AttnO, d_attn_out, ls.q_dim(), M, wo_dst, spec.n_embd);
         }
@@ -4131,6 +4336,7 @@ struct GgufEngineImpl {
             kern::gpu::OutSeg4 gu_segs;
             gu_segs.y[0] = d_gate_buf; gu_segs.end_row[0] = rt.n_vram; gu_segs.ldy[0] = rt.n_vram; gu_segs.scale[0] = rt.gate_scale2;
             gu_segs.y[1] = d_up_buf;   gu_segs.end_row[1] = 2 * rt.n_vram; gu_segs.ldy[1] = rt.n_vram; gu_segs.scale[1] = rt.up_scale2;
+            gu_segs.row_scales = rt.d_gu_vram_row_scales;
             gu_segs.nseg = 2;
             linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
                             d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp, ffn_xq_dst, ffn_pre_f16, ffn_pre_ada_fp8);
@@ -4197,7 +4403,7 @@ struct GgufEngineImpl {
             pt0();
             linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                        d_h_buf, rt.n_vram, M, fuse_down_res ? d_x : d_ffn_accum, spec.n_embd,
-                       fuse_down_res, true, rt.down_vram_is_sp, nullptr, rt.down_scale2, h_f16, pre_quant_ada_fp8);
+                       fuse_down_res, true, rt.down_vram_is_sp, nullptr, rt.down_scale2, h_f16, pre_quant_ada_fp8, rt.d_down_vram_row_scales);
             pt1(12);  // Down Linear
           } else {
             run_gpu_ffn_vram_slice(ls, rt, M, ffn_pre_rotated, is_prefill_chunk,
@@ -4215,7 +4421,8 @@ struct GgufEngineImpl {
           if (rt.dma_is_sp) {
             run_gpu_ffn_sp_slice(rt.ffn_type, base + rt.dma_gate_off, base + rt.dma_down_off,
                                  rt.rb_gu, rt.rb_down_dma, rt.n_dma, M, ffn_xq_dst, gpu_accum_initialized,
-                                 nullptr, rt.gate_scale2, rt.up_scale2, rt.down_scale2);
+                                 nullptr, rt.gate_scale2, rt.up_scale2, rt.down_scale2,
+                                 rt.d_gu_dma_row_scales, rt.d_down_vram_row_scales);
           } else if (!rt.ffn_homog_gated) {
             run_gpu_ffn_hetero_slice(ls, rt,
                                      ls.has_ffn_gate ? (base + rt.dma_gate_off) : nullptr,
@@ -4238,7 +4445,8 @@ struct GgufEngineImpl {
           if (rt.pf_cpu_is_sp) {
             run_gpu_ffn_sp_slice(rt.ffn_type, base + rt.pf_cpu_gate_off, base + rt.pf_cpu_down_off,
                                  rt.rb_gu, rt.rb_down_cpu, rt.n_cpu, M, ffn_xq_dst, gpu_accum_initialized,
-                                 nullptr, rt.gate_scale2, rt.up_scale2, rt.down_scale2);
+                                 nullptr, rt.gate_scale2, rt.up_scale2, rt.down_scale2,
+                                 rt.d_gu_cpu_row_scales, rt.d_down_vram_row_scales);
           } else if (!rt.ffn_homog_gated) {
             const uint8_t* pf_gate = ls.has_ffn_gate
                                          ? (rt.cpu_gate_in_vram ? rt.d_gate_cpu_router : (base + rt.pf_cpu_gate_off))
@@ -4637,7 +4845,7 @@ struct GgufEngineImpl {
       }
       linear_gpu(head_type, d_output_head, head_rb, spec.n_vocab, spec.n_embd,
                  d_x_norm, spec.n_embd, cur_rows, d_logits, spec.n_vocab, false, false, head_is_sp,
-                 nullptr, head_scale2, head_pre_f16);
+                 nullptr, head_scale2, head_pre_f16, false, d_head_row_scales);
       if (want_top20) {
         kern::gpu::launch_logit_softcap_and_topk20(
             compute_stream, d_logits, cur_rows, spec.n_vocab,
@@ -4951,6 +5159,7 @@ struct GgufEngineImpl {
             if (ls.has_attn_gate) {
               qkvg_segs.y[si] = d_attn_gate; qkvg_segs.scale[si] = rt.qkvg_scale2[si]; cur_end += ls.q_dim(); qkvg_segs.end_row[si] = cur_end; qkvg_segs.ldy[si] = ls.q_dim(); ++si;
             }
+            qkvg_segs.row_scales = rt.d_qkvg_row_scales;
             qkvg_segs.nseg = si;
             linear_gpu_segs(rt.attn_type, rt.d_qkvg, rt.rb_qkv_in, rt.qkvg_rows, spec.n_embd,
                             d_x_norm, spec.n_embd, m_t, qkvg_segs, false, false, rt.qkvg_is_sp);
@@ -5041,7 +5250,7 @@ struct GgufEngineImpl {
           pt0();
           linear_gpu(rt.wo_type, rt.d_wo, rt.rb_wo_in, spec.n_embd, ls.q_dim(),
                      d_attn_out, ls.q_dim(), m_t, fuse_wo_res ? d_xt : d_proj_tmp, spec.n_embd,
-                     fuse_wo_res, false, rt.wo_is_sp, nullptr, rt.wo_scale2);
+                     fuse_wo_res, false, rt.wo_is_sp, nullptr, rt.wo_scale2, nullptr, false, rt.d_wo_row_scales);
           if (rt.d_bo) {
             add_bias_rows(fuse_wo_res ? d_xt : d_proj_tmp, spec.n_embd, rt.d_bo, m_t, spec.n_embd);
           }
@@ -5071,6 +5280,7 @@ struct GgufEngineImpl {
                 kern::gpu::OutSeg4 gu_segs;
                 gu_segs.y[0] = d_gate_buf; gu_segs.end_row[0] = rt.n_vram; gu_segs.ldy[0] = rt.n_vram; gu_segs.scale[0] = rt.gate_scale2;
                 gu_segs.y[1] = d_up_buf; gu_segs.end_row[1] = 2 * rt.n_vram; gu_segs.ldy[1] = rt.n_vram; gu_segs.scale[1] = rt.up_scale2;
+                gu_segs.row_scales = rt.d_gu_vram_row_scales;
                 gu_segs.nseg = 2;
                 linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
                                 d_x_norm, spec.n_embd, m_t, gu_segs, false, true, rt.gu_vram_is_sp, d_xqt);
@@ -5083,7 +5293,7 @@ struct GgufEngineImpl {
                 pt0();
                 linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                            d_h_buf, rt.n_vram, m_t, d_xt, spec.n_embd, /*accumulate=*/true, true, rt.down_vram_is_sp,
-                           nullptr, rt.down_scale2);
+                           nullptr, rt.down_scale2, nullptr, false, rt.d_down_vram_row_scales);
                 pt1(12);
               } else {
                 run_gpu_ffn_vram_slice(ls, rt, m_t, /*pre_rotated=*/true, /*is_prefill_chunk=*/true,
@@ -5172,12 +5382,13 @@ struct GgufEngineImpl {
             if (direct_res_mode) {
               const kern::gpu::FitqAct128* d_xqt = sc.d_sc_xq + static_cast<size_t>(t_off) * embd_nb128;
               auto run_sp_prof = [&](const uint8_t* d_gu_sp, const uint8_t* d_dn_sp,
-                                     size_t rb_gu, size_t rb_dn, int n_sl) {
+                                     size_t rb_gu, size_t rb_dn, int n_sl, const float* gu_rs) {
                 if (prof_now) {
                   pt0();
                   kern::gpu::OutSeg4 gu_segs;
                   gu_segs.y[0] = d_gate_buf; gu_segs.end_row[0] = n_sl; gu_segs.ldy[0] = n_sl; gu_segs.scale[0] = rt.gate_scale2;
                   gu_segs.y[1] = d_up_buf; gu_segs.end_row[1] = 2 * n_sl; gu_segs.ldy[1] = n_sl; gu_segs.scale[1] = rt.up_scale2;
+                  gu_segs.row_scales = gu_rs;
                   gu_segs.nseg = 2;
                   linear_gpu_segs(rt.ffn_type, d_gu_sp, rb_gu, 2 * n_sl, spec.n_embd,
                                   d_x_norm, spec.n_embd, m_t, gu_segs, false, true, true, d_xqt);
@@ -5190,20 +5401,20 @@ struct GgufEngineImpl {
                   pt0();
                   linear_gpu(rt.ffn_type, d_dn_sp, rb_dn, spec.n_embd, n_sl,
                              d_h_buf, n_sl, m_t, d_xt, spec.n_embd, /*accumulate=*/true, true, true,
-                             nullptr, rt.down_scale2);
+                             nullptr, rt.down_scale2, nullptr, false, rt.d_down_vram_row_scales);
                   pt1(12);
                 } else {
                   run_gpu_ffn_sp_slice(rt.ffn_type, d_gu_sp, d_dn_sp, rb_gu, rb_dn, n_sl, m_t, d_xqt, true, d_xt,
-                                       rt.gate_scale2, rt.up_scale2, rt.down_scale2);
+                                       rt.gate_scale2, rt.up_scale2, rt.down_scale2, gu_rs, rt.d_down_vram_row_scales);
                 }
               };
               if (rt.n_dma > 0) {
                 uint8_t* base = d_dma_pingpong[pp];
-                run_sp_prof(base + rt.dma_gate_off, base + rt.dma_down_off, rt.rb_gu, rt.rb_down_dma, rt.n_dma);
+                run_sp_prof(base + rt.dma_gate_off, base + rt.dma_down_off, rt.rb_gu, rt.rb_down_dma, rt.n_dma, rt.d_gu_dma_row_scales);
               }
               if (rt.n_cpu > 0) {
                 uint8_t* base = d_pf_cpu_pingpong[pp];
-                run_sp_prof(base + rt.pf_cpu_gate_off, base + rt.pf_cpu_down_off, rt.rb_gu, rt.rb_down_cpu, rt.n_cpu);
+                run_sp_prof(base + rt.pf_cpu_gate_off, base + rt.pf_cpu_down_off, rt.rb_gu, rt.rb_down_cpu, rt.n_cpu, rt.d_gu_cpu_row_scales);
               }
             } else {
               float* d_ft = sc.d_sc_ffn + static_cast<size_t>(t_off) * spec.n_embd;
@@ -5231,7 +5442,8 @@ struct GgufEngineImpl {
                 if (rt.dma_is_sp) {
                   run_gpu_ffn_sp_slice(rt.ffn_type, base + rt.dma_gate_off, base + rt.dma_down_off,
                                        rt.rb_gu, rt.rb_down_dma, rt.n_dma, m_t, ffn_xq_dst, acc_init, d_ft,
-                                       rt.gate_scale2, rt.up_scale2, rt.down_scale2);
+                                       rt.gate_scale2, rt.up_scale2, rt.down_scale2,
+                                       rt.d_gu_dma_row_scales, rt.d_down_vram_row_scales);
                 } else if (!rt.ffn_homog_gated) {
                   run_gpu_ffn_hetero_slice(ls, rt,
                                            ls.has_ffn_gate ? (base + rt.dma_gate_off) : nullptr,
@@ -5249,7 +5461,8 @@ struct GgufEngineImpl {
                 if (rt.pf_cpu_is_sp) {
                   run_gpu_ffn_sp_slice(rt.ffn_type, base + rt.pf_cpu_gate_off, base + rt.pf_cpu_down_off,
                                        rt.rb_gu, rt.rb_down_cpu, rt.n_cpu, m_t, ffn_xq_dst, acc_init, d_ft,
-                                       rt.gate_scale2, rt.up_scale2, rt.down_scale2);
+                                       rt.gate_scale2, rt.up_scale2, rt.down_scale2,
+                                       rt.d_gu_cpu_row_scales, rt.d_down_vram_row_scales);
                 } else if (!rt.ffn_homog_gated) {
                   const uint8_t* pf_gate = ls.has_ffn_gate
                                                ? (rt.cpu_gate_in_vram ? rt.d_gate_cpu_router : (base + rt.pf_cpu_gate_off))

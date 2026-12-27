@@ -49,6 +49,7 @@ if(VX_CUDA)
   add_library(vxdense_cuda STATIC
     src/dense/quant/fitq_encoder_128.cu
     src/dense/quant/vtq_encoder_sm70.cu
+    src/dense/quant/xq_encoder.cu
     src/dense/kern/gpu_fitq1.cu
     src/dense/engine/hybrid_engine.cu
     src/dense/engine/fitq1_engine_backend.cu
