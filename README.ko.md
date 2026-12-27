@@ -43,11 +43,11 @@
   - 5대 네이티브 아키텍처 팩(`volta`, `turing`, `ampere`, `ada`, `blackwell`)이 단일 팻 바이너리에 함께 컴파일되어 GPU별로 독립 런타임 디스패치됩니다(`RankRoute` + `PerDeviceOnce`, 전역 정적 CUDA 캐시 제로).
   - 범용 `portable` 팩이 Pascal(`sm_61`) 및 미특화 조합의 즉시 실행(`✅ Portable Compat`)을 보장합니다.
 - **외부 추론 프레임워크 의존성 제로 & 아키텍처 전용 양자화 코덱**:
-  - 자체 C++20/CUDA Tensor Core PTX/SASS(`HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` 비트-슬라이스 `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + 풀레이트 `FP8 E4M3/128` QMMA, Blackwell 5세대 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩 내장.
+  - 자체 C++20/CUDA Tensor Core PTX/SASS(`HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` 비트-슬라이스 `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + 풀레이트 `FP8 E4M3/128` QMMA, Blackwell 5세대 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`, 및 **XQ v2.2** 9-아키텍처 `0`-스필 통합 스위트: `VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117` — Dense, MoE, CPU AVX2 오프로드, `TP=2/4` NVLink, `DFlash-2` 공유 헤드)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩 내장.
   - 무손실 투기적 디코딩(`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`) 및 원자적 Router 모드 핫스왑을 지원하는 OpenAI / Anthropic / Responses / Ollama 멀티 프로토콜 HTTP 서버.
 
 > [!NOTE]
-> **향후 `v1.1` 양자화 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에서 `CUDAXceed` 및 10개 아키텍처 포크 전체에 도입될 예정입니다. `v1.0.0`은 검증된 `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `MXFP8`, `NL3`/`NL4` 및 30종+ 표준 GGUF 포맷을 제공합니다.
+> **양자화 지원 범위**: 검증된 **`XQ v2.2`**(`VXQ v2.1`, `ATXQ v2`, `TXQ v1`, `0.5–6.0 bpw` + `XQ-Forge v2.2`, `sm_70..sm_120a`/`sm_103a` 전 9아키텍처 `0 B` 스필, Dense + MoE), `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `MXFP8`, `NL3`/`NL4` 및 30종+ 표준 GGUF 포맷을 제공합니다. 전용 **`FITQ 2.0`** 포맷은 차기 `v1.1`에 예정되어 있습니다.
 
 > [!NOTE]
 > **통합 범위 안내**: 비디오 확산 추론 엔진(**[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)**, Wan 2.1/2.2)은 LLM/VLM 코어와 분리해 독립 저장소로 유지합니다.
@@ -272,7 +272,7 @@ flowchart TD
 
 | 영역 | 내장 기능 요약 |
 | :--- | :--- |
-| **44종+ 가중치 포맷 및 네이티브 코덱** | Volta `VTQ 1.0`, Turing `TuringQ TQ4`, 공식 `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 표준 GGUF 30종+, 원본 SafeTensors *(`FITQ 2.0`은 차기 `v1.1` 예정)* |
+| **70종+ 가중치 포맷 및 네이티브 코덱** | **XQ v2.2**(`VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117` — Dense, MoE, 9-아키텍처 `0`-스필, CPU AVX2, `TP=2/4`, `DFlash-2`), Volta `VTQ 1.0`, Turing `TuringQ TQ4`, 공식 `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 표준 GGUF 30종+, 원본 SafeTensors *(`FITQ 2.0`은 차기 `v1.1` 예정)* |
 | **무손실 투기적 디코딩 및 품질 제어** | 엄격 무손실 기본값(`--mode default`), `DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`, Grammar Jump-Forward, `--lang-guard`, `--ko-en-penalty`, `--reasoning-replay` |
 | **3-Tier 메모리, KV 캐시 및 이종 멀티-GPU** | `VRAM ↔ RAM ↔ NVMe`, 3-Way 하이브리드, 1× `mmap`, PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`, 7모드 KV, Paged Radix FP4 KV, `HiCache`, 교차 아키텍처 `RankRoute` + `PeerLinkPolicy` |
 | **상용 멀티 프로토콜 서빙 및 VLM** | OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`), Anthropic (`/v1/messages`, `/count_tokens`), Ollama (`/api/*`), Prometheus (`/metrics`), 원자적 Router 모드 핫스왑, 27L/50L 비전, 런타임 LoRA |

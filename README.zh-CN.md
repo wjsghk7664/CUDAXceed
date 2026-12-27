@@ -43,11 +43,11 @@
   - 全部 5 个原生架构包（`volta`、`turing`、`ampere`、`ada`、`blackwell`）编译进同一多架构二进制并在运行时按 GPU 独立调度（`RankRoute` + `PerDeviceOnce`，零全局静态 CUDA 缓存）。
   - 通用 `portable` 包开箱支持 Pascal（`sm_61`）及非特化组合（`✅ Portable Compat`）。
 - **零外部运行时框架与专用量化编解码器**：
-  - 纯自包含 C++20/CUDA Tensor Core PTX/SASS（`HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` 位切片 `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + 全速 `FP8 E4M3/128` QMMA、Blackwell 第 5 代 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`）与三层 `VRAM ↔ RAM ↔ NVMe SSD` 卸载。
+  - 纯自包含 C++20/CUDA Tensor Core PTX/SASS（`HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` 位切片 `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + 全速 `FP8 E4M3/128` QMMA、Blackwell 第 5 代 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`，以及完整 **XQ v2.2** 9 架构零溢出套件：`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117` 覆盖 Dense、MoE、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2` 共享头）与三层 `VRAM ↔ RAM ↔ NVMe SSD` 卸载。
   - 无损推测解码（`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`）与 OpenAI / Anthropic / Responses / Ollama 多协议 HTTP 服务及原子 Router Mode 热切换。
 
 > [!NOTE]
-> **后续 `v1.1` 量化路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中落地，覆盖 `CUDAXceed` 与全部 10 个架构分支。`v1.0.0` 当前交付经过完整实测验证的 `VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`MXFP8`、`NL3`/`NL4` 以及 30+ 种标准 GGUF 格式。
+> **量化支持覆盖**：内置完整实测验证的 **`XQ v2.2`**（`VXQ v2.1`、`ATXQ v2`、`TXQ v1`，覆盖 `0.5–6.0 bpw` 与 `XQ-Forge v2.2`，`sm_70..sm_120a`/`sm_103a` 全 9 架构 `0 B` 溢出，Dense + MoE）、`VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`MXFP8`、`NL3`/`NL4` 以及 30+ 种标准 GGUF 格式。专用 **`FITQ 2.0`** 格式计划在 `v1.1` 推出。
 
 > [!NOTE]
 > **范围边界**：视频扩散推理（面向 Wan 2.1/2.2 的 **[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)**）作为独立仓库在 LLM/VLM 核心之外单独维护。
@@ -272,7 +272,7 @@ flowchart TD
 
 | 能力支柱 | 内置功能摘要 |
 | :--- | :--- |
-| **44+ 权重格式与原生编解码器** | Volta `VTQ 1.0`、Turing `TuringQ TQ4`、官方 `FITQ 1.0`、`FITQ-128`、Blackwell `NVFP4`/`MXFP4`/`MXFP8`、`NL3`/`NL4`、30+ GGUF、原生 SafeTensors *（`FITQ 2.0` 已排期 `v1.1`）* |
+| **70+ 权重格式与原生编解码器** | **XQ v2.2**（`VXQ v2.1` `80..92`、`ATXQ v2` `96..108`、`TXQ v1` `112..117` — Dense、MoE、9 架构零溢出、CPU AVX2、`TP=2/4`、`DFlash-2`）、Volta `VTQ 1.0`、Turing `TuringQ TQ4`、官方 `FITQ 1.0`、`FITQ-128`、Blackwell `NVFP4`/`MXFP4`/`MXFP8`、`NL3`/`NL4`、30+ GGUF、原生 SafeTensors *（`FITQ 2.0` 已排期 `v1.1`）* |
 | **无损推测解码与质量守护** | 默认严格无损（`--mode default`）、`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`、语法跳进（Grammar Jump-Forward）、`--lang-guard`、`--ko-en-penalty`、`--reasoning-replay` |
 | **三层内存、KV 缓存与异构多 GPU** | `VRAM ↔ RAM ↔ NVMe`、3-Way 混合、1× `mmap`、PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`、7 种 KV 模式、分页 Radix FP4 KV、`HiCache`、跨架构 `RankRoute` + `PeerLinkPolicy` |
 | **生产级多协议服务与多模态** | OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`）、Anthropic（`/v1/messages`、`/count_tokens`）、Ollama（`/api/*`）、Prometheus（`/metrics`）、原子 Router Mode 热切换、27L/50L 视觉、运行时 LoRA |
