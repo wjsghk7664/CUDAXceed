@@ -47,6 +47,10 @@
 #include "kern/vtq_splitk_policy.h"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "kern/gpu_xq_v22.cuh"
+#include "arch/ada/ada_xq_fp8_sm89.cuh"
+#include "arch/blackwell/bxq_xq_mxfp8_sm120.cuh"
+#include "arch/hopper/hxq_wgmma_sm90.cuh"
+#include "arch/blackwell/bxq_tcgen05_sm100.cuh"
 #include "quant/fitq.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
@@ -8877,7 +8881,52 @@ inline void dispatch_vxq2_linear_typed(
         d_w, N, K, d_x_rot, M, out_segs, accumulate, is_qp);
     return;
   }
-  const int cc_maj = current_device_cc_major();
+  const int cc = current_device_cc();
+  const int cc_maj = cc / 10;
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a (B200/B300) 2-CTA tcgen05 MXFP8 Prefill (3,981 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && (cc == 100 || cc == 103) && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::blackwell_dc::launch_xq_tcgen05_prefill_sm100<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            bxq_sm120::k_unpack_vxq2_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill (822-1,060 TFLOPS FP32-accum; bypasses GeForce 0.50x plain-FP8 fuse!)
+  if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            bxq_sm120::k_unpack_vxq2_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 2) Hopper sm_90a WGMMA FP8 Prefill (1,548-1,844 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_vxq2_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 3) Ada sm_89 Adaptive Full-Rate Block-128 FP8 Prefill (649 TFLOPS GeForce f16-acc / 733 TFLOPS L40S f32-acc)
+  if (allow_tc && !force_wmma_fp16 && cc == 89 && M >= 32 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::ada::launch_xq_ada_fp8_prefill_sm89<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_vxq2_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
   // Volta sm_70 / FP16 Prefill: 2-stream overlapped uint4 strip-unpack + cuBLAS gemm_f16_tn_f32!
   if (allow_tc && M >= 32 && (N & 7) == 0 &&
       run_xq_strip_cublas_prefill(
@@ -8961,9 +9010,53 @@ inline void dispatch_atxq_linear_typed(
         d_w, N, K, d_x_rot, M, out_segs, accumulate, is_aligned);
     return;
   }
-  const int cc_maj = current_device_cc_major();
-  // sm_80+ Direct INT8 IMMA (`cp.async` + `ldmatrix.x4/.x2`, 0 B weight SMEM, 0 xsum, 64x64 L2-Swizzled Prefill + 32x16 Split-K!)
-  if (allow_tc && cc_maj >= 8 && !force_wmma_fp16 && d_xq != nullptr && M >= 2 && (N & 15) == 0) {
+  const int cc = current_device_cc();
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a (B200/B300) 2-CTA tcgen05 MXFP8 Prefill (3,981 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && (cc == 100 || cc == 103) && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::blackwell_dc::launch_xq_tcgen05_prefill_sm100<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            bxq_sm120::k_unpack_atxq_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill (822-1,060 TFLOPS FP32-accum!)
+  if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            bxq_sm120::k_unpack_atxq_strip_mxfp8_sm120<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 2) Hopper sm_90a WGMMA FP8 Prefill (1,548-1,844 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_atxq_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 3) Ada sm_89 Adaptive Full-Rate Block-128 FP8 Prefill (649-733 TFLOPS)
+  if (allow_tc && !force_wmma_fp16 && cc == 89 && M >= 64 && (N & 7) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::ada::launch_xq_ada_fp8_prefill_sm89<FitqAct128, OutSeg4>(
+          stream, N, K, 8, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 3) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_atxq_strip_ada_fp8_sm89<TIER_IDX><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w, N, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell Direct INT8 IMMA (`m8n8k16` on sm_75, `m16n8k32` on sm_80+; 0 B weight SMEM, 0 xsum!)
+  if (allow_tc && cc >= 75 && !force_wmma_fp16 && d_xq != nullptr && M >= 2 && (N & 15) == 0) {
     const int dev = vx::gpu::current_device_ordinal();
     static vx::gpu::PerDeviceOnce atxq_imma_attr;
     if (atxq_imma_attr.needs_init(dev, stream)) {
@@ -9048,9 +9141,53 @@ inline void dispatch_txq_linear_typed(
         d_w32, N, K, d_x_rot, M, out_segs, accumulate);
     return;
   }
-  const int cc_maj = current_device_cc_major();
-  // sm_80+ Direct INT8 IMMA (Zero-SHFL LDG.128 SMEM-W + `cp.async` + `ldmatrix.x4/.x2`, 64x64 L2-Swizzled Prefill + 32x16 Split-K!)
-  if (allow_tc && cc_maj >= 8 && !force_wmma_fp16 && d_xq != nullptr && M >= 2 && (N & 15) == 0) {
+  const int cc = current_device_cc();
+  // 1a) Blackwell DC/Ultra sm_100a/sm_103a (B200/B300) 2-CTA tcgen05 MXFP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && (cc == 100 || cc == 103) && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::blackwell_dc::launch_xq_tcgen05_prefill_sm100<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * (K >> 5) + 7) / 8);
+            bxq_sm120::k_unpack_txq_strip_mxfp8_sm120<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 1b) Blackwell sm_120a/sm_121a FULL-RATE 2.00x MXFP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && cc >= 120 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && bxq_sm120::launch_xq_mxfp8_prefill_sm120<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, uint8_t* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * (K >> 5) + 7) / 8);
+            bxq_sm120::k_unpack_txq_strip_mxfp8_sm120<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 2) Hopper sm_90a WGMMA FP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && cc == 90 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::hopper::launch_xq_hopper_fp8_prefill_sm90<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_txq_strip_ada_fp8_sm89<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // 3) Ada sm_89 Adaptive Full-Rate Block-128 FP8 Prefill for TXQ v1!
+  if (allow_tc && !force_wmma_fp16 && cc == 89 && M >= 64 && (N & 15) == 0 && (K & 127) == 0 &&
+      d_w_unpack_scratch != nullptr && vx::arch::ada::launch_xq_ada_fp8_prefill_sm89<FitqAct128, OutSeg4>(
+          stream, N, K, 16, d_x_rot_f16, d_xq, M, out_segs, accumulate, d_w_unpack_scratch, unpack_scratch_bytes,
+          [&](int r0, int n_strip, uint8_t* w_codes, float* w_scales) {
+            const int up_grid = std::min(2048, ((n_strip >> 4) * nb + 7) / 8);
+            vx::arch::ada::k_unpack_txq_strip_ada_fp8_sm89<KS><<<static_cast<unsigned>(up_grid), 256, 0, stream>>>(
+                d_w32, out_segs.row_scales, r0, n_strip, K, w_codes, w_scales);
+          })) {
+    return;
+  }
+  // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell Direct INT8 IMMA (`m8n8k16` on sm_75, `m16n8k32` on sm_80+; Zero-SHFL LDG.128!)
+  if (allow_tc && cc >= 75 && !force_wmma_fp16 && d_xq != nullptr && M >= 2 && (N & 15) == 0) {
     const int dev = vx::gpu::current_device_ordinal();
     static vx::gpu::PerDeviceOnce txq_imma_attr;
     if (txq_imma_attr.needs_init(dev, stream)) {

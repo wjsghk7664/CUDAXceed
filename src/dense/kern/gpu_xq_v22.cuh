@@ -24,6 +24,7 @@
 #include <cstring>
 #include <span>
 #include <utility>
+#include <vector>
 
 #include "core/ggml_types.h"
 #include "quant/xq/atxq.h"
@@ -149,7 +150,7 @@ __device__ __forceinline__ void xq_cp_async_ca_16(uint32_t dst_smem, const void*
 
 __device__ __forceinline__ void xq_ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
@@ -159,7 +160,7 @@ __device__ __forceinline__ void xq_ldmatrix_x4(
 }
 
 __device__ __forceinline__ void xq_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                : "=r"(r0), "=r"(r1) : "r"(saddr));
@@ -175,6 +176,16 @@ __device__ __forceinline__ void xq_mma_m16n8k32_s8s8(
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  // Native Turing sm_75 IMMA.8816 (1.00x full-rate 1,392 F/SM/c on RTX 2080 Ti / T4 / Quadro RTX 8000,
+  // bit-identical fragment & lane layout to m16n8k32!).
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%4}, {%8}, {%0,%1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2,%3}, {%5}, {%8}, {%2,%3};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%6}, {%9}, {%0,%1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2,%3}, {%7}, {%9}, {%2,%3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
@@ -1048,18 +1059,21 @@ __global__ void __launch_bounds__(64) k_atxq_dp4a_gemv(
   }
 }
 
-// Roofline-Optimized Ampere/Ada/Blackwell (`sm_80..sm_120a`) Direct INT8 IMMA ATXQ v2 Kernel:
+// Roofline-Optimized Turing/Ampere/Ada/Hopper/Blackwell (`sm_75..sm_120a`) Direct INT8 IMMA ATXQ v2 Kernel:
 //   - 0 B Weight SMEM, 0 xsum, 0 redundant weight decoding (`WARPS_N == 1`, every warp owns distinct 16 output rows!)
-//   - `cp.async.ca.shared.global` double-buffered XOR-swizzled `X` + hoisted 64-bit pointers + `ldmatrix.m8n8.x4/.x2`
-//   - `WARPS_K == 1`: 64 rows/CTA (`64x64` Prefill w/ L2 Tile Swizzle GROUP_M=4 -> <=16.5 KiB SMEM -> 6 CTAs/SM!)
+//   - `sm_80+`: `cp.async.ca.shared.global` double-buffered XOR-swizzled `X` + `ldmatrix.m8n8.x4/.x2` + `m16n8k32`
+//   - `sm_75` : single-buffered synchronous `uint4` XOR-swizzled `X` (<=8.5 KiB SMEM -> 6-7 CTAs/SM in 64 KiB!) + `ldmatrix` + 4x `m8n8k16`
+//   - `WARPS_K == 1`: 64 rows/CTA (`64x64` Prefill w/ L2 Tile Swizzle GROUP_M=4)
 //   - `WARPS_K == 2` (`NT_W <= 2`, `M <= 16`): 32 rows/CTA x 2 split-K warps (2x CTAs on Wo/Down/QKV, 0 global atomics!)
 template <int TIER_IDX, int NT_W, int WARPS_K, typename ActT, typename OutSegT>
 __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
     const uint8_t* __restrict__ W_aligned, int N, int nb,
     const ActT* __restrict__ Xq, int M,
     OutSegT out_segs, bool accumulate) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static_assert(WARPS_K == 1 || (WARPS_K == 2 && NT_W <= 2), "WARPS_K=2 only supported for NT_W<=2");
+  constexpr bool kHasCpAsync = (__CUDA_ARCH__ >= 800);
+  constexpr int kXStages = kHasCpAsync ? 2 : 1;
   constexpr int PB = 32 * xq::trellis_tier_spec(TIER_IDX).qtr_bytes;
   constexpr int N_CTA = 8 * NT_W;
   constexpr int WARPS_M = 4 / WARPS_K;
@@ -1069,14 +1083,14 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
   static constexpr int kEpiT = (WARPS_K == 1 && NT_W >= 4) ? 16 : 1;
   union SmemUnion {
     struct {
-      alignas(16) int8_t x[2][WARPS_K][N_CTA][128];
-      float xsc[2][WARPS_K][N_CTA];
+      alignas(16) int8_t x[kXStages][WARPS_K][N_CTA][128];
+      float xsc[kXStages][WARPS_K][N_CTA];
     } kloop;
     float red[WARPS_M][WARPS_K][16][N_CTA];
     alignas(16) float epi[kEpiW][kEpiT][16];
   };
   __shared__ SmemUnion sm;
-  constexpr uint32_t kStageXBytes = static_cast<uint32_t>(sizeof(sm.kloop.x[0]));
+  [[maybe_unused]] constexpr uint32_t kStageXBytes = static_cast<uint32_t>(sizeof(sm.kloop.x[0]));
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1141,25 +1155,49 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
   const ActT* xq_meta_ptr = meta_valid ? (Xq + static_cast<size_t>(n_cta_base + tid) * nb) : nullptr;
 
   auto issue_x = [&](int st, int b0) {
-    const uint32_t st_off = st ? kStageXBytes : 0u;
+    if constexpr (kHasCpAsync) {
+      const uint32_t st_off = st ? kStageXBytes : 0u;
 #pragma unroll
-    for (int kk = 0; kk < WARPS_K; ++kk) {
-      const int b_idx = b0 + kk;
-      const bool b_ok = (b_idx < nb);
+      for (int kk = 0; kk < WARPS_K; ++kk) {
+        const int b_idx = b0 + kk;
+        const bool b_ok = (b_idx < nb);
 #pragma unroll
-      for (int u = 0; u < kCopyPasses; ++u) {
-        const int tok = copy_tok0 + u * 16;
-        if (tok < N_CTA) {
-          const int cb = b_ok ? copy_bytes[u] : 0;
-          const uint4* sp = reinterpret_cast<const uint4*>((xq_copy_ptr[u] + (cb ? b_idx : 0))->qs) + copy_c16;
-          xq_cp_async_ca_16(dst_x0[kk][u] + st_off, sp, cb);
+        for (int u = 0; u < kCopyPasses; ++u) {
+          const int tok = copy_tok0 + u * 16;
+          if (tok < N_CTA) {
+            const int cb = b_ok ? copy_bytes[u] : 0;
+            const uint4* sp = reinterpret_cast<const uint4*>((xq_copy_ptr[u] + (cb ? b_idx : 0))->qs) + copy_c16;
+            xq_cp_async_ca_16(dst_x0[kk][u] + st_off, sp, cb);
+          }
+        }
+        if (do_meta) {
+          sm.kloop.xsc[st][kk][tid] = (meta_valid && b_ok) ? __ldg(&(xq_meta_ptr + b_idx)->scale) : 0.0f;
         }
       }
-      if (do_meta) {
-        sm.kloop.xsc[st][kk][tid] = (meta_valid && b_ok) ? __ldg(&(xq_meta_ptr + b_idx)->scale) : 0.0f;
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    } else {
+      (void)st;
+#pragma unroll
+      for (int kk = 0; kk < WARPS_K; ++kk) {
+        const int b_idx = b0 + kk;
+        const bool b_ok = (b_idx < nb);
+#pragma unroll
+        for (int u = 0; u < kCopyPasses; ++u) {
+          const int tok = copy_tok0 + u * 16;
+          if (tok < N_CTA) {
+            const int c16_swz = copy_c16 ^ (tok & 7);
+            const bool valid_x = b_ok && (copy_bytes[u] != 0);
+            const uint4 v = valid_x
+                ? __ldg(reinterpret_cast<const uint4*>((xq_copy_ptr[u] + b_idx)->qs) + copy_c16)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sm.kloop.x[0][kk][tok][c16_swz << 4]) = v;
+          }
+        }
+        if (do_meta) {
+          sm.kloop.xsc[0][kk][tid] = (meta_valid && b_ok) ? __ldg(&(xq_meta_ptr + b_idx)->scale) : 0.0f;
+        }
       }
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
   };
 
   const uint8_t* p0_base = valid_m ? (W_aligned + static_cast<size_t>(mt0) * nb * PB) : W_aligned;
@@ -1187,7 +1225,9 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
     sc0_cur = __ldg(sc0_row + k_grp * 8 + g_id);
     sc1_cur = __ldg(sc1_row + k_grp * 8 + g_id);
   }
-  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+  if constexpr (kHasCpAsync) {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+  }
   __syncthreads();
 
   int st = 0;
@@ -1196,7 +1236,7 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
     const bool has_next = (b0 + WARPS_K < nb);
     const int b = b0 + k_grp;
     if (has_next) {
-      issue_x(st ^ 1, b0 + WARPS_K);
+      if constexpr (kHasCpAsync) issue_x(st ^ 1, b0 + WARPS_K);
       if (valid_m && b + WARPS_K < nb) {
         xq::load_tile32_lane_soa<TIER_IDX, kStreamW>(p0_base + static_cast<size_t>(b + WARPS_K) * PB, lane, w0_nxt);
         xq::load_tile32_lane_soa<TIER_IDX, kStreamW>(p1_base + static_cast<size_t>(b + WARPS_K) * PB, lane, w1_nxt);
@@ -1257,9 +1297,15 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
     if (has_next) {
       w0_cur = w0_nxt; w1_cur = w1_nxt;
       sc0_cur = sc0_nxt; sc1_cur = sc1_nxt;
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-      __syncthreads();
-      st ^= 1;
+      if constexpr (kHasCpAsync) {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+        st ^= 1;
+      } else {
+        __syncthreads();
+        issue_x(0, b0 + WARPS_K);
+        __syncthreads();
+      }
     }
   }
 
@@ -1822,17 +1868,20 @@ __global__ void __launch_bounds__(128) k_txq_dp4a_batch_sm70(
   }
 }
 
-// Roofline-Optimized TXQ v1 Direct INT8 IMMA (`sm_80..sm_120a`, Zero-SHFL LDG.128 SMEM-W + cp.async + ldmatrix.x4!):
+// Roofline-Optimized TXQ v1 Direct INT8 IMMA (`sm_75..sm_120a`, Zero-SHFL LDG.128 SMEM-W + cp.async/sync + ldmatrix.x4!):
 //   - Eliminates ALL 32..64 SHFL.SYNC per blk128 & all v1 branches & all 8B stack spills!
-//   - `WARPS_K == 1`: 64 rows/CTA (`64x64` Prefill w/ L2 Tile Swizzle GROUP_M=4, <=21 KiB SMEM -> 4 CTAs/SM!)
+//   - `sm_75` Turing uses 1-stage synchronous X SMEM (<=12.5 KiB -> 4-5 CTAs/SM in 64 KiB!) + 4x `mma.m8n8k16.s8.s8`!
+//   - `WARPS_K == 1`: 64 rows/CTA (`64x64` Prefill w/ L2 Tile Swizzle GROUP_M=4)
 //   - `WARPS_K == 2` (`NT_W <= 2`, `M <= 16`): 32 rows/CTA x 2 split-K warps (2x CTAs on Wo/Down/QKV, 0 global atomics!)
 template <int KS, int NT_W, int WARPS_K, typename ActT, typename OutSegT>
 __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_txq_imma_gemm(
     const uint32_t* __restrict__ W_tiles, int N, int nb,
     const ActT* __restrict__ Xq, int M,
     OutSegT out_segs, bool accumulate) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
   static_assert(WARPS_K == 1 || (WARPS_K == 2 && NT_W <= 2), "WARPS_K=2 only supported for NT_W<=2");
+  constexpr bool kHasCpAsync = (__CUDA_ARCH__ >= 800);
+  constexpr int kXStages = kHasCpAsync ? 2 : 1;
   constexpr int N_WORDS = 4 * KS;
   constexpr int BLK_WORDS = 8 * N_WORDS;
   constexpr int BLK_U4 = 8 * KS;
@@ -1844,15 +1893,15 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_txq_imma_gemm(
   static constexpr int kEpiT = (WARPS_K == 1 && NT_W >= 4) ? 16 : 1;
   union SmemUnion {
     struct {
-      alignas(16) int8_t x[2][WARPS_K][N_CTA][128];
-      float xsc[2][WARPS_K][N_CTA];
+      alignas(16) int8_t x[kXStages][WARPS_K][N_CTA][128];
+      float xsc[kXStages][WARPS_K][N_CTA];
       alignas(16) uint32_t w[4][BLK_WORDS];
     } kloop;
     float red[WARPS_M][WARPS_K][16][N_CTA];
     alignas(16) float epi[kEpiW][kEpiT][16];
   };
   __shared__ SmemUnion sm;
-  constexpr uint32_t kStageXBytes = static_cast<uint32_t>(sizeof(sm.kloop.x[0]));
+  [[maybe_unused]] constexpr uint32_t kStageXBytes = static_cast<uint32_t>(sizeof(sm.kloop.x[0]));
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1928,25 +1977,49 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_txq_imma_gemm(
   const ActT* xq_meta_ptr = meta_valid ? (Xq + static_cast<size_t>(n_cta_base + tid) * nb) : nullptr;
 
   auto issue_x = [&](int st, int b0) {
-    const uint32_t st_off = st ? kStageXBytes : 0u;
+    if constexpr (kHasCpAsync) {
+      const uint32_t st_off = st ? kStageXBytes : 0u;
 #pragma unroll
-    for (int kk = 0; kk < WARPS_K; ++kk) {
-      const int b_idx = b0 + kk;
-      const bool b_ok = (b_idx < nb);
+      for (int kk = 0; kk < WARPS_K; ++kk) {
+        const int b_idx = b0 + kk;
+        const bool b_ok = (b_idx < nb);
 #pragma unroll
-      for (int u = 0; u < kCopyPasses; ++u) {
-        const int tok = copy_tok0 + u * 16;
-        if (tok < N_CTA) {
-          const int cb = b_ok ? copy_bytes[u] : 0;
-          const uint4* sp = reinterpret_cast<const uint4*>((xq_copy_ptr[u] + (cb ? b_idx : 0))->qs) + copy_c16;
-          xq_cp_async_ca_16(dst_x0[kk][u] + st_off, sp, cb);
+        for (int u = 0; u < kCopyPasses; ++u) {
+          const int tok = copy_tok0 + u * 16;
+          if (tok < N_CTA) {
+            const int cb = b_ok ? copy_bytes[u] : 0;
+            const uint4* sp = reinterpret_cast<const uint4*>((xq_copy_ptr[u] + (cb ? b_idx : 0))->qs) + copy_c16;
+            xq_cp_async_ca_16(dst_x0[kk][u] + st_off, sp, cb);
+          }
+        }
+        if (do_meta) {
+          sm.kloop.xsc[st][kk][tid] = (meta_valid && b_ok) ? __ldg(&(xq_meta_ptr + b_idx)->scale) : 0.0f;
         }
       }
-      if (do_meta) {
-        sm.kloop.xsc[st][kk][tid] = (meta_valid && b_ok) ? __ldg(&(xq_meta_ptr + b_idx)->scale) : 0.0f;
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    } else {
+      (void)st;
+#pragma unroll
+      for (int kk = 0; kk < WARPS_K; ++kk) {
+        const int b_idx = b0 + kk;
+        const bool b_ok = (b_idx < nb);
+#pragma unroll
+        for (int u = 0; u < kCopyPasses; ++u) {
+          const int tok = copy_tok0 + u * 16;
+          if (tok < N_CTA) {
+            const int c16_swz = copy_c16 ^ (tok & 7);
+            const bool valid_x = b_ok && (copy_bytes[u] != 0);
+            const uint4 v = valid_x
+                ? __ldg(reinterpret_cast<const uint4*>((xq_copy_ptr[u] + b_idx)->qs) + copy_c16)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sm.kloop.x[0][kk][tok][c16_swz << 4]) = v;
+          }
+        }
+        if (do_meta) {
+          sm.kloop.xsc[0][kk][tid] = (meta_valid && b_ok) ? __ldg(&(xq_meta_ptr + b_idx)->scale) : 0.0f;
+        }
       }
     }
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
   };
 
   const uint32_t* strip_ptr = valid_m ? (W_tiles + static_cast<size_t>(strip) * static_cast<size_t>(nb) * BLK_WORDS) : W_tiles;
@@ -1977,7 +2050,9 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_txq_imma_gemm(
   issue_x(0, 0);
   uint4 r0 = make_uint4(0u, 0u, 0u, 0u), r1 = make_uint4(0u, 0u, 0u, 0u);
   if (valid_m && k_grp < nb) load_blk_u4(strip_ptr + static_cast<size_t>(k_grp) * BLK_WORDS, r0, r1);
-  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+  if constexpr (kHasCpAsync) {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+  }
   __syncthreads();
 
   int st = 0;
@@ -1987,7 +2062,7 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_txq_imma_gemm(
     const int b = b0 + k_grp;
     if (valid_m && b < nb) store_blk_u4(r0, r1);
     if (has_next) {
-      issue_x(st ^ 1, b0 + WARPS_K);
+      if constexpr (kHasCpAsync) issue_x(st ^ 1, b0 + WARPS_K);
       if (valid_m && b + WARPS_K < nb) {
         load_blk_u4(strip_ptr + static_cast<size_t>(b + WARPS_K) * BLK_WORDS, r0, r1);
       }
@@ -2037,9 +2112,15 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_txq_imma_gemm(
     }
 
     if (has_next) {
-      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-      __syncthreads();
-      st ^= 1;
+      if constexpr (kHasCpAsync) {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+        st ^= 1;
+      } else {
+        __syncthreads();
+        issue_x(0, b0 + WARPS_K);
+        __syncthreads();
+      }
     }
   }
 
