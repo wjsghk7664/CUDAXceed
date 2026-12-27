@@ -7,6 +7,7 @@
 
 #include "arch/blackwell/bw_fp4_moe_sm120.cuh"
 #include "arch/blackwell/bw_mxfp8_vtq_moe_sm120.cuh"
+#include "arch/blackwell/bw_mxfp8_xq_moe_sm120.cuh"
 
 namespace vx::arch::blackwell {
 
@@ -112,6 +113,11 @@ bool bw_try_launch_pf_vtq(int vtype, bool hilo,
 #undef XBW_V
     default: return false;
   }
+}
+
+bool bw_try_launch_pf_xq(int xtype, bool hilo,
+                         const vx::kern::PfGemmArgs& a, dim3 grid, cudaStream_t s, int cc, bool is_t64) {
+  return launch_bw_pf_xq_mxfp8(xtype, hilo, a, grid, s, cc, is_t64);
 }
 
 bool bw_try_run_vtq_moe_prefill(

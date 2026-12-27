@@ -3106,8 +3106,10 @@ struct Prefiller::Impl {
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
         const bool sh_native = w_native_dense_ok(w.gate_sh) && w_native_dense_ok(w.up_sh);
         const bool sh_cublas = w_cublas_dense_ok(w.gate_sh) && w_cublas_dense_ok(w.up_sh);
+        const bool is_r128_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu);
+        const bool is_r128_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || ggml_is_vxq2(w.t_down) || ggml_is_atxq(w.t_down);
         const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && (sh_native || sh_cublas) &&
-                                   quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
+                                   is_r128_gu && is_r128_dn;
         if (defer_sp_prep) {
           const size_t sh_w = std::max(static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
                                        static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols));
@@ -3121,8 +3123,10 @@ struct Prefiller::Impl {
                                    w_native_or_f32_ok(w.gate_sh) && w_native_or_f32_ok(w.up_sh);
         const bool ffn_in_cublas = w_cublas_or_f32_ok(w.router) && w_cublas_or_f32_ok(w.shg) &&
                                    w_cublas_or_f32_ok(w.gate_sh) && w_cublas_or_f32_ok(w.up_sh);
+        const bool is_r128_pair = (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu)) &&
+                                  (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || ggml_is_vxq2(w.t_down) || ggml_is_atxq(w.t_down));
         const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && (ffn_in_native || ffn_in_cublas) &&
-                                   ((quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down))) ||
+                                   (is_r128_pair ||
                                     (I.cfg.card.cc_major >= 12 &&
                                      quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down))));
         if (defer_pa_prep) {

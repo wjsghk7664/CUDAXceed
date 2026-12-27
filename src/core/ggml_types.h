@@ -125,6 +125,7 @@ inline constexpr uint32_t kAllFormats[44] = {
 __host__ __device__
 #endif
 inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
+  if (ggml_is_vxq2(id) || ggml_is_atxq(id)) return true;
   switch (id) {
 #define VX_DEQ32_SUP_CASE(ID) case ID:
     VX_ALL_FORMAT_IDS(VX_DEQ32_SUP_CASE)
@@ -141,6 +142,7 @@ inline constexpr bool ggml_deq32_supported(uint32_t id) noexcept {
 __host__ __device__
 #endif
 inline constexpr bool ggml_routed_gate_up_supported(uint32_t id, uint64_t cols, uint64_t rows) noexcept {
+  if (ggml_is_vxq2(id) || ggml_is_atxq(id)) return (cols > 0) && ((cols % 128) == 0);
   if (ggml_deq32_supported(id)) return (cols > 0) && ((cols % 32) == 0);
   switch (id) {
     case static_cast<uint32_t>(GgmlType::IQ3_XXS_L4):

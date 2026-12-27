@@ -1450,8 +1450,9 @@ struct Engine::Impl {
       w->row_bytes = static_cast<int64_t>(rb);
       if (!gemv_supported(static_cast<int>(t->type))) fail("gpu: {} has format {} (no GEMV)", t->name, ggml_type_name(t->type));
       if (w->ncols % 32) fail("gpu: {} has {} columns (not a multiple of 32)", t->name, w->ncols);
-      if (static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) {
-        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ requires a multiple of 128)", t->name, w->ncols);
+      if ((static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) ||
+          ggml_is_vxq2(t->type) || ggml_is_atxq(t->type)) {
+        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ/XQ requires a multiple of 128)", t->name, w->ncols);
         has_fitq_dense = true;
       }
     }
@@ -4206,7 +4207,9 @@ struct Engine::Impl {
 #undef VX_PF_SMEM_CASE
       case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
         return 0;
-      default: return std::numeric_limits<size_t>::max();
+      default:
+        if (ggml_is_vxq2(static_cast<uint32_t>(type)) || ggml_is_atxq(static_cast<uint32_t>(type))) return 0;
+        return std::numeric_limits<size_t>::max();
     }
   }
 
@@ -5324,7 +5327,8 @@ struct Engine::Impl {
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,
-        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2, shg_w, shg_type);
+        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu),
+        true, rp_gum == 2, shg_w, shg_type);
     ck();
     return true;
   }
@@ -5423,7 +5427,8 @@ struct Engine::Impl {
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,
-          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu),
+          true, rp_gum == 2,
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;
