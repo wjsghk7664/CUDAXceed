@@ -181,6 +181,8 @@ __global__ void __launch_bounds__(256, 2) k_hxq_wgmma_fp8_sm90(
   for (int blk = 0; blk < nb128; ++blk) {
     if (blk + 1 < nb128) vx::gpu::cp_async_wait<1>();
     else                 vx::gpu::cp_async_wait<0>();
+    // Make generic-proxy cp.async SMEM writes visible to async-proxy wgmma.mma_async (PTX ISA §9.7.17.4).
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncthreads();
 
     const int st = blk % kStages;

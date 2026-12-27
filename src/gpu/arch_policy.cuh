@@ -1107,6 +1107,39 @@ static inline bool compiled_binary_has_sm100a_tcgen05(cudaStream_t /*stream*/ = 
   return ok;
 }
 
+static __global__ void k_probe_compiled_sm75_imma(int* out) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+  __shared__ int s_sm75_imma_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm75_imma_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm75_imma_marker[(idx + 1u) & 3u];
+#else
+  if (out) *out = 0;
+#endif
+}
+
+static inline bool compiled_binary_has_sm75_imma(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};  // 0=unprobed, 1=supported, -1=unsupported
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+      (maj * 10 + minr) < 75) {
+    if (dev < 64) cached[dev] = -1;
+    return false;
+  }
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm75_imma)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
+}
+
 #endif  // defined(__CUDACC__)
 
 }  // namespace vx::gpu

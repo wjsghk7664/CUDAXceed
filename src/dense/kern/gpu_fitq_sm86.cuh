@@ -9038,7 +9038,8 @@ inline void dispatch_atxq_linear_typed(
     return;
   }
   // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell Direct INT8 IMMA (`m8n8k16` on sm_75, `m16n8k32` on sm_80+; 0 B weight SMEM, 0 xsum!)
-  if (allow_tc && cc >= 75 && !force_wmma_fp16 && d_xq != nullptr && M >= 2 && (N & 15) == 0) {
+  if (allow_tc && cc >= 75 && vx::gpu::compiled_binary_has_sm75_imma(stream) && !force_wmma_fp16 &&
+      d_xq != nullptr && M >= 2 && (N & 15) == 0) {
     const int dev = vx::gpu::current_device_ordinal();
     static vx::gpu::PerDeviceOnce atxq_imma_attr;
     if (atxq_imma_attr.needs_init(dev, stream)) {
@@ -9160,7 +9161,8 @@ inline void dispatch_txq_linear_typed(
     return;
   }
   // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell Direct INT8 IMMA (`m8n8k16` on sm_75, `m16n8k32` on sm_80+; Zero-SHFL LDG.128!)
-  if (allow_tc && cc >= 75 && !force_wmma_fp16 && d_xq != nullptr && M >= 2 && (N & 15) == 0) {
+  if (allow_tc && cc >= 75 && vx::gpu::compiled_binary_has_sm75_imma(stream) && !force_wmma_fp16 &&
+      d_xq != nullptr && M >= 2 && (N & 15) == 0) {
     const int dev = vx::gpu::current_device_ordinal();
     static vx::gpu::PerDeviceOnce txq_imma_attr;
     if (txq_imma_attr.needs_init(dev, stream)) {
