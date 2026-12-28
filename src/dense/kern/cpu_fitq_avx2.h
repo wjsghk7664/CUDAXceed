@@ -64,9 +64,11 @@ inline float apply_glu_gate(model::ActKind act, float g, float u) {
 
 bool host_has_avx2_fma();
 
-// NUMA-aware 64-byte aligned physical memory allocation (`VirtualAllocExNuma` on Windows, aligned first-touch on Linux).
+// NUMA-aware 64-byte aligned physical memory allocation (`VirtualAllocExNuma` on Windows, `mbind` on Linux).
 // Pass `numa_node < 0` for default OS placement.
 uint8_t* alloc_numa_bytes(size_t nbytes, int numa_node = -1);
+// Multi-NUMA page-interleaved allocation (`MPOL_INTERLEAVE` on Linux across `numa_nodes`; single-node fallback on Windows).
+uint8_t* alloc_numa_interleaved_bytes(size_t nbytes, const std::vector<int>& numa_nodes);
 void free_numa_bytes(uint8_t* ptr, size_t nbytes);
 
 // Helper that unpacks `nrows` of FITQ-128 or XQ v2.2 (`VXQ`/`ATXQ`/`TXQ`) `[nrows, ncols]` into contiguous

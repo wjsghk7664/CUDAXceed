@@ -43,6 +43,7 @@
 #include "gpu/arch_policy.cuh"
 #include "gpu/device_ctx.cuh"
 #include "gpu/engine.h"
+#include "plan/super_chunk_policy.h"
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_collective_plan.h"
 #include "mistral5/mistral5_fitq1.cuh"
@@ -60,6 +61,9 @@
 #include "quant/fitq.h"
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_mistral5_sm120.h"
+#endif
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
 #endif
 
 namespace vx::mistral5 {
@@ -1909,9 +1913,9 @@ struct Mistral5Engine::Impl {
       // 8 GB GPUs stay at 256 to maximize VRAM residency; 10-14 GB GPUs use 512 (+97 MB) to halve prefill sweeps.
       const int auto_chunk = (min_vram_total <= (9ULL << 30)) ? 256 : 512;
       cfg.prefill_chunk = std::min(cfg.prefill_chunk, auto_chunk);
-    } else if (!low_vram && !cfg.prefill_chunk_explicit && min_vram_total >= (64ULL << 30) && cfg.prefill_chunk < 2048) {
-      // High-VRAM (>= 64 GiB, e.g. A100/H100 80GB): chunk=2048 halves dense FITQ1/VTQ weight unpacks & boosts TC fill!
-      cfg.prefill_chunk = 2048;
+    } else if (!low_vram && !cfg.prefill_chunk_explicit && min_vram_total >= (64ULL << 30) && cfg.prefill_chunk < 4096) {
+      // High-VRAM (>= 64 GiB, e.g. H100 80GB): chunk=4096 fills BM=64 WGMMA expert tiles (~80 tok/expert) and cuts MoE sweeps 4x!
+      cfg.prefill_chunk = 4096;
     }
 
     // Initialize CUDA devices, streams, P2P NVLink access
@@ -4716,7 +4720,12 @@ struct Mistral5Engine::Impl {
     }
 
     // MoE grouped FITQ-128 / FITQ 1.0 / standard GGUF scratch (lean cell_tmp lets FITQ 1.0 use 4096-cell batches!).
-    const int cap_limit = low_vram ? (mf->is_fitq() ? 4096 : 2560) : ((br > 1024 && W >= 4) ? 20480 : 10240);
+    size_t cap_vf = 0, cap_vt = 0;
+    (void)cudaMemGetInfo(&cap_vf, &cap_vt);
+    const bool big_vram_m5 = (!low_vram && cap_vt >= (64ULL << 30));
+    const int cap_limit = low_vram ? (mf->is_fitq() ? 4096 : 2560)
+                                   : ((br >= 2048 && big_vram_m5) ? 40960
+                                      : ((br > 1024 && W >= 4) ? 20480 : 10240));
     Rk.max_cells_cap = std::min(br * K_top, cap_limit);
     Rk.det_cells_cap = std::min(Rk.max_cells_cap, 64 * K_top);
     if (!mf->is_fitq() || mtp_mf) {
@@ -5030,11 +5039,10 @@ struct Mistral5Engine::Impl {
     const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
     const int align_step = std::max(1, std::min(cfg.prefill_chunk, 512));
 
-    // 100%-resident MoE rank with ample VRAM slack (e.g. 2x A100 80GB FITQ 1.0): unlock Layer-First
-    // Super-Chunk strictly inside slack minus 768 MiB cushion so 100% VRAM residency & CUDA Graphs
-    // are untouched while 4K..32K prefill reads all 512 experts ONCE instead of 8x..64x!
+    // 100%-resident MoE rank with ample VRAM slack: unlock Layer-First SuperChunk-Auto strictly inside
+    // slack minus 768 MiB cushion so 100% VRAM residency & CUDA Graphs are untouched while 4K..32K prefill
+    // amortizes expert weight reads across M_ridge * E / K_top tokens!
     if (total_need <= budget) {
-      if (!mf->is_fitq() && env_super < 0) return 0;
       const uint64_t slack = budget - total_need;
       constexpr uint64_t kResReserve = 768ULL << 20;
       if (slack <= kResReserve) return 0;
@@ -5043,9 +5051,29 @@ struct Mistral5Engine::Impl {
                                      ? free_for_super
                                      : std::min<uint64_t>(free_for_super, 3072ULL << 20);
       const int hard_max = std::min(cfg.max_context, (env_super > 0) ? std::min(env_super, 32768) : 32768);
-      int cand = static_cast<int>(std::min<uint64_t>(
+      int vram_cand = static_cast<int>(std::min<uint64_t>(
           static_cast<uint64_t>(hard_max), (avail_cap + existing_stream_b) / std::max<uint64_t>(1ULL, row_b)));
-      cand = (cand / align_step) * align_step;
+      vram_cand = (vram_cand / align_step) * align_step;
+      if (env_super > 0 || mf->is_fitq()) {
+        return (vram_cand >= 2 * cfg.prefill_chunk && vram_cand > br) ? vram_cand : 0;
+      }
+      cudaDeviceProp rp{};
+      (void)cudaGetDeviceProperties(&rp, Rk.dev);
+      vx::plan::SuperChunkPlanInput sc_in{};
+      sc_in.cc_major = rp.major;
+      sc_in.cc_minor = rp.minor;
+      sc_in.sm_count = rp.multiProcessorCount;
+      sc_in.vram_total_bytes = static_cast<uint64_t>(rp.totalGlobalMem);
+      sc_in.vram_free_bytes = free_for_super;
+      sc_in.integrated = (rp.integrated != 0);
+      sc_in.weight_bpw = 4.5;
+      sc_in.n_experts = std::max(1, hp.n_expert);
+      sc_in.top_k = std::max(1, hp.n_expert_used);
+      sc_in.min_chunk = std::max(1024, 2 * cfg.prefill_chunk);
+      sc_in.max_chunk = hard_max;
+      sc_in.vram_max_chunk = vram_cand;
+      sc_in.align = align_step;
+      const int cand = vx::plan::plan_moe_super_chunk(sc_in).chunk;
       return (cand >= 2 * cfg.prefill_chunk && cand > br) ? cand : 0;
     }
 
@@ -7337,15 +7365,28 @@ struct Mistral5Engine::Impl {
                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                   z_act, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts, decode_fast);
     } else {
-      const void* z_q8 = nullptr;
-      if (std_moe_uses_q8_act(m.ftype_up) && !cfg.exact_mode) {
-        kern::launch_m5_moe_q8_quant_act(Rk.d_z_in, Rk.d_z_xq, rb, D_lat, false, 0.0f, Rk.stream);
-        z_q8 = Rk.d_z_xq;
+      bool hop_up_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+      if (!use_det && kern::m5_moe_tc_enabled() &&
+          m.ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_z_xq != nullptr) {
+        hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+            ng_max, D_lat, layer_eff,
+            Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+            m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
+            Rk.stream, Rk.d_exp_counts, rb, cells_max);
       }
-      kern::launch_m5_moe_std_up(m.ftype_up, ng_max, D_lat, layer_eff, cfg.exact_mode,
-                                 Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                 Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts,
-                                 m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, rb);
+#endif
+      if (!hop_up_done) {
+        const void* z_q8 = nullptr;
+        if (std_moe_uses_q8_act(m.ftype_up) && !cfg.exact_mode) {
+          kern::launch_m5_moe_q8_quant_act(Rk.d_z_in, Rk.d_z_xq, rb, D_lat, false, 0.0f, Rk.stream);
+          z_q8 = Rk.d_z_xq;
+        }
+        kern::launch_m5_moe_std_up(m.ftype_up, ng_max, D_lat, layer_eff, cfg.exact_mode,
+                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                   Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, Rk.d_exp_counts,
+                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, rb);
+      }
     }
 
     if (dn_fitq) {
@@ -7363,18 +7404,31 @@ struct Mistral5Engine::Impl {
                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
                                     h_act, down_dst, Rk.stream, Rk.d_exp_counts, decode_fast);
     } else {
-      const void* h_q8 = nullptr;
-      if (std_moe_uses_q8_act(m.ftype_down) && !cfg.exact_mode) {
-        kern::launch_m5_moe_q8_quant_act(Rk.d_exp_h, Rk.d_exp_hq, cells_max, layer_eff, true, clamp_c,
-                                         Rk.stream, Rk.d_exp_counts);
-        h_q8 = Rk.d_exp_hq;
-      } else {
-        kern::launch_m5_clamped_relu2_counted(Rk.d_exp_h, cells_max, layer_eff, clamp_c, Rk.stream, Rk.d_exp_counts);
+      bool hop_dn_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+      if (!use_det && kern::m5_moe_tc_enabled() &&
+          m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_exp_hq != nullptr) {
+        hop_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+            ng_max, layer_eff, D_lat, atomic_out,
+            Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+            m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, layer_eff, down_dst,
+            Rk.stream, Rk.d_exp_counts, rb, cells_max, /*fuse_relu2=*/true, clamp_c);
       }
-      kern::launch_m5_moe_std_down(m.ftype_down, ng_max, layer_eff, D_lat, cfg.exact_mode, atomic_out,
-                                   Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
-                                   Rk.d_exp_h, h_q8, down_dst, Rk.stream, Rk.d_exp_counts,
-                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, rb);
+#endif
+      if (!hop_dn_done) {
+        const void* h_q8 = nullptr;
+        if (std_moe_uses_q8_act(m.ftype_down) && !cfg.exact_mode) {
+          kern::launch_m5_moe_q8_quant_act(Rk.d_exp_h, Rk.d_exp_hq, cells_max, layer_eff, true, clamp_c,
+                                           Rk.stream, Rk.d_exp_counts);
+          h_q8 = Rk.d_exp_hq;
+        } else {
+          kern::launch_m5_clamped_relu2_counted(Rk.d_exp_h, cells_max, layer_eff, clamp_c, Rk.stream, Rk.d_exp_counts);
+        }
+        kern::launch_m5_moe_std_down(m.ftype_down, ng_max, layer_eff, D_lat, cfg.exact_mode, atomic_out,
+                                     Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                                     Rk.d_exp_h, h_q8, down_dst, Rk.stream, Rk.d_exp_counts,
+                                     m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, rb);
+      }
     }
     if (cell_reduce) {
       kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, rb, D_lat,
@@ -8126,14 +8180,27 @@ struct Mistral5Engine::Impl {
                                     Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
                                     z_act, Rk.d_exp_h, Rk.stream, nullptr, dfast);
       } else {
-        const void* z_q8 = (std_moe_uses_q8_act(eff_ftype_up) && !cfg.exact_mode)
-                               ? static_cast<const void*>(Rk.d_z_xq)
-                               : nullptr;
-        kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, layer_eff, cfg.exact_mode,
-                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                   Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, nullptr,
-                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, R, sub_cells,
-                                   !det_reduce && Rk.exp_ptrs_aligned4);
+        bool hop_up_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (!det_reduce && kern::m5_moe_tc_enabled() &&
+            eff_ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_z_xq != nullptr) {
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+              sub_ng, D_lat, layer_eff,
+              Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
+              Rk.stream, nullptr, R, sub_cells);
+        }
+#endif
+        if (!hop_up_done) {
+          const void* z_q8 = (std_moe_uses_q8_act(eff_ftype_up) && !cfg.exact_mode)
+                                 ? static_cast<const void*>(Rk.d_z_xq)
+                                 : nullptr;
+          kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, layer_eff, cfg.exact_mode,
+                                     Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                     Rk.d_z_in, z_q8, Rk.d_exp_h, Rk.stream, nullptr,
+                                     m.is_ragged ? Rk.d_exp_ff_active : nullptr, layer_eff, R, sub_cells,
+                                     !det_reduce && Rk.exp_ptrs_aligned4);
+        }
       }
 
       if (dn_fitq) {
@@ -8168,6 +8235,16 @@ struct Mistral5Engine::Impl {
         }
 #else
         (void)dn_is_nm;
+#endif
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (!fused_dn_done && !det_reduce && kern::m5_moe_tc_enabled() &&
+            m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_exp_hq != nullptr) {
+          fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+              sub_ng, layer_eff, D_lat, atomic_out,
+              Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, layer_eff, down_dst,
+              Rk.stream, nullptr, R, sub_cells, /*fuse_relu2=*/true, clamp_c);
+        }
 #endif
         if (!fused_dn_done) {
           const void* h_q8 = nullptr;
@@ -10531,12 +10608,25 @@ struct Mistral5Engine::Impl {
           ++dbg_sub_calls;
           prof_begin();
         }
-        kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, lay_ff, false,
-                                   Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
-                                   Rk.d_super_z_in, std_moe_uses_q8_act(eff_ftype_up) ? Rk.d_super_z_xq : nullptr,
-                                   Rk.d_exp_h, Rk.stream, nullptr,
-                                   m.is_ragged ? Rk.d_exp_ff_active : nullptr, lay_ff, S, sub_cells,
-                                   Rk.exp_ptrs_aligned4);
+        bool hop_up_done = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (kern::m5_moe_tc_enabled() &&
+            eff_ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_super_z_xq != nullptr) {
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+              sub_ng, D_lat, lay_ff,
+              Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_super_z_in, Rk.d_super_z_xq, Rk.d_exp_h, lay_ff,
+              Rk.stream, nullptr, S, sub_cells);
+        }
+#endif
+        if (!hop_up_done) {
+          kern::launch_m5_moe_std_up(eff_ftype_up, sub_ng, D_lat, lay_ff, false,
+                                     Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                                     Rk.d_super_z_in, std_moe_uses_q8_act(eff_ftype_up) ? Rk.d_super_z_xq : nullptr,
+                                     Rk.d_exp_h, Rk.stream, nullptr,
+                                     m.is_ragged ? Rk.d_exp_ff_active : nullptr, lay_ff, S, sub_cells,
+                                     Rk.exp_ptrs_aligned4);
+        }
         if (prof_on && Rk.rank == 0) {
           prof_end(dbg_up_ms);
           prof_begin();
@@ -10548,6 +10638,16 @@ struct Mistral5Engine::Impl {
             Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
             m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, lay_ff, Rk.d_super_z_out,
             Rk.stream, nullptr, S, sub_cells, /*fuse_relu2=*/true, clamp_c);
+#endif
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (!fused_dn_done && kern::m5_moe_tc_enabled() &&
+            m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_exp_hq != nullptr) {
+          fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+              sub_ng, lay_ff, D_lat, true,
+              Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, lay_ff, Rk.d_super_z_out,
+              Rk.stream, nullptr, S, sub_cells, /*fuse_relu2=*/true, clamp_c);
+        }
 #endif
         if (fused_dn_done) {
           if (prof_on && Rk.rank == 0) prof_end(dbg_dn_ms);

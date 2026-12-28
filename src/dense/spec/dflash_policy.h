@@ -267,6 +267,9 @@ inline uint64_t kv_bytes_per_slot(int layers,
 }
 
 // Auto-off gate for AdaptiveDraftKController under explicit --draft / exact / reproducible / verify.
+// On Dense models, target weight transfer (VRAM / PCIe DMA / CPU FFN) is B-invariant for B <= 16,
+// so shrinking B below 16 cuts acceptance length without saving target verify bandwidth.
+// Dense therefore defaults to OFF (full B=16); opt-in explicitly via AXD_ADAPTIVE_DRAFT_K=1.
 inline bool resolve_adaptive_draft_k_enabled(bool preset_default_or_lossless,
                                              bool require_batch_invariance,
                                              bool verify_mode,
@@ -286,13 +289,14 @@ inline bool resolve_adaptive_draft_k_enabled(bool preset_default_or_lossless,
     }
     return std::atoi(env_val) != 0;
   }
-  if (!preset_default_or_lossless) return false;
-  if (draft_explicitly_pinned || block_env_explicit) return false;
-  return true;
+  (void)preset_default_or_lossless;
+  (void)draft_explicitly_pinned;
+  (void)block_env_explicit;
+  return false;
 }
 
 struct AdaptiveDraftKConfig {
-  bool enabled = true;
+  bool enabled = false;                // Default OFF on Dense (opt-in via AXD_ADAPTIVE_DRAFT_K=1)
   bool allow_b5 = false;               // optional K=4 / B=5 (exact R=5 graph bucket)
   int max_block_size = 16;             // session upper bound (typically 16)
   int min_block_size = 4;              // lower bound (B=4 -> K=3 -> R=4)
@@ -347,13 +351,9 @@ struct AdaptiveDraftKController {
   }
 
   double offload_reject_penalty() const noexcept {
-    const double res = std::isfinite(cfg.weight_vram_residency)
-                           ? std::clamp(cfg.weight_vram_residency, 0.0, 1.0)
-                           : 1.0;
-    if (res >= 0.99) return 0.0;
-    const double bw = (std::isfinite(cfg.h2d_gbs) && cfg.h2d_gbs > 1.0) ? cfg.h2d_gbs : 1.0;
-    const double cost = (std::isfinite(cfg.miss_cost_ms) && cfg.miss_cost_ms > 0.0) ? cfg.miss_cost_ms : 8.0;
-    return (1.0 - res) * cost / bw;
+    // Neutralized on Dense models: Dense target weight transfer (VRAM / PCIe DMA / CPU FFN) is
+    // B-invariant for B <= 16, so rejected draft tokens incur zero additional weight-transfer cost.
+    return 0.0;
   }
 
   void effective_thresholds(bool prose_now, bool has_grammar,

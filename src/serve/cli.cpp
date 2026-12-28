@@ -901,7 +901,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
       std::error_code ec;
       if (a.has("tok-dir")) {
         v = load_vocab_dir(utf8_path(a.get("tok-dir")));
-      } else if (m.dense_meta.is_fitq1_container) {
+      } else if (m.dense_meta.is_fitq1_container || m.dense_meta.is_fitq2_container) {
         if (!m.dense_meta.tokenizer_json_path.empty()) {
           v = load_vocab_dir(m.dense_meta.tokenizer_json_path.parent_path());
         } else if (fs::is_directory(mp, ec)) {
@@ -1218,7 +1218,8 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
           const double nom_link = eff_width > 0 ? (0.81 * lane * static_cast<double>(eff_width)) : 12.4;
           est_link_gbs = (est_link_gbs <= 0.0) ? nom_link : std::min(est_link_gbs, nom_link);
           const double card_hbm = plan::estimate_unprobed_hbm_gbs(
-              g.cc_major, g.cc_minor, v, g.mem_clock_max_mhz, g.integrated);
+              g.cc_major, g.cc_minor, v, g.mem_clock_max_mhz, g.integrated,
+              g.mem_bus_width_bits, g.mem_clock_khz);
           est_hbm_gbs = (est_hbm_gbs <= 0.0) ? card_hbm : std::min(est_hbm_gbs, card_hbm);
           break;
         }
@@ -1846,7 +1847,8 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
       if (g.error.empty()) {
         in.cards.push_back({g.vram_total, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
         est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
-                                        g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
+                                        g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated,
+                                        g.mem_bus_width_bits, g.mem_clock_khz));
       }
     }
     if (m.mb) {

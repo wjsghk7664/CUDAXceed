@@ -2351,6 +2351,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
   dflash2::AdaptiveDraftKController adaptive_k;
   {
+    // B1: Dense target weight transfer is B-invariant for B <= 16, so AdaptiveDraftK defaults OFF
+    // (full B=16) and is opt-in only via AXD_ADAPTIVE_DRAFT_K=1 with neutralized offload penalty.
     const bool adapt_k_on = dflash2::resolve_adaptive_draft_k_enabled(
         /*preset_default_or_lossless=*/true,
         /*require_batch_invariance=*/false,
@@ -2363,7 +2365,7 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     ak_cfg.allow_b5 = true;
     ak_cfg.max_block_size = std::clamp(max_df_block > 0 ? max_df_block : 16, 2, 16);
     ak_cfg.min_block_size = 4;
-    ak_cfg.weight_vram_residency = std::clamp(target.split_plan().ffn_vram_ratio, 0.0, 1.0);
+    ak_cfg.weight_vram_residency = 1.0;  // B-invariant Dense weight transfer -> zero offload shrink penalty
     adaptive_k.configure(ak_cfg);
   }
 

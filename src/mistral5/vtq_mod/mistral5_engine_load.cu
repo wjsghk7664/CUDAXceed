@@ -2,6 +2,7 @@
 #include "mistral5/vtq_mod/mistral5_engine_impl.cuh"
 
 #include "gpu/engine.h"
+#include "plan/super_chunk_policy.h"
 
 namespace vx::mistral5::vtq_mod {
 
@@ -872,6 +873,31 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
         cfg.prefill_chunk == 512 && est_nv_slack == 0ULL && min_nv_free >= (20ULL << 30)) {
       cfg.prefill_chunk = 2048;
+    }
+    // SuperChunk-Auto: when ample VRAM slack exists above weights (> 2 GiB) and user did not pass an
+    // explicit chunk override, scale prefill_chunk cleanly by hardware M_ridge * E / K_top within slack!
+    if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
+        est_nv_slack >= (2ULL << 30) && n_nv_probe > 0) {
+      cudaDeviceProp p0{};
+      (void)cudaGetDeviceProperties(&p0, dev_order[static_cast<size_t>(nv_beg_probe)]);
+      vx::plan::SuperChunkPlanInput sc_in{};
+      sc_in.cc_major = p0.major;
+      sc_in.cc_minor = p0.minor;
+      sc_in.sm_count = p0.multiProcessorCount;
+      sc_in.vram_total_bytes = static_cast<uint64_t>(p0.totalGlobalMem);
+      sc_in.vram_free_bytes = est_nv_slack;
+      sc_in.integrated = (p0.integrated != 0);
+      sc_in.weight_bpw = 4.0;
+      sc_in.n_experts = std::max(1, hp.n_expert);
+      sc_in.top_k = std::max(1, hp.n_expert_used);
+      sc_in.per_token_ws_bytes = 256ULL * 1024ULL;
+      sc_in.vram_reserve_bytes = 1ULL << 30;
+      sc_in.free_vram_fraction = 0.25;
+      sc_in.min_chunk = std::max(1024, cfg.prefill_chunk);
+      sc_in.max_chunk = std::min(cfg.max_context, 4096);
+      sc_in.align = 512;
+      const int sc_chunk = vx::plan::plan_moe_super_chunk(sc_in).chunk;
+      if (sc_chunk > cfg.prefill_chunk) cfg.prefill_chunk = sc_chunk;
     }
     // Cycle 4B: Workload-aware multi-GPU S3 offload auto prefill_chunk policy.
     // For dedicated `vx-prefill` (prefill_only), auto-upgrade 512 -> 2048 (3.59x faster 4K/16K/32K prefill!).

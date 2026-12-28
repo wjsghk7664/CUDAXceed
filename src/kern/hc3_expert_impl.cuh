@@ -2626,7 +2626,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     hq_ready = fitq_k::launch_fitq_ampere_gu_swiglu<T>(                                                                \
         max_groups, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                       \
         fitq_xq, L.up_off, L.gu_row,                                                                                   \
-        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms, allow_fused_gu_swiglu, ep_world);                                \
+        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms, allow_fused_gu_swiglu, ep_world, cc);                            \
     break;
       XFQAFG(T_FITQ_T2) XFQAFG(T_FITQ_T2P5) XFQAFG(T_FITQ_T3) XFQAFG(T_FITQ_T3P5) XFQAFG(T_FITQ_T4) XFQAFG(T_FITQ_T5)
 #undef XFQAFG

@@ -1,5 +1,5 @@
 #pragma once
-// Central registry of supported public VX_* environment variables for AmpereXceed.
+// Central registry of supported public VX_* environment variables for CUDAXceed.
 // Cross-checked against docs/CLI_AND_ENV.md by vx-plan-fixture and exposed via `vx env [--json]`.
 #include <array>
 #include <string_view>
@@ -213,7 +213,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_VTQ_LL16_EAGER", "1", "parallel", "Eager peer-read NVLink2 LL16 SS4 allreduce on verified 4-GPU TP+EP cliques (0 falls back to baseline LL16)."},
     {"VX_VTQ_LOCAL_SPLIT", "3", "volta", "Intra-CTA 4-warp K-split Volta Tensor Core decode GEMV bitmask (1=Q8S, 2=Q8_0, 3=both, 0=off)."},
     {"VX_VTQ_PREP_ONCE", "1", "volta", "Single-pass float4 HiLo activation packing for Volta Q8_0/Q8S L1X decode GEMV (0 disables)."},
-    {"VX_FITQ_FUSED_GU_SWIGLU", "1", "ampere", "Small-M (M=1..16) fused FITQ-128 MoE Gate+Up+SwiGLU -> act128 epilogue with SM-scaled Split-K and down grid (0 keeps unfused gate/up + swiglu_entries; OFF in exact/reproducible/verify)."},
+    {"VX_FITQ_FUSED_GU_SWIGLU", "0", "ampere", "Opt-in small-M (M=1..16) fused FITQ-128 MoE Gate+Up+SwiGLU -> act128 epilogue with per-(ec, b128) global atomicAdd (0 default on cc<90 keeps lock-free fitq_hc3_gu_swiglu_ampere_kernel; 1 enables; OFF in exact/reproducible/verify)."},
     {"VX_M5_LL16_FUSED", "1", "mistral5", "Fused Mistral 5 BF16 LL16 AllReduce + residual/RMSNorm (wide attention residual, MoE routed norm, and MTP add2+RMSNorm) across NVLink/PCIe P2P topologies (0 keeps unfused LL8 + separate norm; OFF in exact/reproducible)."},
     {"VX_VISION_LAZY", "1", "vision", "Load embedded FITQ 1.0 vision encoder weights lazily on first image request (1=0 B RAM/VRAM on text-only serving; 0=eager)."},
     {"VX_VISION_QUANT", "int8", "vision", "Host linear weight storage precision for Mistral 5 / Pixtral Vision encoder (int8 default saves 52% RAM, q4 saves 72% RAM, fp16 exact)."},
@@ -226,6 +226,22 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_PP_REMOTE_STAGES", "", "mistral5", "Explicit remote worker GPU stage grouping override for Mistral 5 2-node PP (e.g. '0,1|2'; empty=auto topology-adaptive grouping)."},
     {"VX_M5_PP_CUTS", "", "mistral5", "Explicit ascending layer cut boundaries for Mistral 5 multi-stage PP (e.g. '10,30,42'; empty=exact DP bottleneck-optimal cuts)."},
     {"VX_M5_PP_FP32", "0", "mistral5", "Force FP32 wire transport for Mistral 5 multi-stage PP inter-stage & RoCEv2 activation handoffs (0 uses overflow-guarded FP16 in default mode; always FP32 in exact/reproducible)."},
+    // Hopper sm_90a & Blackwell Wave 4 runtime policy controls (hopper_policy.h / bw_datacenter_policy.h):
+    {"VX_HOPPER_ENABLE", "auto", "hopper", "Master switch for Hopper sm_90a native architecture pack (auto=enabled on sm_90a, 0=force Ampere/portable fallback, 1=force on)."},
+    {"VX_HOPPER_PDL", "auto", "hopper", "Enable Hopper sm_90a Programmatic Dependent Launch (griddepcontrol) kernel overlap (auto|0|1)."},
+    {"VX_HOPPER_TMA", "auto", "hopper", "Enable Hopper sm_90a Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (auto|0|1)."},
+    {"VX_HOPPER_WGMMA", "auto", "hopper", "Enable Hopper sm_90a Warpgroup MMA (wgmma.mma_async FP8/INT8/FP16) kernels (auto|0|1)."},
+    {"VX_HOPPER_L2_PERSIST", "auto", "hopper", "Enable Hopper sm_90a 50 MiB L2 cache persistence planner (auto|0|1)."},
+    {"VX_HOPPER_L2_FRAC", "", "hopper", "Optional Hopper L2 persistence window fraction override in [0.0, 0.85] (unset/empty uses workload-adaptive auto policy)."},
+    {"VX_HOPPER_FA3_MLA", "auto", "hopper", "Policy & synthetic verification switch for Hopper sm_90a 228 KiB SMEM FlashAttention-3 / MLA WGMMA kernels (auto|0|1; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_HOPPER_MOE_GROUPED", "auto", "hopper", "Enable Hopper sm_90a grouped MoE WGMMA kernels (live Mistral 5 MXFP4 MoE dispatch plus synthetic FP8/W4A8 verification; auto|0|1)."},
+    {"VX_HOPPER_W4A8_FP8", "auto", "hopper", "Enable Hopper sm_90a native W4A8-FP8 (NVFP4/MXFP4 -> E4M3 WGMMA) prefill, HBM3 decode, and Mistral 5 MoE paths (auto|0|1)."},
+    {"VX_HOPPER_FP8_KV", "auto", "hopper", "Policy & synthetic verification switch for Hopper sm_90a native FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (auto|0|1; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_TMA_REDUCE_ADD", "", "blackwell", "Enable hardware 1D TMA Reduce-Add Split-K epilogue (cp.reduce.async.bulk.add) on sm_90a/100a/103a/120a (unset/empty=auto, 0=off, 1=on; live FITQ 2.0/NVFP4/MoE dispatch with fail-closed deterministic fallback in exact/reproducible)."},
+    {"VX_BW_TCGEN05", "", "blackwell", "Policy & synthetic verification switch for Blackwell datacenter sm_100a/103a tcgen05/TMEM GEMM & attention kernels (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_PDL", "", "blackwell", "Policy & synthetic verification switch for Blackwell datacenter Programmatic Dependent Launch overlap (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_CLC", "", "blackwell", "Policy & synthetic verification switch for Blackwell Cluster Launch Control persistent tile scheduling on sm_103a (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_ULTRA_K96", "", "blackwell", "Policy & synthetic verification switch for Blackwell Ultra sm_103a K=96 FP4 tcgen05 MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
 });
 
 }  // namespace vx

@@ -5,18 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.0.1.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.1.0.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.1.0-10B981.svg" alt="Version: v1.1.0" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="交互式配置中心" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 在线应用" /></a>
-  <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
+  <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#快速开始"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
-  <a href="#xceed-生态10-分支-hub-and-spoke-架构"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
-  <a href="#验证与发布门禁汇总"><img src="https://img.shields.io/badge/QA-31%2F31%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
+  <a href="#xceed-生态12-分支-hub-and-spoke-架构"><img src="https://img.shields.io/badge/Forks-12%20Specialized%20(6%20MoE%20%2B%206%20Dense)-0D9488.svg" alt="12 Specialized Forks" /></a>
+  <a href="#验证与发布门禁汇总"><img src="https://img.shields.io/badge/QA-37%2F37%20H100%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
 <p align="center">
-  <strong>面向整个 Xceed 生态的统一 C++20/CUDA 上游推理引擎 —— 原生特化覆盖全部 5 代 NVIDIA 架构（Volta <code>sm_70</code>、Turing <code>sm_75</code>、Ampere <code>sm_80/86</code>、Ada <code>sm_89</code>、Blackwell <code>sm_100a/120a/121a</code>）并兼容 Pascal <code>sm_61</code>，通过单一标准 <code>vx</code> 套件运行前沿 MoE/混合架构与通用 Dense/VLM 模型。</strong>
+  <strong>面向整个 Xceed 生态的统一 C++20/CUDA 上游推理引擎 —— 原生特化覆盖全部 6 代 NVIDIA 架构（Volta <code>sm_70</code>、Turing <code>sm_75</code>、Ampere <code>sm_80/86</code>、Ada <code>sm_89</code>、Hopper <code>sm_90a</code>、Blackwell <code>sm_100a/103a/120a/121a</code>）并兼容 Pascal <code>sm_61</code>，通过单一标准 <code>vx</code> 套件与原生 <code>FITQ 2.0</code> 运行前沿 MoE/混合架构与通用 Dense/VLM 模型。</strong>
 </p>
 
 <p align="center">
@@ -24,30 +24,30 @@
   <a href="https://karwin7664-xceed-simulator.static.hf.space">XceedSimulator</a> &nbsp;·&nbsp;
   <a href="#快速开始">快速开始</a> &nbsp;·&nbsp;
   <a href="#架构--模型支持矩阵">支持矩阵</a> &nbsp;·&nbsp;
-  <a href="#xceed-生态10-分支-hub-and-spoke-架构">10 分支生态</a> &nbsp;·&nbsp;
+  <a href="#xceed-生态12-分支-hub-and-spoke-架构">12 分支生态</a> &nbsp;·&nbsp;
   <a href="#统一引擎能力">核心能力</a> &nbsp;·&nbsp;
-  <a href="#已验证的多架构实测基准v100">实测基准</a> &nbsp;·&nbsp;
+  <a href="#已验证的多架构实测基准v110">实测基准</a> &nbsp;·&nbsp;
   <a href="#验证与发布门禁汇总">QA 与审查门禁</a> &nbsp;·&nbsp;
   <a href="#文档导航">文档</a>
 </p>
 
 ---
 
-**CUDAXceed v1.0.1** 是规范的上游单一事实来源（SSOT），全部 **10** 个特化派生仓库 **`*Xceed`**（完整 MoE + Dense）和 **`*Xceed-Dense`**（精简独立 Dense/VLM）均从本仓库确定性导出与维护。
+**CUDAXceed v1.1.0** 是规范的上游单一事实来源（SSOT），全部 **12** 个特化派生仓库 **`*Xceed`**（6 个完整 MoE + Dense）和 **`*Xceed-Dense`**（6 个精简独立 Dense/VLM）均从本仓库确定性导出与维护。
 
 - **单一规范二进制套件（`vx`）**：
   - `vx`、`vx-serve`、`vx-prefill`、`vx-spec` 与 `vx-tier` 统一完成 **MoE/混合架构**（`hy4` `Hy4.1-flash`、`qwen4exp`、`mistral5` Nano-95B 与 Flash-422B、`gemma4` 26B-A4B、`ds41` `DeepSeek-V4.1-Flash`）的检查、规划、对话、服务化与基准测试。
-  - 同时透明路由 **通用 Dense/VLM**（`Muse-Glimmer-1.5-30B`、`Gemma 2/3/4 12B/31B`、`Llama 3/3.3 70B`、`Qwen 2.5/3 32B`、`Phi-3/4`、`EXAONE`、`Mistral`、`Command-R`），完整保持 `DFlash-2` 与前缀缓存对等能力。
-  - 精简 `*-Dense` 独立仓库排除全部 MoE 编译单元（各约 172–177 个文件），并同时输出 `vx` 与 `vxd` / `txd` / `axd` / `adx` / `bxd` 兼容别名。
+  - 同时透明路由 **通用 Dense/VLM**（`Muse-Glimmer-1.5-30B`、`Gemma 2/3/4 12B/31B`、`Llama 3/3.3 70B`、`Qwen 2.5/3 32B`、`Phi-3/4`、`EXAONE`、`Mistral`、`Command-R`），完整保持 `FITQ 2.0`、`DFlash-2` 与前缀缓存对等能力。
+  - 精简 `*-Dense` 独立仓库排除全部 MoE 编译单元，并同时输出 `vx` 与 `vxd` / `txd` / `axd` / `adx` / `hxd` / `bxd` 兼容别名。
 - **始终可运行的两级执行保障**：
-  - 全部 5 个原生架构包（`volta`、`turing`、`ampere`、`ada`、`blackwell`）编译进同一多架构二进制并在运行时按 GPU 独立调度（`RankRoute` + `PerDeviceOnce`，零全局静态 CUDA 缓存）。
+  - 全部 **6** 个原生架构包（`volta`、`turing`、`ampere`、`ada`、`hopper`、`blackwell`）编译进同一多架构二进制并在运行时按 GPU 独立调度（`RankRoute` + `PerDeviceOnce`，零全局静态 CUDA 缓存）。
   - 通用 `portable` 包开箱支持 Pascal（`sm_61`）及非特化组合（`✅ Portable Compat`）。
 - **零外部运行时框架与专用量化编解码器**：
-  - 纯自包含 C++20/CUDA Tensor Core PTX/SASS（`HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` 位切片 `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + 全速 `FP8 E4M3/128` QMMA、Blackwell 第 5 代 `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`，以及 **XQ v2.2**：`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` 覆盖 Dense、MoE、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`，`TXQ v1` `112..117` 覆盖 Dense、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`）与三层 `VRAM ↔ RAM ↔ NVMe SSD` 卸载。
+  - 纯自包含 C++20/CUDA Tensor Core PTX/SASS：专用 **`FITQ 2.0`**（`Container v2`、15-code 格状量化、Block-128 A8、Dense/MoE/AVX2、`0 B` 溢出）、**`XQ v2.2`**（`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` 覆盖 Dense、MoE、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`；`TXQ v1` `112..117` 覆盖 Dense、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`）、Volta `HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` 位切片 `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + 全速 `FP8 E4M3/128` QMMA、**Hopper `sm_90a`** 3-WG 乒乓 WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2、**Blackwell** 第 5 代 `tcgen05`/TMEM（`sm_100a/103a`）、`mxf4nvf4`、单位缩放 `MXFP8` `2.00×` 与硬件 1D TMA Reduce-Add Split-K（`sm_120a/121a`）以及三层 `VRAM ↔ RAM ↔ NVMe SSD` 卸载。
   - 无损推测解码（`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`）与 OpenAI / Anthropic / Responses / Ollama 多协议 HTTP 服务及原子 Router Mode 热切换。
 
 > [!NOTE]
-> **量化支持覆盖**：内置完整实测验证的 **`XQ v2.2`**（`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` 支持 Dense + MoE + CPU AVX2；`TXQ v1` `112..117` 支持 Dense + CPU AVX2；覆盖 `0.5–6.0 bpw` 与 `XQ-Forge v2.2`）、`VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`MXFP8`、`NL3`/`NL4` 以及 30+ 种标准 GGUF 格式。专用 **`FITQ 2.0`** 格式计划在 `v1.1` 推出。
+> **`v1.1.0` + `XQ v2.2` 新特性亮点**：正式交付原生 **`XQ v2.2`**（`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` 支持 Dense + MoE + CPU AVX2 + `TP=2/4` + `DFlash-2`；`TXQ v1` `112..117` 支持 Dense + CPU AVX2 + `TP=2/4` + `DFlash-2`；覆盖 `0.5–6.0 bpw` 与 `XQ-Forge v2.2`）、原生 **`FITQ 2.0`**（Dense、MoE、TP2、视觉、DFlash-2 与 8 路 AVX2 CPU 卸载）、**`Hopper sm_90a`** 原生架构包与 **`HopperXceed` / `HopperXceed-Dense`** 分支（12 分支生态，H100 80GB SXM5 Cycle 5 屋顶线实测验证）、**40-GPU Silicon Atlas Wave 1–4**（`acc_f32_halved` 动态微探针、硬件 1D TMA Reduce-Add Split-K、`sm_120a` `MXFP8` `2.00×`、`sm_100a/103a` `tcgen05`/TMEM）、**Phase 1 屋顶线优化**（`Gemma4Moe` 原生 `sm_70`/`sm_120a`、SuperChunk-Auto、构建期内核栈棘轮、无损 2-bit 草稿头代理）、**7 项 RTX 3090 回归修复**以及 **3 个社区 PR**（`#16`、`#17`、`VoltaXceed#76`）。详见 **[docs/RELEASE_NOTES_v1.1.0.zh-CN.md](docs/RELEASE_NOTES_v1.1.0.zh-CN.md)**。
 
 > [!NOTE]
 > **范围边界**：视频扩散推理（面向 Wan 2.1/2.2 的 **[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)**）作为独立仓库在 LLM/VLM 核心之外单独维护。
@@ -70,16 +70,16 @@ cmake --build build-cuda -j
 cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON
 cmake --build build-native -j
 
-# 按 10 个特化分支配置构建（如 turingxceed、turingxceed-dense、adaxceed-dense）
+# 按 12 个特化分支配置构建（如 hopperxceed、turingxceed-dense、hopperxceed-dense）
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=turingxceed-dense
+  -DCX_FORK_PROFILE=hopperxceed-dense
 cmake --build build-dense -j
 
-# 仅主机端构建与完整单元测试套件（30/30 CTest，无需 GPU）
+# 仅主机端构建与完整单元测试套件（无需 GPU）
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 
-# 从 CUDAXceed SSOT 确定性导出全部 10 个特化分支仓库（5 MoE + 5 精简 Dense）
+# 从 CUDAXceed SSOT 确定性导出全部 12 个特化分支仓库（6 MoE + 6 精简 Dense）
 python scripts/export_fork.py --target all --dest-root ../fanout --sync-existing
 ```
 
@@ -99,7 +99,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DVX_CUDA_ARCH="75-real;86-real;120a-real"
 cmake --build build-cuda --parallel 8
 
-# 仅主机端单元测试（30/30 CTest）
+# 仅主机端单元测试
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
@@ -206,51 +206,53 @@ INT8 KV 自动解码模式会跳过 GPU 草稿器分配，每个槽位单步解�
 
 直接派生自 [`src/arch/execution_tier.h`](src/arch/execution_tier.h) —— 可随时在本地通过 **`vx arch-matrix`**（或 `vx arch-matrix --json -`）查询实际编译结果：
 
-| 模型家族（代表模型） | Volta（`sm_70`：V100 / Titan V） | Turing（`sm_75`：RTX 6000/8000 / 2080 Ti / T4） | Ampere（`sm_80/86`：A100 / CMP 170HX / RTX 30） | Ada（`sm_89`：RTX 4060–4090 / L40S / 6000 Ada） | Blackwell（`sm_100a/120a/121a`：RTX 50 / PRO 6000 / Spark） | Pascal · Hopper（`sm_61/90a`） |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Universal Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama-3.3 70B, Qwen3-32B)* | ⭐ **原生特化**<br>`VTQ 1.0` `HMMA.884`、`TP=2/4`、50L 视觉 | ⭐ **原生特化**<br>`TuringQ TQ4` `IMMA.8832`、`IMMA.8816`、`HMMA.1688`（`<=64 KiB` SMEM） | ⭐ **原生特化**<br>`FITQ 1.0` & `FITQ-128` `IMMA`、INT4 TC、3-Way 混合、`DFlash-2` | ⭐ **原生特化**<br>`Ada-Dual-8`：`AdaPair-S8` IMMA + 全速 `FP8 E4M3/128` + 自适应 L2 | ⭐ **原生特化**<br>第 5 代 `NVFP4`（`mxf4nvf4`）、`W4A4`/`MXFP8`、ARM64 UMA | ✅ **通用兼容**<br>通用 GGUF 与反量化 TC/SIMT |
-| **`hy4` 混合 MLA + LatentMoE**<br>*(Hy4.1-flash 220B + Engram + DFly2.1)* | ⭐ **原生特化**<br>`HMMA.884` / DirectRegBook `VTQ`、Lamport Hier-6、`DFly2.1` | ⭐ **原生特化**<br>`IMMA.8816` / `HMMA.1688`（`<=32 KiB/CTA`）、`VTQ`+`FITQ`、`DFly2.1` | ⭐ **原生特化**<br>`IMMA.16832` / `HMMA.16816` `cp.async`、Lamport NVLink、CUDA Graph | ⭐ **原生特化**<br>`AdaPair-S8` + `FP8 E4M3` 预填充 + 17.7 MiB SWA L2 驻留 | ⭐ **原生特化**<br>`MXFP8`/`VTQ`/`FITQ` 门控 MLA + LatentMoE + `DFly2.1` | ✅ **通用兼容**<br>通用 CUDA 回退路径 |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **原生特化**<br>`VTQ 1.0` `HMMA.884`、三层卸载、`DFlash2`/`MTP` | ⭐ **原生特化**<br>`IMMA.8816/8832` `FITQ-128` & `HMMA.1688` GDN/QSA | ⭐ **原生特化**<br>`FITQ-128` `IMMA`、PCIe/NVLink `TP+EP`、`1×RAM mmap` | ⭐ **原生特化**<br>`Ada-Dual-8`：IMMA `FITQ`/`VTQ` + 自适应 L2 驻留 | ⭐ **原生特化**<br>第 5 代 `NVFP4`/`MXFP4`（`mxf4nvf4`）+ `MXFP8`/`VTQ` MoE | ✅ **通用兼容**<br>通用 TC / `__dp4a` 回退路径 |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B & Flash-422B)* | ⭐ **原生特化**<br>`VTQ 1.0` `HMMA.884`、非对称 `TP+EP` | ⭐ **原生特化**<br>`FITQ 1.0` `IMMA.8816` + `HMMA.1688` MQA/Linear | ⭐ **原生特化**<br>`FITQ 1.0` `128×128 IMMA`、`LL128-F16` Host-Ring、`0 B` 溢出 | ⭐ **原生特化**<br>IMMA `FITQ 1.0` + 自适应 L2 驻留 | ⭐ **原生特化**<br>第 5 代 `MXFP4`/`NVFP4` & `MXFP8` + Flash-422B 可变 `ffn_exp_ff` | ✅ **通用兼容**<br>通用 FP16/反量化回退路径 |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **通用兼容**<br>通用 CUDA 回退路径 | ⭐ **原生特化**<br>原生 `sm_75` `HMMA.1688` + `DFlash B=16` | ⭐ **原生特化**<br>原生 `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ⭐ **原生特化**<br>原生 `sm_89` SWA+Global `K==V` + `DFlash B=16` + 自适应 L2 | ✅ **通用兼容**<br>通用 CUDA 回退路径 | ✅ **通用兼容**<br>通用 FP16/反量化回退路径 |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **原生特化**<br>`HMMA.884` Reg-FP8/MXFP4、零串行多 GPU | ✅ **通用兼容**<br>通用 CUDA 回退路径 | ⭐ **原生特化**<br>`IMMA` + `cp.async` CSA2 + TP2 Graph + 40 MB L2 驻留 | ⭐ **原生特化**<br>`HMMA.16816` + 72 MiB L2 驻留 + 主机映射 `LL128` | ⭐ **原生特化**<br>第 5 代 `MXFP4`/`NVFP4` & 全速 `MXFP8` CED MoE | ✅ **通用兼容**<br>通用 CUDA 回退路径 |
+| 模型家族（代表模型） | Volta（`sm_70`：V100 / Titan V） | Turing（`sm_75`：RTX 6000/8000 / 2080 Ti / T4） | Ampere（`sm_80/86`：A100 / CMP 170HX / RTX 30） | Ada（`sm_89`：RTX 4060–4090 / L40S / 6000 Ada） | Hopper（`sm_90a`：H100 / H200 / GH200） | Blackwell（`sm_100a/103a/120a/121a`：B200 / B300 Ultra / RTX 50 / Spark） | Pascal（`sm_61`） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Universal Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama-3.3 70B, Qwen3-32B)* | ⭐ **原生特化**<br>`FITQ 2.0` & `VTQ 1.0` `HMMA.884`、`TP=2/4`、50L 视觉 | ⭐ **原生特化**<br>`TuringQ TQ4` `IMMA.8832`、`IMMA.8816`、`HMMA.1688`（`<=64 KiB` SMEM） | ⭐ **原生特化**<br>`FITQ 2.0` / `FITQ 1.0` & `FITQ-128` `IMMA`、INT4 TC、3-Way 混合、`DFlash-2` | ⭐ **原生特化**<br>`Ada-Dual-8`：`AdaPair-S8` IMMA + 全速 `FP8 E4M3/128` + 自适应 L2 | ⭐ **原生特化**<br>`FITQ 2.0` `wgmma.s8`、`W4A8-FP8` WGMMA、228 KiB FA3/FP8-KV、TMA 2D + PDL、50 MiB L2 | ⭐ **原生特化**<br>`sm_100a/103a` `tcgen05`/TMEM（227 KiB）· `sm_120a/121a` `NVFP4`、`MXFP8` 2×、TMA Reduce-Add | ✅ **通用兼容**<br>通用 GGUF 与反量化 TC/SIMT |
+| **`hy4` 混合 MLA + LatentMoE**<br>*(Hy4.1-flash 220B + Engram + DFly2.1)* | ⭐ **原生特化**<br>`HMMA.884` / DirectRegBook `VTQ`、Lamport Hier-6、`DFly2.1` | ⭐ **原生特化**<br>`IMMA.8816` / `HMMA.1688`（`<=32 KiB/CTA`）、`VTQ`+`FITQ`、`DFly2.1` | ⭐ **原生特化**<br>`IMMA.16832` / `HMMA.16816` `cp.async`、Lamport NVLink、CUDA Graph | ⭐ **原生特化**<br>`AdaPair-S8` + `FP8 E4M3` 预填充 + 17.7 MiB SWA L2 驻留 | ⭐ **原生特化**<br>`FITQ 2.0` + `W4A8-FP8` WGMMA + 228 KiB MLA + TMA + PDL + 50 MiB L2 | ⭐ **原生特化**<br>`MXFP8`/`VTQ`/`FITQ` 门控 MLA + LatentMoE + `DFly2.1` | ✅ **通用兼容**<br>通用 CUDA 回退路径 |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **原生特化**<br>`FITQ 2.0` & `VTQ 1.0` `HMMA.884`、三层卸载、`DFlash2`/`MTP` | ⭐ **原生特化**<br>`IMMA.8816/8832` `FITQ-128` & `HMMA.1688` GDN/QSA | ⭐ **原生特化**<br>`FITQ 2.0` / `FITQ-128` `IMMA`、PCIe/NVLink `TP+EP`、`1×RAM mmap` | ⭐ **原生特化**<br>`Ada-Dual-8`：IMMA `FITQ`/`VTQ` + 自适应 L2 驻留 | ⭐ **原生特化**<br>`FITQ 2.0` + `W4A8-FP8` 分组 MoE WGMMA + TMA + PDL + NVLink 4.0 | ⭐ **原生特化（`sm_120a/121a`）** · ✅ **通用兼容（`sm_100a/103a`）**<br>第 5 代 `NVFP4`/`MXFP4`（`mxf4nvf4`）+ `MXFP8`/`VTQ` MoE | ✅ **通用兼容**<br>通用 TC / `__dp4a` 回退路径 |
+| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B & Flash-422B)* | ⭐ **原生特化**<br>`VTQ 1.0` `HMMA.884`、非对称 `TP+EP` | ⭐ **原生特化**<br>`FITQ 1.0` `IMMA.8816` + `HMMA.1688` MQA/Linear | ⭐ **原生特化**<br>`FITQ 1.0` `128×128 IMMA`、`LL128-F16` Host-Ring、`0 B` 溢出 | ⭐ **原生特化**<br>IMMA `FITQ 1.0` + 自适应 L2 驻留 | ⭐ **原生特化**<br>分组 `MXFP4` `W4A8-FP8` WGMMA + `FITQ 2.0` + TMA + PDL + NVLink 4.0 | ⭐ **原生特化（`sm_120a/121a`）** · ✅ **通用兼容（`sm_100a/103a`）**<br>第 5 代 `MXFP4`/`NVFP4` & `MXFP8` + Flash-422B 可变 `ffn_exp_ff` | ✅ **通用兼容**<br>通用 FP16/反量化回退路径 |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ⭐ **原生特化**<br>原生 `sm_70` `HMMA.884` + FlashPrefill + `DFlash B=16` | ⭐ **原生特化**<br>原生 `sm_75` `HMMA.1688` + `DFlash B=16` | ⭐ **原生特化**<br>原生 `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ⭐ **原生特化**<br>原生 `sm_89` SWA+Global `K==V` + `DFlash B=16` + 自适应 L2 | ⭐ **原生特化**<br>`FITQ 2.0` + `W4A8-FP8` WGMMA + FA3 + TMA + PDL + 50 MiB L2 | ⭐ **原生特化（`sm_120a/121a`）** · ✅ **通用兼容（`sm_100a/103a`）**<br>原生 `sm_120a/121a` `MXFP8`/`mxf4nvf4`/`IMMA` + 全速 FlashPrefill + `DFlash B=16` | ✅ **通用兼容**<br>通用 FP16/反量化回退路径 |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **原生特化**<br>`HMMA.884` Reg-FP8/MXFP4、零串行多 GPU | ✅ **通用兼容**<br>通用 CUDA 回退路径 | ⭐ **原生特化**<br>`IMMA` + `cp.async` CSA2 + TP2 Graph + 40 MB L2 驻留 | ⭐ **原生特化**<br>`HMMA.16816` + 72 MiB L2 驻留 + 主机映射 `LL128` | ⭐ **原生特化**<br>`FITQ 2.0` + `W4A8-FP8` CED MoE + 228 KiB MLA + TMA + PDL + NVLink 4.0 | ⭐ **原生特化（`sm_120a/121a`）** · ✅ **通用兼容（`sm_100a/103a`）**<br>第 5 代 `MXFP4`/`NVFP4` & 全速 `MXFP8` CED MoE | ✅ **通用兼容**<br>通用 CUDA 回退路径 |
 
 ---
 
-## Xceed 生态：10 分支 Hub-and-Spoke 架构
+## Xceed 生态：12 分支 Hub-and-Spoke 架构
 
 全部特化派生仓库均通过两条正交 CMake 轴（**`CX_ARCH_PACKS`** × **`CX_MODEL_SCOPE`**，`all` 对 `dense`）由 `scripts/export_fork.py` 从本 SSOT 确定性导出：
 
 ```mermaid
 flowchart TD
-  HUB["CUDAXceed v1.0.0 — 上游 SSOT 主干\nVolta sm_70 · Turing sm_75 · Ampere sm_80/86 · Ada sm_89 · Blackwell sm_100a/120a/121a (+Pascal sm_61)\nvx / vx-serve / vx-prefill / vx-spec / vx-tier"]
+  HUB["CUDAXceed v1.1.0 — 上游 SSOT 主干\nVolta sm_70 · Turing sm_75 · Ampere sm_80/86 · Ada sm_89 · Hopper sm_90a · Blackwell sm_100a/103a/120a/121a (+Pascal sm_61)\nvx / vx-serve / vx-prefill / vx-spec / vx-tier"]
 
-  subgraph MOE["5 个完整 MoE + Dense 分支 (CX_MODEL_SCOPE=all)"]
-    VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
+  subgraph MOE["6 个完整 MoE + Dense 分支 (CX_MODEL_SCOPE=all)"]
+    VX["VoltaXceed\nsm_70 · FITQ 2.0 / VTQ 1.0 · HMMA.884"]
     TX["TuringXceed\nsm_75 · TuringQ TQ4 · IMMA.8832"]
-    AX["AmpereXceed\nsm_80/86 · FITQ 1.0 · IMMA"]
+    AX["AmpereXceed\nsm_80/86 · FITQ 2.0 / 1.0 · IMMA"]
     ADX_M["AdaXceed\nsm_89 · Ada-Dual-8 (IMMA+FP8)"]
-    BX["BlackwellXceed\nsm_100a/120a/121a · NVFP4/MXFP4"]
+    HX["HopperXceed\nsm_90a · WGMMA · TMA · W4A8-FP8"]
+    BX["BlackwellXceed\nsm_100a/103a/120a/121a · tcgen05 / NVFP4"]
   end
 
-  subgraph DENSE["5 个精简独立 Dense/VLM 分支 (CX_MODEL_SCOPE=dense)"]
-    VXD["VoltaXceed-Dense (vxd + vx)\nsm_70 · VTQ 1.0 · TP=2/4"]
+  subgraph DENSE["6 个精简独立 Dense/VLM 分支 (CX_MODEL_SCOPE=dense)"]
+    VXD["VoltaXceed-Dense (vxd + vx)\nsm_70 · FITQ 2.0 / VTQ 1.0 · TP=2/4"]
     TXD["TuringXceed-Dense (txd + vx)\nsm_75 · TuringQ TQ4 · 64 KiB SMEM"]
-    AXD["AmpereXceed-Dense (axd + vx)\nsm_80/86 · FITQ 1.0 · INT4 TC"]
+    AXD["AmpereXceed-Dense (axd + vx)\nsm_80/86 · FITQ 2.0 / 1.0 · INT4 TC"]
     ADXD["AdaXceed-Dense (adx + vx)\nsm_89 · Ada-Dual-8 · 自适应 L2"]
-    BXD["BlackwellXceed-Dense (bxd + vx)\nsm_120a/121a · NVFP4 · DGX Spark"]
+    HXD["HopperXceed-Dense (hxd + vx)\nsm_90a · FITQ 2.0 · 228 KiB FA3"]
+    BXD["BlackwellXceed-Dense (bxd + vx)\nsm_100a/103a/120a/121a · NVFP4 · DGX Spark"]
   end
 
   subgraph TOOLS["配套量化与调优工具生态"]
-    T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
+    T1["Morrowmake/fitq (FITQ 2.0) · VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
   end
 
-  HUB --> VX & TX & AX & ADX_M & BX
-  HUB --> VXD & TXD & AXD & ADXD & BXD
+  HUB --> VX & TX & AX & ADX_M & HX & BX
+  HUB --> VXD & TXD & AXD & ADXD & HXD & BXD
   T1 --- HUB
 ```
 
-### 全部 10 个特化派生仓库与配置（`v1.0.0`）
+### 全部 12 个特化派生仓库与配置（`v1.1.0`）
 
 | 分支配置 / 仓库名 | 目标 GPU 架构 | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | 输出二进制 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -259,12 +261,16 @@ flowchart TD
 | **`turingxceed`**（`TuringXceed`） | Turing `sm_75` *（Quadro RTX 6000/8000 / 2080 Ti / T4）* | `turing;portable` | `all` | `vx` *（+ 套件）* |
 | **`amperexceed`**（`AmpereXceed`） | Ampere `sm_80;sm_86` *（A100 / CMP 170HX / RTX 30）* | `ampere;portable` | `all` | `vx` *（+ 套件）* |
 | **`adaxceed`**（`AdaXceed`） | Ada `sm_89` *（RTX 4060–4090 / L40S / RTX 6000 Ada）* | `ada;ampere;portable` | `all` | `vx` *（+ 套件）* |
-| **`blackwellxceed`**（`BlackwellXceed`） | Blackwell `sm_100a;sm_120a;sm_121a` *（B200 / RTX 50 / Spark）* | `blackwell;ampere;portable` | `all` | `vx` *（+ 套件）* |
+| **`hopperxceed`**（`HopperXceed`） | Hopper `sm_90a` *（H100 SXM5/PCIe/NVL / H200 / GH200）* | `hopper;ampere;portable` | `all` | `vx` *（+ 套件）* |
+| **`blackwellxceed`**（`BlackwellXceed`） | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *（B200 / B300 Ultra / RTX 50 / Spark）* | `blackwell;ampere;portable` | `all` | `vx` *（+ 套件）* |
 | **`voltaxceed-dense`**（`VoltaXceed-Dense`） | Volta `sm_70` *（精简 Dense/VLM 专用）* | `volta;portable` | `dense` *（不含 MoE）* | `vxd` + `vx` 别名 |
 | **`turingxceed-dense`**（`TuringXceed-Dense`） | Turing `sm_75` *（精简 Dense/VLM 专用）* | `turing;portable` | `dense` *（不含 MoE）* | `txd` + `vx` 别名 |
 | **`amperexceed-dense`**（`AmpereXceed-Dense`） | Ampere `sm_86;sm_80` *（精简 Dense/VLM 专用）* | `ampere;portable` | `dense` *（不含 MoE）* | `axd` + `vx` 别名 |
 | **`adaxceed-dense`**（`AdaXceed-Dense`） | Ada `sm_89` *（精简 Dense/VLM 专用）* | `ada;ampere;portable` | `dense` *（不含 MoE）* | `adx` + `vx` 别名 |
-| **`blackwellxceed-dense`**（`BlackwellXceed-Dense`） | Blackwell `sm_120a;sm_121a` *（精简 Dense/VLM 专用）* | `blackwell;ampere;portable` | `dense` *（不含 MoE）* | `bxd` + `vx` 别名 |
+| **`hopperxceed-dense`**（`HopperXceed-Dense`） | Hopper `sm_90a` *（精简 Dense/VLM 专用）* | `hopper;ampere;portable` | `dense` *（不含 MoE）* | `hxd` + `vx` 别名 |
+| **`blackwellxceed-dense`**（`BlackwellXceed-Dense`） | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *（精简 Dense/VLM 专用）* | `blackwell;ampere;portable` | `dense` *（不含 MoE）* | `bxd` + `vx` 别名 |
+
+> **Blackwell 数据中心显式构建（`B200` / `B300 Ultra`）**：默认发布构建面向 `sm_70..sm_120a`（`BlackwellXceed*` 在 x86_64 上默认 `120a-real` / ARM64 默认 `121a-real`），而 `sm_100a` / `sm_103a`（`B200` / `B300 Ultra`）通过 `-DVX_CUDA_ARCH="100a-real;103a-real"` 显式指定构建。
 
 ---
 
@@ -272,21 +278,22 @@ flowchart TD
 
 | 能力支柱 | 内置功能摘要 |
 | :--- | :--- |
-| **70+ 权重格式与原生编解码器** | **XQ v2.2**（`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` — Dense、MoE、CPU AVX2、`TP=2/4`、`DFlash-2`；`TXQ v1` `112..117` — Dense、CPU AVX2、`TP=2/4`、`DFlash-2`）、Volta `VTQ 1.0`、Turing `TuringQ TQ4`、官方 `FITQ 1.0`、`FITQ-128`、Blackwell `NVFP4`/`MXFP4`/`MXFP8`、`NL3`/`NL4`、30+ GGUF、原生 SafeTensors *（`FITQ 2.0` 已排期 `v1.1`）* |
-| **无损推测解码与质量守护** | 默认严格无损（`--mode default`）、`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`、语法跳进（Grammar Jump-Forward）、`--lang-guard`、`--ko-en-penalty`、`--reasoning-replay` |
-| **三层内存、KV 缓存与异构多 GPU** | `VRAM ↔ RAM ↔ NVMe`、3-Way 混合、1× `mmap`、PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`、7 种 KV 模式、分页 Radix FP4 KV、`HiCache`、跨架构 `RankRoute` + `PeerLinkPolicy` |
-| **生产级多协议服务与多模态** | OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`）、Anthropic（`/v1/messages`、`/count_tokens`）、Ollama（`/api/*`）、Prometheus（`/metrics`）、原子 Router Mode 热切换、27L/50L 视觉、运行时 LoRA |
+| **原生量化编解码器与 70+ 权重格式** | 专用 **`XQ v2.2`**（`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` — Dense、MoE、CPU AVX2、`TP=2/4`、`DFlash-2`；`TXQ v1` `112..117` — Dense、CPU AVX2、`TP=2/4`、`DFlash-2`）、**`FITQ 2.0`**（`Container v2`、15 格状编码 + Plain8 + Block-128 A8 + 8 路 AVX2 CPU 卸载）、Volta `VTQ 1.0`、Turing `TuringQ TQ4`、官方 `FITQ 1.0`、`FITQ-128`、Hopper `W4A8-FP8`/`FP8-E4M3-KV`、Blackwell `NVFP4`/`MXFP4`/`MXFP8`、`NL3`/`NL4`、30+ GGUF、原生 SafeTensors |
+| **无损推测解码与质量守护** | 默认严格无损（`--mode default`）、`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`、无损 2-bit 草稿头代理与融合 `topk_sliced`、语法跳进（Grammar Jump-Forward）、`--lang-guard`、`--ko-en-penalty`、`--reasoning-replay` |
+| **三层内存、KV 缓存与异构多 GPU** | `VRAM ↔ RAM ↔ NVMe`、3-Way 混合、1× `mmap`、PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`、SuperChunk-Auto、7 种 KV 模式（含 `FP8-E4M3` 与分页 Radix FP4 KV）、`HiCache`、跨架构 `RankRoute` + `PeerLinkPolicy` + Silicon Atlas 动态微探针 |
+| **生产级多协议服务与多模态** | OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`）、Anthropic（`/v1/messages`、`/count_tokens`）、Ollama（`/api/*`）、Prometheus（`/metrics`）、原子 Router Mode 热切换、Muse `to=self` 推理拆分、27L/50L 视觉、运行时 LoRA |
 
 ---
 
-## 已验证的多架构实测基准（`v1.0.0`）
+## 已验证的多架构实测基准（`v1.1.0`）
 
-下表全部数值均在满 TDP 物理硬件上实测采集，覆盖 **12 套物理平台 / 13 份主汇总实测档案**，统一采用 **`sparkDash`（英文）+ `sparkDash-KO`（韩文）**标准提示词、TTFT 分离的 `vx-prefill`、剔除预热的 Best-of-3（`--reps 4`）以及严格无损校验（`--no-relax`）。完整分平台实测表见 **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)**。
+下表全部数值均在满 TDP 物理硬件上实测采集，覆盖 **13 套物理平台 / 14 份主汇总实测档案**（全部 **6 代原生架构**），统一采用 **`sparkDash`（英文）+ `sparkDash-KO`（韩文）**标准提示词、TTFT 分离的 `vx-prefill`、剔除预热的 Best-of-3（`--reps 4`；注明处为 Best-of-2）以及严格无损校验（`--no-relax`）。完整分平台实测表见 **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)**。
 
 ### 1. 跨架构已验证亮点（单卡与多卡）
 
 | 架构与硬件 | 模型、量化格式与放置 | 纯预填充（`4K / 16K / 32K`，`tok/s`） | 无损 RAW `T=0.0`（`mean / max tok/s`） | 无损推测 `T=0.0`（`mean / max tok/s`，`E[τ]`） | 多并发服务 / 收敛验证 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Volta `sm_70`**<br>`1× / 2× V100`（`FITQ 2.0`） | **`Muse-Glimmer-1.5-30B`**<br>**`FITQ 2.0`** *（全显存 & 64 核 EPYC AVX2 卸载）* | 1× 4K：**`626.2`** *（4.11×）*<br>2× TP2 4K：**`1,133.3`** *（3.82×）* | 1× `M=1`：**`51.80`** *（2.49×）*<br>2× TP2：**`74.39`** *（2.39×）* | — | 1× `C=2` **`55.90/75.60`** · `C=8` **`78.65`** · AVX2 卸载 **`9.60`**（`22.9×`），`0 B` 溢出 |
 | **Volta `sm_70`**<br>`6× V100-SXM2-16GB`（`NV2 4+2`） | **`Hy4.1-flash`（`220B`）**<br>`VTQ 3.1 bpw` *（100% HBM2 + RAM Engram）* | **`1,741.8 / 1,585.3 / 1,488.6`**<br>*（8K：`1,656.2`）* | **`85.47 / 87.55`** | `DFly2.1`：**`130.46 / 180.91`**<br>*（`E[τ]` `3.51 / 5.77`）* | 6 轮收敛，`CUPTI dropped=0` |
 | **Volta `sm_70`**<br>`1× V100`（`16G SXM2` / `32G PCIe`） | **`Muse-Glimmer-1.5-30B`**<br>`VTQ T3.5`（16G）/ `VTQ T4`（32G） | 32G：**`1,351.4 / 1,265.4 / 1,100.1`** | 16G：**`41.89 / 42.50`**<br>*（较 C1 `25.33` +65.4%）* | `DFlash2`：16G **`192.72 / 322.72`**<br>32G **`180.38 / 339.94`** *（`E[τ]` `15.94`）* | 32G `C=16` 总计 **`420.29`** / 纯解 **`544.76`** |
 | **Turing `sm_75`**<br>`1× / 2× Quadro RTX 6000 24GB` | **`Gemma-4-12B`** `VTQ`（1×）· **`NemoChonk-Nano-95B`** `VTQ 3.4 bpw`（2×） | 12B：**`1,623.4 / 1,250.7 / 940.6`**<br>95B：**`2,032.8 / 2,007.7 / 1,970.7`** | 12B：**`56.64 / 57.77`**<br>95B：**`127.39 / 137.63`** | 12B `DFlash2`：**`218.13 / 358.35`**<br>95B `MTP`：**`138.12 / 161.68`** | `TuringQ TQ4` `W4A4` **`190.3 T`** GEMM / **`156.5 T`** 端到端（`cos >= 0.999978`，`0 B` 溢出） |
@@ -297,6 +304,7 @@ flowchart TD
 | **Ampere `sm_86`**<br>`1× RTX 3060 12GB` *（Win11 WDDM）* | **`Qwen4-35B`** `FITQ 2.2 bpw` · **`Muse-30B`** `FITQ 1.0` 混合 | Q4：**`3,120.3 / 3,415.5 / 3,410.7`**<br>Muse：**`1,043.1 / 936.4 / 847.0`** | Q4：**`68.66 / 69.86`**<br>Muse：**`16.31 / 16.48`** | Q4 `DFlash2`：**`140.35 / 203.38`**<br>Muse `DFlash2`：**`75.69 / 125.91`** | 双 NUMA AVX2 混合卸载 + WDDM 安全 |
 | **Ada `sm_89`**<br>`1× RTX 4090 24GB`（`450W`） | **`Qwen4-35B`** `FITQ 4.2 bpw` · **`Gemma-4-12B`** `NVFP4` · **`Muse-30B`** `Ada-NVFP4` | Q4：**`14,407.3 / 16,522.1 / 17,272.2`**<br>G12B：**`9,258.1 / 7,825.8 / 6,544.4`** | Q4：**`222.97 / 296.30`**<br>G12B：**`111.58 / 112.39`** | Q4：**`490.15 / 772.35`** · G12B：**`603.87 / 916.40`** · Muse：**`404.29 / 687.88`** | `C=16` Q4 **`2,894.87/3,178.73`** · G12B **`2,916.33/3,087.22`** |
 | **Ada `sm_89`**<br>`1× RTX 4060 Ti 16GB`（`165W`） | **`Qwen4-35B`** `FITQ 2.2 bpw` · **`Gemma-4-12B`** `NVFP4` · **`Muse-30B`** `Win16G` | Q4：**`4,786.2 / 5,263.2 / 5,294.9`**<br>G12B：**`2,615.7 / 2,192.8 / 1,802.8`** | Q4：**`96.92 / 134.98`**<br>G12B：**`37.26 / 37.43`** | Q4：**`221.31 / 322.25`** · G12B：**`218.97 / 312.34`** · Muse：**`150.38 / 238.36`** | G12B `C=16` **`987.41 / 1,054.13`** |
+| **Hopper `sm_90a`**<br>`1× H100 80GB SXM5` *（Cycle 5）* | **`Muse-30B`** `FITQ 2.0` / `NVFP4-SP` · **`Qwen4-35B`** `FITQ 3.4bpw` · **`NemoChonk-95B`** `MXFP4` | FITQ2：**`9,883.1 / 8,960.1 / 8,095.9`** *（5.80×）*<br>Q4：**`21,598.8 / 19,169.8 / 18,093.4`** · 95B：**`9,933.2`** *（5.03×）* | FITQ2：**`125.71`** · NVFP4：**`84.76`** *（3.85×）*<br>Q4：**`229.50`** · 95B：**`200.64`** | Q4 `DFlash2-B16`：EN **`671.62`**（`E[τ]=9.07`）/ KO **`630.33`**（`8.47`）/ EN `T=0.7` Code **`640.66`** | `C=16` FITQ2 **`677.23/764.40`** · NVFP4 **`789.15/870.93`**，`CUPTI dropped=0`，`STL=0` |
 | **Blackwell `sm_120a`**<br>`1× RTX 5090 32GB`（`600W`） | **`Qwen4-35B`** `FITQ 4.5 bpw` · **`Gemma-4-31B`** `NVFP4` · **`Llama-3.3-70B`** `Win32G` | Q4：**`20,603.3 / 23,962.8 / 25,670.0`**<br>Muse：**`11,879.7 / 10,921.7 / 10,047.4`** | Q4：**`282.96 / 369.35`**<br>G31B：**`76.23 / 76.79`** · 70B：**`47.01`** | Q4 `DFlash2/DMTP`：**`552.28/866.72`** & **`590.16/818.73`** · G31B：**`496.00 / 870.27`** | `C=16` Q4 **`3,449.58/3,984.34`** · G31B **`3,849.86/4,133.64`** |
 | **Blackwell `sm_120a`**<br>`1× RTX 5060 Ti 16GB`（`180W`） | **`Qwen4-35B`** `FITQ 2.2 bpw` · **`Gemma-4-12B`** `NVFP4` · **`Muse-30B`** `Win16G` | Q4：**`5,890.7 / 6,542.6 / 6,606.4`**<br>G12B：**`4,967.3 / 3,746.6 / 2,527.3`** | Q4：**`128.58 / 175.95`**<br>G12B：**`56.18 / 56.56`** | Q4：**`253.45 / 372.90`** · G12B：**`302.08 / 441.16`** · Muse：**`204.66 / 320.96`** | `C=16` G12B **`2,217.32/2,347.56`** · Q4 **`1,482.06/1,649.53`** |
 | **Blackwell `sm_120a`**<br>`2× RTX 5090 64GB` *（PCIe 5.0 x8）* | **`NemoChonk-Flash-422B`**<br>`MXFP4 184.2 GiB + MTP-MXFP4` *（swap=0）* | **`1,427.9 / 2,626.1 / 3,010.0`**<br>*（4K ctx4k：`1,487.8`，较 C1 提升 2.50×）* | C4B-LRU：**`30.52`** Struct / **`29.25`** Code | `MTP`：**`36.46`** Struct（`8.10×`）/ **`34.24`** Code（`7.54×`）/ **`30.87`** JSON-Guided | `C=16` RAW **`76.11 / 96.39`**，`CUPTI dropped=0` |
@@ -307,19 +315,20 @@ flowchart TD
 
 | 验证门禁 | 已验证结果 |
 | :--- | :--- |
-| **Linux 6 架构 CUDA 12.9（`70;75;80;86;89;120a`，GCC 13.3，`-DVX_WERROR=ON`）** | **247/247 目标**，0 错误，0 警告，**30/30 CTest**，`119,938` 个内核（`0` 个超过 64 KiB 静态 SMEM） |
+| **Linux 7 架构 CUDA 与 H100 `sm_90a` 门禁（`v1.1.0`，GCC 13.3 + CUDA 12.9，`-DVX_WERROR=ON`）** | **37/37 CTest**（H100 `47.02 s`），`vx dense kcheck` **`0 failure(s)`**，`vx gpu-kcheck --synthetic` Hopper **`0 failure(s)`**，`CUPTI dropped=0`，WGMMA `STL=0`，FITQ 2.0 `0 B` 溢出（`sm_70`/`sm_86` `296` Dense + `119` MoE 内核），`12/12` 分支导出自检通过 |
+| **Linux 6 架构 CUDA 12.9 基线（`v1.0.0`，`70;75;80;86;89;120a`）** | **247/247 目标**，0 错误，0 警告，**30/30 CTest**，`119,938` 个内核（`0` 个超过 64 KiB 静态 SMEM） |
 | **Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9（`sm_86`）** | **236/236 目标**，0 错误，0 警告，**30/30 CTest** |
-| **真机 GPU 内核自检** | Tesla V100（`sm_70`）与 RTX 3060（`sm_86` WDDM）均 **0 失败**（`vx gpu-kcheck --synthetic` 与 `vx dense kcheck`） |
+| **真机 GPU 内核自检** | Tesla V100（`sm_70`）、RTX 3060（`sm_86` WDDM）与 H100 SXM5（`sm_90a`）均 **0 失败**（`vx gpu-kcheck --synthetic` 与 `vx dense kcheck`） |
 | **3-Lane 真实场景端到端 QA（`0 failed`）** | **178/178 全部通过**：Lane A Mock Linux+Windows（`39/39`）、Lane B 真机 V100（`48/48` Gemma 4 31B+Vision+DFlash2 与 `44/44` Qwen4-35B+DFlash2）、Lane C 真机 Windows 11 RTX 3060 WDDM（`47/47` Muse 30B+DFlash2） |
-| **Codex PR 审查门禁 v2.1（`gpt-6.3-astra`）** | 3 轮有界审查（`max`/`high`，`-s read-only`）+ 最终 5 项 P1 闭环与逐行自审 → **`P0=0 / P1=0`** |
-| **许可证与归属合规** | **MIT 许可证**（[LICENSE](LICENSE)）+ [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) + 禁用许可证扫描 **0 命中** |
+| **Codex PR 审查门禁 v2.1（`gpt-6.3-astra`）** | 各里程碑与最终发布 diff 全程有界审查（`max`/`high`，`-s read-only`）→ **`P0=0 / P1=0`** |
+| **许可证与归属合规** | **MIT 许可证**（[LICENSE](LICENSE)）+ [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（`Morrowmake/fitq`、`sparkDash`、`VTQ`、`stb`、Hopper）+ 禁用许可证扫描 **0 命中** |
 
 ---
 
 ## 预量化配套模型库
 
 <!-- XCEED_HF_MODELS_START -->
-附带 SHA-256 校验与配套推测草稿模型的精选检查点托管于 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) —— 共 **147** 个（**147** 个已上线 · **0** 个上传中；完整四语目录：**[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)**）：
+附带 SHA-256 校验与配套推测草稿模型的精选检查点托管于 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) —— 共 **160** 个（**160** 个已上线 · **0** 个上传中；完整四语目录：**[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)**）：
 
 | 模型家族 | 检查点数 | 量化格式 | 旗舰检查点（Standard 与 Uncensored） |
 | :--- | :--- | :--- | :--- |
@@ -328,12 +337,12 @@ flowchart TD
 | [**DeepSeek-V4.1-Flash-1214**](docs/MODELS.zh-CN.md#3-deepseek-v41-flash-1214) | **8** (`8` 已上线) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` | **共享 / Engram**: [VX-Shared](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared) · [Engram-FITQ 4.0bpw](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-Engram-FITQ-4.0bpw)<br>**标准版**: [FITQ 2.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.0bpw-tp4) · [FITQ 3.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw-tp4) · [FITQ 3.5bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.5bpw-tp4) · **Uncensored**: **[VX-VTQ-T3](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3)** |
 | [**NemoChonk-Nano-95B**](docs/MODELS.zh-CN.md#4-nemochonk-nano-95b) | **18** (`18` 已上线) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **标准版**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-3.0bpw) · [FITQ 4.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw)<br>**Uncensored**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Uncensored-FITQ-3.0bpw) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Nano-95B-Uncensored-MXFP4) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-4.2bpw) |
 | [**Qwen3.8-Flash-Next (125.7B / VX-P6)**](docs/MODELS.zh-CN.md#5-qwen38-flash-next-1257b--vx-p6) | **29** (`29` 已上线) | `VTQ`, `FITQ`, `NL3/NL4`, `Q8_0`, `GGML`, `Drafters` | **标准版**: [FITQ 3.25bpw-tp2](https://huggingface.co/karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2) · [NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-NL3-CNY256) · **草稿模型**: [DFlash2-gen3](https://huggingface.co/karwin7664/vx-p6-ko-dflash2-gen3) · [DMTP-B16](https://huggingface.co/karwin7664/vx-p6-ko-dmtp-b16)<br>**Uncensored**: [FITQ 3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) · [FITQ 4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-4.2bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) · [Q8_0](https://huggingface.co/karwin7664/VX-P6-Uncensored-Q8_0) |
-| [**Qwen4-35B-A3B**](docs/MODELS.zh-CN.md#6-qwen4-35b-a3b) | **25** (`25` 已上线) | `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` | **标准版**: [FITQ-128 2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) · [FITQ-128 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) · [FITQ-128 4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw) · **草稿模型**: [DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) · [DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16)<br>**Uncensored**: [FITQ 4.5bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ-4.5bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw) |
+| [**Qwen4-35B-A3B**](docs/MODELS.zh-CN.md#6-qwen4-35b-a3b) | **30** (`30` 已上线) | `FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` | **标准版**: [FITQ-128 2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) · [FITQ-128 3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw) · [FITQ-128 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw) · **草稿模型**: [DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) · [DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16)<br>**Uncensored**: [FITQ2 2.75bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ2-2.75bpw) · [FITQ2 3.75bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ2-3.75bpw) · [FITQ2 4.5bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ2-4.5bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw) |
 | [**Gemma-4-26B-A4B (MoE)**](docs/MODELS.zh-CN.md#7-gemma-4-26b-a4b-moe) | **5** (`5` 已上线) | `FITQ 1.0` | **标准版**: [FITQ 3.25bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-FITQ-3.25bpw) · [FITQ 4.5bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-it-FITQ-4.5bpw)<br>**Uncensored**: [FITQ 3.25bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-3.25bpw) · [FITQ 4.5bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw) · [Heretic FITQ 4.5bpw](https://huggingface.co/karwin7664/gemma-4-26b-a4b-it-heretic-FITQ-4.5bpw) |
-| [**通用 Dense 与 VLM**](docs/MODELS.zh-CN.md#8-universal-dense--vlm) | **48** (`48` 已上线) | `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` | **标准版**: [Muse-30B NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4) · [Muse-30B FITQ](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [Muse-30B VTQ](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) · [Gemma-4-31B NVFP4+VTQ](https://huggingface.co/karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ) · [Gemma-4-12B NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-NVFP4) · [Llama-3.3-70B](https://huggingface.co/karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ) · [Qwen3-32B](https://huggingface.co/karwin7664/AX-Qwen3-32B-FITQ)<br>**Uncensored**: [Muse-30B Unc NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4) · [Muse-30B Unc FITQ](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [Gemma-4-31B Unc VTQ](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) · [Gemma-4-12B Unc NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4) · [Llama-3.3-70B Unc](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) · [Qwen3-32B Unc](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) · [G4-MeroMero-v2-31B](https://huggingface.co/karwin7664/G4-MeroMero-v2-31B-FITQ-3.25bpw) |
+| [**通用 Dense 与 VLM**](docs/MODELS.zh-CN.md#8-universal-dense--vlm) | **56** (`56` 已上线) | `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` | **标准版**: [Muse-30B FITQ2 16G-32k](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ2-16G-32k) · [Muse-30B FITQ2 4.5bpw](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw) · [Muse-30B NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4) · [Muse-30B VTQ](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) · [Gemma-4-31B NVFP4+VTQ](https://huggingface.co/karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ) · [Gemma-4-12B NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-NVFP4) · [Llama-3.3-70B](https://huggingface.co/karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ) · [Qwen3-32B](https://huggingface.co/karwin7664/AX-Qwen3-32B-FITQ)<br>**Uncensored**: [Muse-30B Unc FITQ2 12G](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ2-12G-Full) · [Muse-30B Unc FITQ2 16G-32k](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ2-16G-32k) · [Muse-30B Unc NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4) · [Gemma-4-31B Unc VTQ](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) · [Gemma-4-12B Unc NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4) · [Llama-3.3-70B Unc](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) · [Qwen3-32B Unc](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) · [G4-MeroMero-v2-31B](https://huggingface.co/karwin7664/G4-MeroMero-v2-31B-FITQ-3.25bpw) |
 
-- **完整 147 模型四语目录**：**[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)** · 亦可通过 `vx pull --list` 拉取按显存匹配的预设。
-- **双向自动同步**：运行 `python scripts/sync_hf_catalog.py --fetch-live --sync-github` 即可保持 GitHub 目录与 Hugging Face 模型卡实时同步。
+- **完整 160 模型四语目录**：**[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)** · 亦可通过 `vx pull --list` 拉取按显存匹配的预设。
+- **双向自动同步**：运行 `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` 即可保持 GitHub 目录与 Hugging Face 模型卡实时同步。
 <!-- XCEED_HF_MODELS_END -->
 
 ---
@@ -342,12 +351,13 @@ flowchart TD
 
 | 文档 | 内容说明 |
 | :--- | :--- |
-| **[docs/RELEASE_NOTES_v1.0.1.zh-CN.md](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 补丁发布说明：单一全架构 7-SM Linux CUDA 发行包（`499.99 MiB`）、Windows 四分包 zip、社区 GGUF 高速 GEMV、智能体服务加固与 5 个社区 PR 集成 |
-| **[docs/RELEASE_NOTES_v1.0.0.zh-CN.md](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | 完整 `v1.0.0` GA 发布说明、生态收敛汇总、`FITQ 2.0`（`v1.1`）路线图与 10 分支大版本升级映射 |
-| **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 完整 12 平台（13 份主汇总档案）已验证多架构基准测试表与横向对比 |
-| **[docs/ARCH_FORK_GUIDE.zh-CN.md](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 双轴 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 体系、全部 10 个分支配置及确定性 SSOT 导出机制 |
+| **[docs/RELEASE_NOTES_v1.1.0.zh-CN.md](docs/RELEASE_NOTES_v1.1.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.0.ja.md)** | `v1.1.0` 次版本发布说明：原生 `FITQ 2.0`、Hopper `sm_90a` + 12 分支生态（`HopperXceed` / `HopperXceed-Dense`）、H100 Cycle 5 屋顶线、40-GPU Silicon Atlas Wave 1–4、Phase 1 屋顶线、7 项 RTX 3090 修复与 3 个社区 PR（`#16`、`#17`、`VoltaXceed#76`） |
+| **[docs/RELEASE_NOTES_v1.0.1.zh-CN.md](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` 补丁发布说明：单一全架构 7-SM Linux CUDA 发行包（`499.99 MiB`）、Windows 四分包 zip、社区 GGUF 高速 GEMV、智能体服务加固与 7 个社区 PR 集成 |
+| **[docs/RELEASE_NOTES_v1.0.0.zh-CN.md](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | 完整 `v1.0.0` GA 发布说明、生态收敛汇总与 10 分支大版本升级映射 |
+| **[docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)** · **[English](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | 完整 13 平台（14 份主汇总档案）已验证 6 代架构物理基准测试表 |
+| **[docs/ARCH_FORK_GUIDE.zh-CN.md](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[English](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | 双轴 `CX_ARCH_PACKS × CX_MODEL_SCOPE` 体系、全部 12 个分支配置及确定性 SSOT 导出机制 |
 | **[docs/QUALITY_GUIDE.zh-CN.md](docs/QUALITY_GUIDE.zh-CN.md)** · **[English](docs/QUALITY_GUIDE.md)** · **[한국어](docs/QUALITY_GUIDE.ko.md)** · **[日本語](docs/QUALITY_GUIDE.ja.md)** | 外语混字防控、`--lang-guard`、`--ko-en-penalty` 及推荐采样配方 |
-| **[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)** | 全部 147 个 `karwin7664/*` Hugging Face 检查点（147 个已上线 + 0 个上传中）与引擎兼容性四语完整目录 |
+| **[docs/MODELS.zh-CN.md](docs/MODELS.zh-CN.md)** · **[English](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[日本語](docs/MODELS.ja.md)** | 全部 160 个 `karwin7664/*` Hugging Face 检查点（160 个已上线 + 0 个上传中）与引擎兼容性四语完整目录 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** · **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 执行管线、三层内存、精度模式、CLI 参数与 `VX_*` 环境变量 |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** | 完整变更日志（EN/KO/ZH-CN/JA）、贡献验证门禁与安全策略 |
 | **[交互式配置中心](https://wjsghk7664.github.io/CUDAXceed/)** *(Web)* | 10 秒 GPU 配置生成器、快速显存适配检查、多架构实测基准及单一全架构 7-SM Linux（`< 500 MiB`）/ Windows 预编译下载指南 |

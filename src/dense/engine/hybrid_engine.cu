@@ -641,8 +641,6 @@ struct GgufEngineImpl {
   float* d_ple_tok = nullptr;
   float* d_ple_all = nullptr;
   float* d_ple_gate_buf = nullptr;
-  spec::HostRamPleWorker ple_worker;
-  uint32_t ple_epoch = 0;
   int decode_split_S = 0;
   int max_n_head = 0;
   float* d_split_val = nullptr;
@@ -1273,7 +1271,6 @@ struct GgufEngineImpl {
           ple_model_proj_type, rw.ple_model_proj.ptr(),
           spec.n_layer * spec.ple_dim, ple_model_proj_rb, spec.n_embd, ple_model_proj_is_sp, allow_adapair_upload);
       d_ple_proj_norm = upload_fp32_vec(rw.ple_proj_norm);
-      ple_worker.start(gpu_numa_node);
     }
     decode_split_S = spec::parse_decode_split_env();
 
@@ -2529,7 +2526,6 @@ struct GgufEngineImpl {
     if (dma_stream) (void)cudaStreamSynchronize(dma_stream);
     kern::gpu::sync_prefill_overlap_stream(cfg.device);
     clear_decode_graphs();
-    ple_worker.stop();
     if (cpu_pool) {
       cpu_pool->wait();
       cpu_pool.reset();
@@ -3581,33 +3577,23 @@ struct GgufEngineImpl {
     if (has_ple && tokens != nullptr && M > 0) {
       const int tot_ple = spec.n_layer * spec.ple_dim;
       const size_t row_bytes_out = static_cast<size_t>(tot_ple) * sizeof(float);
-      if (ple_worker.active() && M <= kMaxSpecWindow) {
-        const int slot = static_cast<int>((++ple_epoch) & 1u);
-        spec::HostRamPleWorker::Job job;
-        job.ids.resize(static_cast<size_t>(M));
-        job.dsts.resize(static_cast<size_t>(M));
-        for (int m = 0; m < M; ++m) {
-          job.ids[static_cast<size_t>(m)] = static_cast<int64_t>(tokens[m]);
-          job.dsts[static_cast<size_t>(m)] =
-              reinterpret_cast<uint8_t*>(h_ple_tok_stage.data() + static_cast<size_t>(m) * static_cast<size_t>(tot_ple));
+      // B3: Direct inline gather into h_ple_tok_stage (no zero-overlap submit+wait mutex/condvar
+      // wake-up or per-step std::vector heap allocations).
+      const bool raw_f32_copy =
+          (ple_embd_type == static_cast<uint32_t>(vx::GgmlType::F32)) &&
+          (ple_embd_scale2 == 1.0f) &&
+          (ple_embd_rb == row_bytes_out);
+      for (int m = 0; m < M; ++m) {
+        const int32_t tid = tokens[m];
+        if (tid < 0 || tid >= spec.n_vocab) {
+          vx::fail("hybrid_engine: PLE token id {} out of range [0, {})", tid, spec.n_vocab);
         }
-        job.ple_tab = h_ple_table.data();
-        job.ple_table_rows = static_cast<int64_t>(spec.n_vocab);
-        job.ple_row_bytes = ple_embd_rb;
-        job.epoch = ple_epoch;
-        const uint32_t pt = ple_embd_type;
-        const float ps2 = ple_embd_scale2;
-        job.row_transform = [pt, tot_ple, ps2](const uint8_t* src_row, uint8_t* dst_row, size_t) {
-          vx::quant::dequant_row_scaled(pt, src_row, tot_ple, ps2, reinterpret_cast<float*>(dst_row));
-        };
-        (void)ple_worker.submit(slot, std::move(job));
-        const auto res = ple_worker.wait_slot(slot);
-        if (res.err) std::rethrow_exception(res.err);
-      } else {
-        for (int m = 0; m < M; ++m) {
-          const int32_t tid = tokens[m];
-          vx::quant::dequant_row_scaled(ple_embd_type, h_ple_table.data() + static_cast<size_t>(tid) * ple_embd_rb,
-                                        tot_ple, ple_embd_scale2, h_ple_tok_stage.data() + static_cast<size_t>(m) * tot_ple);
+        const uint8_t* src_row = h_ple_table.data() + static_cast<size_t>(tid) * ple_embd_rb;
+        float* dst_row = h_ple_tok_stage.data() + static_cast<size_t>(m) * static_cast<size_t>(tot_ple);
+        if (raw_f32_copy) {
+          std::memcpy(dst_row, src_row, row_bytes_out);
+        } else {
+          vx::quant::dequant_row_scaled(ple_embd_type, src_row, tot_ple, ple_embd_scale2, dst_row);
         }
       }
       const size_t active_bytes = spec::ple_active_copy_bytes(

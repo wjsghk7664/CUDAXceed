@@ -637,7 +637,20 @@ inline void register_tc2_dispatch_meta(Registry& reg, const void* gemv2_launcher
         e.default_mode_only = true;
         e.bit_class = kBitTc2Dispatch;
         e.verdicts.clear();
+#if defined(CX_ARCH_PACK_AMPERE)
+        // Ampere sm_80+ native mma.m16n8k16 2-limb hi+lo FP32-acc: enable in Mode::Default Pass-1
+        // alongside dense2 so cold-L2 autotuned winners are selected (Mode::Exact & Mode::Reproducible
+        // remain excluded via default_mode_only=true and batch_invariant=false).
+        e.card.min_cc = 80;
+        e.verdicts.push_back(Verdict{
+            Precision::Exact, e.r_min, e.r_max, 2.0e-5, 1.0e-3, true,
+            "Ampere sm_80+ tc2_16816 m16n8k16 2-limb hi+lo FP32-acc (kcheck rel-L2 <= 4e-6, Default mode)",
+            "sm_80 A100 cold-L2 autotune + full-model parity verification",
+            5.0e-5, 1.0e-3});
+        e.kcheck_compat = false;
+#else
         e.kcheck_compat = true;
+#endif
         e.measured.clear();
         e.model.measured = false;
         e.model.source = "sm_75+ tc2_16816 m16n8k16/m16n8k8 kcheck-verified; cold-L2 autotuned at load";
@@ -646,6 +659,16 @@ inline void register_tc2_dispatch_meta(Registry& reg, const void* gemv2_launcher
                     "MIT (c) 2026 Niko1221 and the Strata contributors; MIT (c) 2023-2026 The ggml authors; MIT (VoltaXceed)",
                     "native sm_75+ mma.m16n8k16/m16n8k8 decode GEMV over 15 raw GGUF formats"};
         e.launcher = base.op == "gemv" ? tc2_launcher : nullptr;
+#if defined(CX_ARCH_PACK_AMPERE) && defined(CX_ARCH_PACK_TURING)
+        // Preserve sm_75 Turing kcheck-compat entry in multi-arch builds where both Turing & Ampere packs are active.
+        {
+          Entry t75 = e;
+          t75.card = CardMatch{-1, -1, 0, UINT64_MAX, 75, 75};
+          t75.verdicts.clear();
+          t75.kcheck_compat = true;
+          candidate.push_back(std::move(t75));
+        }
+#endif
         candidate.push_back(std::move(e));
       }
     }

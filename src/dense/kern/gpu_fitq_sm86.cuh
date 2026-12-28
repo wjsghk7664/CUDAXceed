@@ -37,6 +37,9 @@
 #if defined(CX_ARCH_PACK_TURING)
 #include "arch/turing/turingq_imma4_sm75.cuh"
 #endif
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_kernels.h"
+#endif
 #include "kern/gpu_ggml_dequant_sm86.cuh"
 #include "kern/gpu_ggml_q4k_mmq_sm70.cuh"
 #include "kern/gpu_ggml_q4k_tc_sm70.cuh"
@@ -8394,10 +8397,30 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
     if (nvfp4_w4a4::launch_nvfp4_w4a4_gemm_sm120(
             stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
-            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4)) {
+            d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4, exact_fp32)) {
       return;
     }
   }
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!force_wmma_fp16 && current_device_cc() == 90 && (!is_sp || M >= 65)) {
+    vx::arch::hopper::HopperOutSeg4 hseg{};
+    hseg.nseg = out_segs.nseg;
+    for (int s = 0; s < 4; ++s) {
+      hseg.y[s] = out_segs.y[s];
+      hseg.end_row[s] = out_segs.end_row[s];
+      hseg.ldy[s] = out_segs.ldy[s];
+      hseg.scale[s] = out_segs.scale[s];
+    }
+    if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (vx::arch::hopper::hopper_launch_nvfp4_w4a8_linear(
+            d_w, static_cast<size_t>(K >> 6) * 36u, N, K, d_x, ldx, d_x_f16, M,
+            hseg, accumulate, is_sp, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+      return;
+    }
+  }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
   if (!force_wmma_fp16 && !device_supports_sm120a_fp4(stream) && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
     const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
@@ -8471,10 +8494,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
     const int target_ctas_tc = (cc_maj >= 8)
-                                   ? ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
-                                                   : ((K >= 16384) ? (8 * sms) : (6 * sms)))
+                                   ? ((current_device_cc() == 90)
+                                          ? ((K >= 16384) ? (6 * sms) : (5 * sms))
+                                          : ((sms >= 100) ? ((K >= 16384) ? (5 * sms) : (4 * sms))
+                                                          : ((K >= 16384) ? (8 * sms) : (6 * sms))))
                                    : (2 * sms);
-    const int max_s_tc = (sms >= 100) ? 8 : 16;
+    const int max_s_tc = (current_device_cc() == 90) ? 16 : ((sms >= 100) ? 8 : 16);
     if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
       const auto sc = get_volta_splitk_scratch(stream);
       if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_64 <= sc.max_tiles) {
@@ -8536,10 +8561,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         }
 #endif
         int S1 = 1;
-        const int target_ctas_m1 = (sms >= 100)
-                                       ? ((K >= 16384) ? (4 * sms) : (3 * sms))
-                                       : ((K >= 16384) ? (6 * sms) : (4 * sms));
-        const int max_s_m1 = (sms >= 100) ? 8 : 8;
+        const int target_ctas_m1 = (current_device_cc() == 90)
+                                       ? ((K >= 16384) ? (6 * sms) : (5 * sms))
+                                       : ((sms >= 100)
+                                              ? ((K >= 16384) ? (4 * sms) : (3 * sms))
+                                              : ((K >= 16384) ? (6 * sms) : (4 * sms)));
+        const int max_s_m1 = (current_device_cc() == 90) ? 12 : 8;
         if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
           const auto sc = get_volta_splitk_scratch(stream);
           if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_32 <= sc.max_tiles) {
@@ -8670,6 +8697,26 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
       return;
     }
   }
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && current_device_cc() == 90) {
+    vx::arch::hopper::HopperOutSeg4 hseg{};
+    hseg.nseg = out_segs.nseg;
+    for (int s = 0; s < 4; ++s) {
+      hseg.y[s] = out_segs.y[s];
+      hseg.end_row[s] = out_segs.end_row[s];
+      hseg.ldy[s] = out_segs.ldy[s];
+      hseg.scale[s] = out_segs.scale[s];
+    }
+    if (M >= 16 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+    }
+    if (vx::arch::hopper::hopper_launch_mxfp4_w4a8_linear(
+            d_w, rb, N, K, d_x, ldx, d_x_f16, M,
+            hseg, accumulate, d_w_unpack_scratch, unpack_scratch_bytes, stream)) {
+      return;
+    }
+  }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
   if (is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && M >= 16 && (K & 127) == 0 &&
       !device_supports_sm120a_fp4(stream) && d_w_unpack_scratch != nullptr) {

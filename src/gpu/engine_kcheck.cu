@@ -36,15 +36,20 @@
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
+#include "spec/head_proxy.cuh"
+#include "arch/blackwell/bw_datacenter_policy.h"
+#include "arch/blackwell/bw_tma_reduce.cuh"
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "arch/blackwell/bw_common_sm120.cuh"
 #include "arch/blackwell/bw_moe_kernels_sm120.h"
+#include "arch/blackwell/bw_tcgen05_sm100.h"
 #endif
 
 namespace vx::gpu {
 
 void engine_init_device_tables();
 void pf_init_gemm_tables();
+int engine_kcheck_topk_sliced_parity(int device);
 void pf_launch(uint32_t type, const kern::PfGemmArgs& a, dim3 grid, cudaStream_t s);
 bool pf_launch_ampere_t64_kcheck(uint32_t type, const kern::PfGemmArgs& a, dim3 grid, cudaStream_t s);
 bool engine_try_launch_router_bf16_tc(int type, const kern::GemvArgs& a, int rc, cudaStream_t st);
@@ -4944,6 +4949,163 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
 #endif
 
   check_xq_v22_moe(ck, device);
+
+  // Phase 1 Deliverable 4: 100% lossless 2-bit unshrunk head_proxy parity (V=64K & V=248K, peaked/near-tie/flat)
+  {
+    auto run_head_proxy_case = [&](int V, int H, int R) {
+      std::mt19937 hp_rng(0x2B17A001u ^ static_cast<uint32_t>(V));
+      std::normal_distribution<float> nd(0.0f, 0.25f);
+      std::vector<__half> hw(static_cast<size_t>(V) * H);
+      for (size_t i = 0; i < hw.size(); ++i) hw[i] = __float2half_rn(nd(hp_rng));
+      std::vector<__half> hx(static_cast<size_t>(R) * H);
+      for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half_rn(nd(hp_rng));
+
+      // Construct diverse rows:
+      //   r=0: peaked clear winner + distinct top-8 (exercises fast screened <=64 rescore path!)
+      //   r=1: near-tie top-4 within 0.15 of max (exercises exact candidate tie ordering!)
+      //   r=2: flat / 80-way tie within kDelta (exercises automatic overflow -> exact full-vocab fallback!)
+      //   r>=3: additional peaked random rows
+      const float peak_gain = (H >= 256) ? 1.0f : (256.0f / static_cast<float>(H));
+      for (int r = 0; r < R; ++r) {
+        if (r == 0 || r >= 3) {
+          const int win_v = (131 + r * 4099) % V;
+          for (int k = 0; k < H; ++k) {
+            const float xv = __half2float(hx[static_cast<size_t>(r) * H + k]);
+            hw[static_cast<size_t>(win_v) * H + k] = __float2half_rn(xv * (0.9f * peak_gain));
+            hw[static_cast<size_t>((win_v + 17) % V) * H + k] = __float2half_rn(xv * (0.7f * peak_gain));
+            hw[static_cast<size_t>((win_v + 53) % V) * H + k] = __float2half_rn(xv * (0.55f * peak_gain));
+          }
+        } else if (r == 1) {
+          const int base_v = (V / 2) + 77;
+          const float scales[4] = {0.82f * peak_gain, 0.815f * peak_gain, 0.810f * peak_gain, 0.805f * peak_gain};
+          for (int c = 0; c < 4; ++c) {
+            const int vv = (base_v + c * 1013) % V;
+            for (int k = 0; k < H; ++k) {
+              const float xv = __half2float(hx[static_cast<size_t>(r) * H + k]);
+              hw[static_cast<size_t>(vv) * H + k] = __float2half_rn(xv * scales[c]);
+            }
+          }
+        } else if (r == 2) {
+          // Zero out x except first 32 dims, set 80 vocab rows near-equal -> guarantees overflow fallback!
+          for (int k = 0; k < H; ++k) hx[static_cast<size_t>(r) * H + k] = __float2half_rn(k < 32 ? 0.5f : 0.0f);
+          for (int c = 0; c < 80; ++c) {
+            const int vv = 1000 + c * 17;
+            const float wv = 0.70f - 0.001f * static_cast<float>(c);
+            for (int k = 0; k < 32; ++k) hw[static_cast<size_t>(vv) * H + k] = __float2half_rn(wv);
+          }
+        }
+      }
+
+      // Compute exact CPU FP32-accumulated FP16 reference top-8 for every row
+      constexpr int kTopKTest = 8;
+      std::vector<int32_t> ref_ids(static_cast<size_t>(R) * kTopKTest, -1);
+      std::vector<float> ref_vals(static_cast<size_t>(R) * kTopKTest, -1e38f);
+      for (int r = 0; r < R; ++r) {
+        std::vector<float> xr(H);
+        for (int k = 0; k < H; ++k) xr[k] = __half2float(hx[static_cast<size_t>(r) * H + k]);
+        std::vector<std::pair<float, int32_t>> top(kTopKTest, {-1e38f, V});
+        for (int v = 0; v < V; ++v) {
+          const __half* wr = hw.data() + static_cast<size_t>(v) * H;
+          float acc = 0.0f;
+          for (int k = 0; k < H; ++k) acc = std::fma(__half2float(wr[k]), xr[k], acc);
+          if (acc > top[kTopKTest - 1].first || (acc == top[kTopKTest - 1].first && v < top[kTopKTest - 1].second)) {
+            int pos = kTopKTest - 1;
+            while (pos > 0 && (acc > top[pos - 1].first || (acc == top[pos - 1].first && v < top[pos - 1].second))) {
+              top[pos] = top[pos - 1];
+              --pos;
+            }
+            top[pos] = {acc, v};
+          }
+        }
+        for (int k = 0; k < kTopKTest; ++k) {
+          ref_vals[static_cast<size_t>(r) * kTopKTest + k] = top[k].first;
+          ref_ids[static_cast<size_t>(r) * kTopKTest + k] = top[k].second;
+        }
+      }
+
+      __half *d_w = nullptr, *d_x = nullptr;
+      float *d_tv1 = nullptr, *d_tv8 = nullptr;
+      int32_t *d_ti1 = nullptr, *d_ti8 = nullptr;
+      VX_CK(cudaMalloc(&d_w, hw.size() * sizeof(__half)));
+      VX_CK(cudaMalloc(&d_x, hx.size() * sizeof(__half)));
+      VX_CK(cudaMalloc(&d_tv1, static_cast<size_t>(R) * sizeof(float)));
+      VX_CK(cudaMalloc(&d_ti1, static_cast<size_t>(R) * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_tv8, static_cast<size_t>(R) * kTopKTest * sizeof(float)));
+      VX_CK(cudaMalloc(&d_ti8, static_cast<size_t>(R) * kTopKTest * sizeof(int32_t)));
+      VX_CK(cudaMemcpy(d_w, hw.data(), hw.size() * sizeof(__half), cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+      vx::spec::head_proxy::HeadProxy proxy;
+      VX_CK(proxy.build_from_f16(d_w, V, H, R, nullptr));
+      VX_CK(proxy.screen_and_rescore(d_w, d_x, R, 1, d_tv1, d_ti1, nullptr));
+      std::vector<uint32_t> h_ov1(R, 0);
+      VX_CK(cudaMemcpy(h_ov1.data(), proxy.d_overflow, static_cast<size_t>(R) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      VX_CK(proxy.screen_and_rescore(d_w, d_x, R, kTopKTest, d_tv8, d_ti8, nullptr));
+      VX_CK(cudaDeviceSynchronize());
+
+      std::vector<int32_t> got_i1(R), got_i8(static_cast<size_t>(R) * kTopKTest);
+      std::vector<float> got_v1(R), got_v8(static_cast<size_t>(R) * kTopKTest);
+      VX_CK(cudaMemcpy(got_i1.data(), d_ti1, static_cast<size_t>(R) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(got_v1.data(), d_tv1, static_cast<size_t>(R) * sizeof(float), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(got_i8.data(), d_ti8, got_i8.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(got_v8.data(), d_tv8, got_v8.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+      int top1_mis = 0, topk_mis = 0;
+      float max_val_err = 0.0f;
+      for (int r = 0; r < R; ++r) {
+        if (got_i1[r] != ref_ids[static_cast<size_t>(r) * kTopKTest]) ++top1_mis;
+        max_val_err = std::max(max_val_err, std::fabs(got_v1[r] - ref_vals[static_cast<size_t>(r) * kTopKTest]));
+        for (int k = 0; k < kTopKTest; ++k) {
+          const size_t idx = static_cast<size_t>(r) * kTopKTest + k;
+          if (got_i8[idx] != ref_ids[idx]) ++topk_mis;
+          max_val_err = std::max(max_val_err, std::fabs(got_v8[idx] - ref_vals[idx]));
+        }
+      }
+      const bool ok = (top1_mis == 0 && topk_mis == 0 && max_val_err < 1e-3f && h_ov1[0] == 0u && h_ov1[2] == 1u);
+      ck.line(ok, std::format("head-proxy-2bit-lossless V={} H={} R={}: top1_mis={}, top8_mis={}, max_err={:.2e}, fast_screen_r0={}, ov_fallback_r2={}",
+                              V, H, R, top1_mis, topk_mis, max_val_err, h_ov1[0] == 0u ? 1 : 0, h_ov1[2] != 0u ? 1 : 0));
+      proxy.destroy();
+      cudaFree(d_ti8);
+      cudaFree(d_tv8);
+      cudaFree(d_ti1);
+      cudaFree(d_tv1);
+      cudaFree(d_x);
+      cudaFree(d_w);
+    };
+    run_head_proxy_case(65536, 256, 4);
+    run_head_proxy_case(248320, 128, 4);
+  }
+
+  // Phase 1 Deliverable 4: Fused 32-slice Pass-1 penalty & grammar bitmask parity vs single-CTA ds_build
+  {
+    const int tp_fails = engine_kcheck_topk_sliced_parity(device);
+    ck.fails += tp_fails;
+  }
+
+  // Silicon Atlas Wave 4: Blackwell TMA Reduce-Add Split-K + Datacenter tcgen05/TMEM fail-closed verification
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  ck.fails += vx::arch::blackwell::run_blackwell_wave4_kcheck(device);
+#else
+  {
+    const auto info = vx::gpu::query_device_exec_info(device);
+    const auto caps = vx::arch::blackwell::query_blackwell_silicon_caps(
+        info.cc_major, info.cc_minor, info.acc_f32_halved, info.optin_smem_bytes);
+    const bool has_tma_bin = vx::arch::blackwell::compiled_binary_has_tma_reduce_add();
+    const auto p_det = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        info.cc, has_tma_bin, /*det_mode=*/true, /*split_k=*/4, /*n_segs=*/1,
+        /*elem_bytes=*/4, 0x1000u, 8, 256, 256, /*accumulate=*/false, /*linear_epilogue=*/true);
+    const auto p_live = vx::arch::blackwell::plan_blackwell_splitk_tma_reduce(
+        info.cc, has_tma_bin, /*det_mode=*/false, /*split_k=*/4, /*n_segs=*/1,
+        /*elem_bytes=*/4, 0x1000u, 8, 256, 256, /*accumulate=*/false, /*linear_epilogue=*/true);
+    const bool ok_w4 = !p_det.use_tma_reduce &&
+                       (info.cc >= 90 ? (caps.has_tma_reduce_add && (p_live.use_tma_reduce == has_tma_bin))
+                                      : (!caps.has_tma_reduce_add && !has_tma_bin && !p_live.use_tma_reduce)) &&
+                       (caps.has_tcgen05 == (info.cc == 100 || info.cc == 103));
+    ck.line(ok_w4, std::format("wave4-tma-reduce-fail-closed cc={}.{} tma_bin={} det_reject={} tcgen05={}",
+                               info.cc_major, info.cc_minor, has_tma_bin ? 1 : 0, p_det.reject_reason,
+                               caps.has_tcgen05 ? 1 : 0));
+  }
+#endif
   check_tc2_16816(ck, device, timing);
   VX_CK(cudaDeviceSynchronize());
   std::printf("kernel check: %d failure(s)\n", ck.fails);

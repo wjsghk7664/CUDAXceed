@@ -8561,6 +8561,12 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
 #endif
   const bool det = exact_mode || det_mode;
   const int dev_cc = m5_device_cc();
+  // Hopper sm_90a prefill (R >= 128): route Q8_0 to FP16 dequant + cuBLAS Hopper WGMMA
+  // rather than Ampere 32x64 IMMA.
+  if (!det && dev_cc == 90 && R >= 128 && w_type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+      try_cublas_linear(cb, w_type, W, X, Y, R, M, K, ld_x, ld_y, add_to_y, s)) {
+    return;
+  }
   // Turing/Ampere+ native direct Q8_0 x INT8 Tensor Core GEMM (zero FP16 weight dequant, 2x peak TOPS, CUDA-Graph safe!).
   if (!det && dev_cc >= 75 && R >= 16 && w_type == static_cast<uint32_t>(GgmlType::Q8_0) && (K & 31) == 0 &&
       q8_x_scratch != nullptr && (reinterpret_cast<uintptr_t>(W) & 1u) == 0 && m5_use_q8_imma()) {
@@ -8648,6 +8654,13 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
     return;
   }
 #endif
+  // Hopper sm_90a prefill (R >= 128): route dual Q8_0 linear to Hopper cuBLAS WGMMA.
+  if (!det && m5_device_cc() == 90 && R >= 128 && w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+    const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
+    if (split_m > 0) launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
+    if (m2 > 0) launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
+    return;
+  }
   if (!det && R >= 16) {
     const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
     if (w_type == static_cast<uint32_t>(GgmlType::Q8_0) && (K & 31) == 0 &&
@@ -9472,9 +9485,10 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
                                             s, d_counts, R_hint, n_cells_hint)) {
     return;
   }
-#else
-  (void)R_hint;
 #endif
+  // NOTE: Hopper E4M3 QGMMA MXFP4 Up/Down are dispatched directly in mistral5_engine.cu
+  // (gated by m5_moe_tc_enabled()) before Q8 activation quantization.
+  (void)R_hint;
   dispatch_m5_std_moe<false, false>(w_type, ng_max, K, M, exact_mode, ptr_up, starts, cell_row, nullptr,
                                     x_f32, x_q8, h_out, s, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4);
 }
@@ -9493,9 +9507,10 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
                                               s, d_counts, R_hint, n_cells_hint)) {
     return;
   }
-#else
-  (void)R_hint;
 #endif
+  // NOTE: Hopper fused-ReLU^2 MXFP4 Down is dispatched directly in mistral5_engine.cu before Q8 quant.
+  // Never bypass ReLU^2 here when h_q8 != nullptr (h_f32 is un-activated in that branch!).
+  (void)R_hint;
   if (atomic_out) {
     dispatch_m5_std_moe<true, true>(w_type, ng_max, K, M, exact_mode, ptr_down, starts, cell_row, cell_w,
                                     h_f32, h_q8, z_out, s, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4);

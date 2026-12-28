@@ -400,6 +400,8 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
     batch_prof_enabled_ = (e[0] == '1');
   }
   {
+    // B1: Dense target weight transfer is B-invariant for B <= 16, so AdaptiveDraftK defaults OFF
+    // (full B=16) and is opt-in only via AXD_ADAPTIVE_DRAFT_K=1 with neutralized offload penalty.
     dflash2::AdaptiveDraftKConfig ak{};
     ak.enabled = dflash2::resolve_adaptive_draft_k_enabled(
         /*preset_default_or_lossless=*/true,
@@ -410,7 +412,7 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
         std::getenv("AXD_ADAPTIVE_DRAFT_K"));
     ak.allow_b5 = true;
     ak.max_block_size = dflash_drafter_ ? std::clamp(dflash_drafter_->block_size(), 2, 16) : 16;
-    ak.weight_vram_residency = std::clamp(target_.split_plan().ffn_vram_ratio, 0.0, 1.0);
+    ak.weight_vram_residency = 1.0;  // B-invariant Dense weight transfer -> zero offload shrink penalty
     adaptive_k_.configure(ak);
     if (const char* mc = std::getenv("AXD_MIXED_K_COHORTS")) {
       mixed_k_cohorts_enabled_ = (mc[0] != '0');

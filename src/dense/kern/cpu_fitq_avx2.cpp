@@ -10,6 +10,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <cstdlib>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 #if defined(_MSC_VER)
@@ -68,11 +72,45 @@ uint8_t* alloc_numa_bytes(size_t nbytes, int numa_node) {
   if (!p) vx::fail("alloc_numa_bytes: VirtualAlloc failed for {} bytes (node={})", nbytes, numa_node);
   return static_cast<uint8_t*>(p);
 #else
+  const size_t alloc_sz = (nbytes + 4095u) & ~size_t(4095u);
+  void* p = nullptr;
+  if (::posix_memalign(&p, 4096u, alloc_sz) != 0 || !p) {
+    vx::fail("alloc_numa_bytes: posix_memalign failed for {} bytes (node={})", nbytes, numa_node);
+  }
+#if defined(__linux__) && defined(SYS_mbind)
+  if (numa_node >= 0 && numa_node < 64) {
+    unsigned long mask = 1ul << static_cast<unsigned>(numa_node);
+    // MPOL_BIND=2, MPOL_MF_MOVE=2: bind VMA and migrate any cached heap pages before first-touch zeroing.
+    (void)::syscall(SYS_mbind, p, alloc_sz, 2, &mask, 64ul, 2u);
+  }
+#else
   (void)numa_node;
-  uint8_t* p = static_cast<uint8_t*>(vx::platform::aligned_bytes(nbytes, 64));
-  if (p) std::memset(p, 0, nbytes);
-  return p;
 #endif
+  std::memset(p, 0, nbytes);
+  return static_cast<uint8_t*>(p);
+#endif
+}
+
+uint8_t* alloc_numa_interleaved_bytes(size_t nbytes, const std::vector<int>& numa_nodes) {
+  if (nbytes == 0) return nullptr;
+#if defined(__linux__) && defined(SYS_mbind)
+  unsigned long mask = 0ul;
+  for (int nd : numa_nodes) {
+    if (nd >= 0 && nd < 64) mask |= (1ul << static_cast<unsigned>(nd));
+  }
+  if (mask != 0ul && (mask & (mask - 1ul)) != 0ul) {
+    const size_t alloc_sz = (nbytes + 4095u) & ~size_t(4095u);
+    void* p = nullptr;
+    if (::posix_memalign(&p, 4096u, alloc_sz) != 0 || !p) {
+      vx::fail("alloc_numa_interleaved_bytes: posix_memalign failed for {} bytes", nbytes);
+    }
+    // MPOL_INTERLEAVE=3, MPOL_MF_MOVE=2: stripe 4 KiB pages round-robin across all active DRAM nodes.
+    (void)::syscall(SYS_mbind, p, alloc_sz, 3, &mask, 64ul, 2u);
+    std::memset(p, 0, nbytes);
+    return static_cast<uint8_t*>(p);
+  }
+#endif
+  return alloc_numa_bytes(nbytes, numa_nodes.empty() ? -1 : numa_nodes.front());
 }
 
 void free_numa_bytes(uint8_t* ptr, size_t nbytes) {

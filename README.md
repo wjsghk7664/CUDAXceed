@@ -5,18 +5,18 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.0.1.md"><img src="https://img.shields.io/badge/Version-v1.0.1-10B981.svg" alt="Version: v1.0.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.1.0.md"><img src="https://img.shields.io/badge/Version-v1.1.0-10B981.svg" alt="Version: v1.1.0" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="Interactive Setup Hub" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator Web App" /></a>
-  <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
+  <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-12.8%2F12.9%20%7C%2013.x-2563EB.svg" alt="CUDA 12.8/12.9 | 13.x" /></a>
-  <a href="#the-xceed-ecosystem-10-fork-hub-and-spoke-architecture"><img src="https://img.shields.io/badge/Forks-10%20Specialized%20(5%20MoE%20%2B%205%20Dense)-0D9488.svg" alt="10 Specialized Forks" /></a>
-  <a href="#verification--release-gate-summary"><img src="https://img.shields.io/badge/QA-31%2F31%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
+  <a href="#the-xceed-ecosystem-12-fork-hub-and-spoke-architecture"><img src="https://img.shields.io/badge/Forks-12%20Specialized%20(6%20MoE%20%2B%206%20Dense)-0D9488.svg" alt="12 Specialized Forks" /></a>
+  <a href="#verification--release-gate-summary"><img src="https://img.shields.io/badge/QA-37%2F37%20H100%20CTest%20%7C%20178%2F178%20E2E%20%7C%20P0%3D0%2FP1%3D0-059669.svg" alt="Verification Passed" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B.svg" alt="License: MIT" /></a>
 </p>
 
 <p align="center">
-  <strong>The unified C++20/CUDA upstream inference engine for the entire Xceed ecosystem — natively specialized across all 5 NVIDIA architectures (Volta <code>sm_70</code>, Turing <code>sm_75</code>, Ampere <code>sm_80/86</code>, Ada <code>sm_89</code>, Blackwell <code>sm_100a/120a/121a</code>) plus Pascal <code>sm_61</code> portable compatibility, running Frontier MoE/Hybrid and Universal Dense/VLM models under one canonical <code>vx</code> suite.</strong>
+  <strong>The unified C++20/CUDA upstream inference engine for the entire Xceed ecosystem — natively specialized across all 6 NVIDIA architectures (Volta <code>sm_70</code>, Turing <code>sm_75</code>, Ampere <code>sm_80/86</code>, Ada <code>sm_89</code>, Hopper <code>sm_90a</code>, Blackwell <code>sm_100a/103a/120a/121a</code>) plus Pascal <code>sm_61</code> portable compatibility, running Frontier MoE/Hybrid and Universal Dense/VLM models with native <code>FITQ 2.0</code> under one canonical <code>vx</code> suite.</strong>
 </p>
 
 <p align="center">
@@ -24,30 +24,30 @@
   <a href="https://karwin7664-xceed-simulator.static.hf.space">XceedSimulator</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#architecture--model-support-matrix">Support Matrix</a> &nbsp;·&nbsp;
-  <a href="#the-xceed-ecosystem-10-fork-hub-and-spoke-architecture">10-Fork Ecosystem</a> &nbsp;·&nbsp;
+  <a href="#the-xceed-ecosystem-12-fork-hub-and-spoke-architecture">12-Fork Ecosystem</a> &nbsp;·&nbsp;
   <a href="#unified-engine-capabilities">Capabilities</a> &nbsp;·&nbsp;
-  <a href="#verified-multi-architecture-benchmarks-v100">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="#verified-multi-architecture-benchmarks-v110">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#verification--release-gate-summary">QA &amp; Review Gate</a> &nbsp;·&nbsp;
   <a href="#documentation-map">Docs</a>
 </p>
 
 ---
 
-**CUDAXceed v1.0.1** is the canonical upstream Single Source of Truth (SSOT) from which all **10** specialized **`*Xceed`** (full MoE + Dense) and **`*Xceed-Dense`** (lean standalone Dense/VLM) repositories are deterministically exported and maintained.
+**CUDAXceed v1.1.0** is the canonical upstream Single Source of Truth (SSOT) from which all **12** specialized **`*Xceed`** (6 full MoE + Dense) and **`*Xceed-Dense`** (6 lean standalone Dense/VLM) repositories are deterministically exported and maintained.
 
 - **One Canonical Binary Suite (`vx`)**:
   - `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, and `vx-tier` inspect, plan, chat, serve, and benchmark **MoE/Hybrid** (`hy4` `Hy4.1-flash`, `qwen4exp`, `mistral5` Nano-95B & Flash-422B, `gemma4` 26B-A4B, `ds41` `DeepSeek-V4.1-Flash`).
-  - Also transparently routes **Universal Dense/VLM** (`Muse-Glimmer-1.5-30B`, `Gemma 2/3/4 12B/31B`, `Llama 3/3.3 70B`, `Qwen 2.5/3 32B`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`) with full `DFlash-2` + prefix cache parity.
-  - Lean `*-Dense` standalone repos exclude all MoE translation units (~172–177 files each) and emit `vx` alongside `vxd` / `txd` / `axd` / `adx` / `bxd` compatibility aliases.
+  - Also transparently routes **Universal Dense/VLM** (`Muse-Glimmer-1.5-30B`, `Gemma 2/3/4 12B/31B`, `Llama 3/3.3 70B`, `Qwen 2.5/3 32B`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`) with full `FITQ 2.0`, `DFlash-2`, and prefix cache parity.
+  - Lean `*-Dense` standalone repos exclude all MoE translation units and emit `vx` alongside `vxd` / `txd` / `axd` / `adx` / `hxd` / `bxd` compatibility aliases.
 - **Always-Runnable 2-Tier Execution Guarantee**:
-  - All 5 native architecture packs (`volta`, `turing`, `ampere`, `ada`, `blackwell`) compile into one fat binary and dispatch at runtime per GPU (`RankRoute` + `PerDeviceOnce`, zero global static CUDA caches).
+  - All **6** native architecture packs (`volta`, `turing`, `ampere`, `ada`, `hopper`, `blackwell`) compile into one fat binary and dispatch at runtime per GPU (`RankRoute` + `PerDeviceOnce`, zero global static CUDA caches).
   - The universal `portable` pack runs Pascal (`sm_61`) and unspecialized combinations out-of-the-box (`✅ Portable Compat`).
 - **Zero External Runtime Frameworks & Dedicated Quantization Codecs**:
-  - Self-contained C++20/CUDA Tensor Core PTX/SASS (`HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` bit-sliced `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + full-rate `FP8 E4M3/128` QMMA, Blackwell 5th-gen `mxf4nvf4` `NVFP4`/`MXFP4`/`MXFP8`, plus **XQ v2.2**: `VXQ v2.1` `80..92` & `ATXQ v2` `96..108` across Dense, MoE, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`, and `TXQ v1` `112..117` across Dense, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
+  - Self-contained C++20/CUDA Tensor Core PTX/SASS: dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, Block-128 A8, Dense/MoE/AVX2, `0 B` spills), **`XQ v2.2`** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` across Dense, MoE, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`; `TXQ v1` `112..117` across Dense, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`), Volta `HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` bit-sliced `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + full-rate `FP8 E4M3/128` QMMA, **Hopper `sm_90a`** 3-WG Ping-Pong WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2, and **Blackwell** 5th-gen `tcgen05`/TMEM (`sm_100a/103a`), `mxf4nvf4`, unit-scale `MXFP8` `2.00×`, and hardware 1D TMA Reduce-Add Split-K (`sm_120a/121a`) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
   - Lossless speculative decoding (`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`) and multi-protocol OpenAI / Anthropic / Responses / Ollama HTTP serving with atomic Router Mode hot-swap.
 
 > [!NOTE]
-> **Quantization Coverage**: Ships with verified **`XQ v2.2`** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` for Dense + MoE + CPU AVX2; `TXQ v1` `112..117` for Dense + CPU AVX2; `0.5–6.0 bpw` with `XQ-Forge v2.2`), `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `MXFP8`, `NL3`/`NL4`, and 30+ standard GGUF formats. Dedicated **`FITQ 2.0`** format support is scheduled for `v1.1`.
+> **What's New in `v1.1.0` + `XQ v2.2`**: Ships native **`XQ v2.2`** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` for Dense + MoE + CPU AVX2 + `TP=2/4` + `DFlash-2`; `TXQ v1` `112..117` for Dense + CPU AVX2 + `TP=2/4` + `DFlash-2`; `0.5–6.0 bpw` with `XQ-Forge v2.2`), native **`FITQ 2.0`** (Dense, MoE, TP2, Vision, DFlash-2 & 8-way AVX2 CPU offload), the **`Hopper sm_90a`** native pack + **`HopperXceed` / `HopperXceed-Dense`** forks (12-fork ecosystem, H100 80GB SXM5 Cycle 5 roofline verified), **40-GPU Silicon Atlas Waves 1–4** (`acc_f32_halved` dynamic micro-probe, hardware 1D TMA Reduce-Add Split-K, `sm_120a` `MXFP8` `2.00×`, `sm_100a/103a` `tcgen05`/TMEM), **Phase 1 Roofline** (`Gemma4Moe` native `sm_70`/`sm_120a`, SuperChunk-Auto, build-time kernel stack ratchet, lossless 2-bit draft head proxy), **7 RTX 3090 regression fixes**, and **3 integrated community PRs** (`#16`, `#17`, `VoltaXceed#76`). See **[docs/RELEASE_NOTES_v1.1.0.md](docs/RELEASE_NOTES_v1.1.0.md)**.
 
 > [!NOTE]
 > **Scope Boundary**: Video diffusion inference (**[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)** for Wan 2.1/2.2) is maintained as a standalone repository outside the LLM/VLM core.
@@ -70,16 +70,16 @@ cmake --build build-cuda -j
 cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON
 cmake --build build-native -j
 
-# Build any of the 10 specialized fork profiles (e.g., turingxceed, turingxceed-dense, adaxceed-dense)
+# Build any of the 12 specialized fork profiles (e.g., hopperxceed, turingxceed-dense, hopperxceed-dense)
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=turingxceed-dense
+  -DCX_FORK_PROFILE=hopperxceed-dense
 cmake --build build-dense -j
 
-# Host-only build & full unit test suite (30/30 CTests, no GPU required)
+# Host-only build & full unit test suite (no GPU required)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 
-# Deterministically export all 10 specialized repos (5 MoE + 5 lean Dense) from CUDAXceed SSOT
+# Deterministically export all 12 specialized repos (6 MoE + 6 lean Dense) from CUDAXceed SSOT
 python scripts/export_fork.py --target all --dest-root ../fanout --sync-existing
 ```
 
@@ -99,7 +99,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DVX_CUDA_ARCH="75-real;86-real;120a-real"
 cmake --build build-cuda --parallel 8
 
-# Host-only unit tests (30/30 CTests)
+# Host-only unit tests
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
@@ -206,51 +206,53 @@ For multi-slot INT8 KV servers with 128-wide heads, Q4_K prompt passes of up to 
 
 Derived directly from [`src/arch/execution_tier.h`](src/arch/execution_tier.h) — query your local binary at any time with **`vx arch-matrix`** (or `vx arch-matrix --json -`):
 
-| Model Family (Representative Models) | Volta (`sm_70`: V100 / Titan V) | Turing (`sm_75`: RTX 6000/8000 / 2080 Ti / T4) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Ada (`sm_89`: RTX 4060–4090 / L40S / 6000 Ada) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / Spark) | Pascal · Hopper (`sm_61/90a`) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Universal Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama-3.3 70B, Qwen3-32B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, `TP=2/4`, 50L Vision | ⭐ **Native Specialized**<br>`TuringQ TQ4` `IMMA.8832`, `IMMA.8816`, `HMMA.1688` (`<=64 KiB` SMEM) | ⭐ **Native Specialized**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, INT4 TC, 3-Way Hybrid, `DFlash-2` | ⭐ **Native Specialized**<br>`Ada-Dual-8`: `AdaPair-S8` IMMA + Full-Rate `FP8 E4M3/128` + Adaptive L2 | ⭐ **Native Specialized**<br>5th-gen `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **Portable Compat**<br>Universal GGUF & dequant TC/SIMT |
-| **`hy4` Hybrid MLA + LatentMoE**<br>*(Hy4.1-flash 220B + Engram + DFly2.1)* | ⭐ **Native Specialized**<br>`HMMA.884` / DirectRegBook `VTQ`, Lamport Hier-6, `DFly2.1` | ⭐ **Native Specialized**<br>`IMMA.8816` / `HMMA.1688` (`<=32 KiB/CTA`), `VTQ`+`FITQ`, `DFly2.1` | ⭐ **Native Specialized**<br>`IMMA.16832` / `HMMA.16816` `cp.async`, Lamport NVLink, CUDA Graph | ⭐ **Native Specialized**<br>`AdaPair-S8` + `FP8 E4M3` prefill + 17.7 MiB SWA L2 Pinning | ⭐ **Native Specialized**<br>`MXFP8`/`VTQ`/`FITQ` Gated-MLA + LatentMoE + `DFly2.1` | ✅ **Portable Compat**<br>Universal CUDA fallback |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`IMMA.8816/8832` `FITQ-128` & `HMMA.1688` GDN/QSA | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ⭐ **Native Specialized**<br>`Ada-Dual-8`: IMMA `FITQ`/`VTQ` + Adaptive L2 Persistence | ⭐ **Native Specialized**<br>5th-gen `NVFP4`/`MXFP4` (`mxf4nvf4`) + `MXFP8`/`VTQ` MoE | ✅ **Portable Compat**<br>Universal TC / `__dp4a` fallback |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B & Flash-422B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, Asymmetric `TP+EP` | ⭐ **Native Specialized**<br>`FITQ 1.0` `IMMA.8816` + `HMMA.1688` MQA/Linear | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` Host-Ring, `0 B` spill | ⭐ **Native Specialized**<br>IMMA `FITQ 1.0` + Adaptive L2 Persistence | ⭐ **Native Specialized**<br>5th-gen `MXFP4`/`NVFP4` & `MXFP8` + Flash-422B ragged `ffn_exp_ff` | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>Universal CUDA fallback | ⭐ **Native Specialized**<br>Native `sm_75` `HMMA.1688` + `DFlash B=16` | ⭐ **Native Specialized**<br>Native `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ⭐ **Native Specialized**<br>Native `sm_89` SWA+Global `K==V` + `DFlash B=16` + Adaptive L2 | ✅ **Portable Compat**<br>Universal CUDA fallback | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial Multi-GPU | ✅ **Portable Compat**<br>Universal CUDA fallback | ⭐ **Native Specialized**<br>`IMMA` + `cp.async` CSA2 + TP2 Graphs + 40 MB L2 Persistence | ⭐ **Native Specialized**<br>`HMMA.16816` + 72 MiB L2 Persistence + Host-Mapped `LL128` | ⭐ **Native Specialized**<br>5th-gen `MXFP4`/`NVFP4` & Full-Rate `MXFP8` CED MoE | ✅ **Portable Compat**<br>Universal CUDA fallback |
+| Model Family (Representative Models) | Volta (`sm_70`: V100 / Titan V) | Turing (`sm_75`: RTX 6000/8000 / 2080 Ti / T4) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Ada (`sm_89`: RTX 4060–4090 / L40S / 6000 Ada) | Hopper (`sm_90a`: H100 / H200 / GH200) | Blackwell (`sm_100a/103a/120a/121a`: B200 / B300 Ultra / RTX 50 / Spark) | Pascal (`sm_61`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Universal Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama-3.3 70B, Qwen3-32B)* | ⭐ **Native Specialized**<br>`FITQ 2.0` & `VTQ 1.0` `HMMA.884`, `TP=2/4`, 50L Vision | ⭐ **Native Specialized**<br>`TuringQ TQ4` `IMMA.8832`, `IMMA.8816`, `HMMA.1688` (`<=64 KiB` SMEM) | ⭐ **Native Specialized**<br>`FITQ 2.0` / `FITQ 1.0` & `FITQ-128` `IMMA`, INT4 TC, 3-Way Hybrid, `DFlash-2` | ⭐ **Native Specialized**<br>`Ada-Dual-8`: `AdaPair-S8` IMMA + Full-Rate `FP8 E4M3/128` + Adaptive L2 | ⭐ **Native Specialized**<br>`FITQ 2.0` `wgmma.s8`, `W4A8-FP8` WGMMA, 228 KiB FA3/FP8-KV, TMA 2D + PDL, 50 MiB L2 | ⭐ **Native Specialized**<br>`sm_100a/103a` `tcgen05`/TMEM (227 KiB) · `sm_120a/121a` `NVFP4`, `MXFP8` 2×, TMA Reduce-Add | ✅ **Portable Compat**<br>Universal GGUF & dequant TC/SIMT |
+| **`hy4` Hybrid MLA + LatentMoE**<br>*(Hy4.1-flash 220B + Engram + DFly2.1)* | ⭐ **Native Specialized**<br>`HMMA.884` / DirectRegBook `VTQ`, Lamport Hier-6, `DFly2.1` | ⭐ **Native Specialized**<br>`IMMA.8816` / `HMMA.1688` (`<=32 KiB/CTA`), `VTQ`+`FITQ`, `DFly2.1` | ⭐ **Native Specialized**<br>`IMMA.16832` / `HMMA.16816` `cp.async`, Lamport NVLink, CUDA Graph | ⭐ **Native Specialized**<br>`AdaPair-S8` + `FP8 E4M3` prefill + 17.7 MiB SWA L2 Pinning | ⭐ **Native Specialized**<br>`FITQ 2.0` + `W4A8-FP8` WGMMA + 228 KiB MLA + TMA + PDL + 50 MiB L2 | ⭐ **Native Specialized**<br>`MXFP8`/`VTQ`/`FITQ` Gated-MLA + LatentMoE + `DFly2.1` | ✅ **Portable Compat**<br>Universal CUDA fallback |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`FITQ 2.0` & `VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`IMMA.8816/8832` `FITQ-128` & `HMMA.1688` GDN/QSA | ⭐ **Native Specialized**<br>`FITQ 2.0` / `FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ⭐ **Native Specialized**<br>`Ada-Dual-8`: IMMA `FITQ`/`VTQ` + Adaptive L2 Persistence | ⭐ **Native Specialized**<br>`FITQ 2.0` + `W4A8-FP8` Grouped MoE WGMMA + TMA + PDL + NVLink 4.0 | ⭐ **Native (`sm_120a/121a`)** · ✅ **Portable (`sm_100a/103a`)**<br>5th-gen `NVFP4`/`MXFP4` (`mxf4nvf4`) + `MXFP8`/`VTQ` MoE | ✅ **Portable Compat**<br>Universal TC / `__dp4a` fallback |
+| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B & Flash-422B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, Asymmetric `TP+EP` | ⭐ **Native Specialized**<br>`FITQ 1.0` `IMMA.8816` + `HMMA.1688` MQA/Linear | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` Host-Ring, `0 B` spill | ⭐ **Native Specialized**<br>IMMA `FITQ 1.0` + Adaptive L2 Persistence | ⭐ **Native Specialized**<br>Grouped `MXFP4` `W4A8-FP8` WGMMA + `FITQ 2.0` + TMA + PDL + NVLink 4.0 | ⭐ **Native (`sm_120a/121a`)** · ✅ **Portable (`sm_100a/103a`)**<br>5th-gen `MXFP4`/`NVFP4` & `MXFP8` + Flash-422B ragged `ffn_exp_ff` | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ⭐ **Native Specialized**<br>Native `sm_70` `HMMA.884` + FlashPrefill + `DFlash B=16` | ⭐ **Native Specialized**<br>Native `sm_75` `HMMA.1688` + `DFlash B=16` | ⭐ **Native Specialized**<br>Native `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ⭐ **Native Specialized**<br>Native `sm_89` SWA+Global `K==V` + `DFlash B=16` + Adaptive L2 | ⭐ **Native Specialized**<br>`FITQ 2.0` + `W4A8-FP8` WGMMA + FA3 + TMA + PDL + 50 MiB L2 | ⭐ **Native (`sm_120a/121a`)** · ✅ **Portable (`sm_100a/103a`)**<br>Native `sm_120a/121a` `MXFP8`/`mxf4nvf4`/`IMMA` + Full-Rate FlashPrefill + `DFlash B=16` | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial Multi-GPU | ✅ **Portable Compat**<br>Universal CUDA fallback | ⭐ **Native Specialized**<br>`IMMA` + `cp.async` CSA2 + TP2 Graphs + 40 MB L2 Persistence | ⭐ **Native Specialized**<br>`HMMA.16816` + 72 MiB L2 Persistence + Host-Mapped `LL128` | ⭐ **Native Specialized**<br>`FITQ 2.0` + `W4A8-FP8` CED MoE + 228 KiB MLA + TMA + PDL + NVLink 4.0 | ⭐ **Native (`sm_120a/121a`)** · ✅ **Portable (`sm_100a/103a`)**<br>5th-gen `MXFP4`/`NVFP4` & Full-Rate `MXFP8` CED MoE | ✅ **Portable Compat**<br>Universal CUDA fallback |
 
 ---
 
-## The Xceed Ecosystem: 10-Fork Hub-and-Spoke Architecture
+## The Xceed Ecosystem: 12-Fork Hub-and-Spoke Architecture
 
 Every specialized fork builds deterministically from this SSOT via two orthogonal CMake axes: **`CX_ARCH_PACKS`** × **`CX_MODEL_SCOPE`** (`all` vs `dense`), exported via `scripts/export_fork.py`:
 
 ```mermaid
 flowchart TD
-  HUB["CUDAXceed v1.0.0 — Upstream SSOT Hub\nVolta sm_70 · Turing sm_75 · Ampere sm_80/86 · Ada sm_89 · Blackwell sm_100a/120a/121a (+Pascal sm_61)\nvx / vx-serve / vx-prefill / vx-spec / vx-tier"]
+  HUB["CUDAXceed v1.1.0 — Upstream SSOT Hub\nVolta sm_70 · Turing sm_75 · Ampere sm_80/86 · Ada sm_89 · Hopper sm_90a · Blackwell sm_100a/103a/120a/121a (+Pascal sm_61)\nvx / vx-serve / vx-prefill / vx-spec / vx-tier"]
 
-  subgraph MOE["5 Full MoE + Dense Forks (CX_MODEL_SCOPE=all)"]
-    VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
+  subgraph MOE["6 Full MoE + Dense Forks (CX_MODEL_SCOPE=all)"]
+    VX["VoltaXceed\nsm_70 · FITQ 2.0 / VTQ 1.0 · HMMA.884"]
     TX["TuringXceed\nsm_75 · TuringQ TQ4 · IMMA.8832"]
-    AX["AmpereXceed\nsm_80/86 · FITQ 1.0 · IMMA"]
+    AX["AmpereXceed\nsm_80/86 · FITQ 2.0 / 1.0 · IMMA"]
     ADX_M["AdaXceed\nsm_89 · Ada-Dual-8 (IMMA+FP8)"]
-    BX["BlackwellXceed\nsm_100a/120a/121a · NVFP4/MXFP4"]
+    HX["HopperXceed\nsm_90a · WGMMA · TMA · W4A8-FP8"]
+    BX["BlackwellXceed\nsm_100a/103a/120a/121a · tcgen05 / NVFP4"]
   end
 
-  subgraph DENSE["5 Lean Standalone Dense/VLM Forks (CX_MODEL_SCOPE=dense)"]
-    VXD["VoltaXceed-Dense (vxd + vx)\nsm_70 · VTQ 1.0 · TP=2/4"]
+  subgraph DENSE["6 Lean Standalone Dense/VLM Forks (CX_MODEL_SCOPE=dense)"]
+    VXD["VoltaXceed-Dense (vxd + vx)\nsm_70 · FITQ 2.0 / VTQ 1.0 · TP=2/4"]
     TXD["TuringXceed-Dense (txd + vx)\nsm_75 · TuringQ TQ4 · 64 KiB SMEM"]
-    AXD["AmpereXceed-Dense (axd + vx)\nsm_80/86 · FITQ 1.0 · INT4 TC"]
+    AXD["AmpereXceed-Dense (axd + vx)\nsm_80/86 · FITQ 2.0 / 1.0 · INT4 TC"]
     ADXD["AdaXceed-Dense (adx + vx)\nsm_89 · Ada-Dual-8 · Adaptive L2"]
-    BXD["BlackwellXceed-Dense (bxd + vx)\nsm_120a/121a · NVFP4 · DGX Spark"]
+    HXD["HopperXceed-Dense (hxd + vx)\nsm_90a · FITQ 2.0 · 228 KiB FA3"]
+    BXD["BlackwellXceed-Dense (bxd + vx)\nsm_100a/103a/120a/121a · NVFP4 · DGX Spark"]
   end
 
   subgraph TOOLS["Companion Quantization & Tuning Ecosystem"]
-    T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
+    T1["Morrowmake/fitq (FITQ 2.0) · VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
   end
 
-  HUB --> VX & TX & AX & ADX_M & BX
-  HUB --> VXD & TXD & AXD & ADXD & BXD
+  HUB --> VX & TX & AX & ADX_M & HX & BX
+  HUB --> VXD & TXD & AXD & ADXD & HXD & BXD
   T1 --- HUB
 ```
 
-### All 10 Specialized Derivative Repositories & Profiles (`v1.0.0`)
+### All 12 Specialized Derivative Repositories & Profiles (`v1.1.0`)
 
 | Fork Profile / Repository | Target GPU Architecture | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | Emitted Binaries |
 | :--- | :--- | :--- | :--- | :--- |
@@ -259,12 +261,16 @@ flowchart TD
 | **`turingxceed`** (`TuringXceed`) | Turing `sm_75` *(Quadro RTX 6000/8000 / 2080 Ti / T4)* | `turing;portable` | `all` | `vx` *(+ suite)* |
 | **`amperexceed`** (`AmpereXceed`) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ suite)* |
 | **`adaxceed`** (`AdaXceed`) | Ada `sm_89` *(RTX 4060–4090 / L40S / RTX 6000 Ada)* | `ada;ampere;portable` | `all` | `vx` *(+ suite)* |
-| **`blackwellxceed`** (`BlackwellXceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ suite)* |
+| **`hopperxceed`** (`HopperXceed`) | Hopper `sm_90a` *(H100 SXM5/PCIe/NVL / H200 / GH200)* | `hopper;ampere;portable` | `all` | `vx` *(+ suite)* |
+| **`blackwellxceed`** (`BlackwellXceed`) | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *(B200 / B300 Ultra / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ suite)* |
 | **`voltaxceed-dense`** (`VoltaXceed-Dense`) | Volta `sm_70` *(Lean Dense/VLM only)* | `volta;portable` | `dense` *(no MoE TUs)* | `vxd` + `vx` alias |
 | **`turingxceed-dense`** (`TuringXceed-Dense`) | Turing `sm_75` *(Lean Dense/VLM only)* | `turing;portable` | `dense` *(no MoE TUs)* | `txd` + `vx` alias |
 | **`amperexceed-dense`** (`AmpereXceed-Dense`) | Ampere `sm_86;sm_80` *(Lean Dense/VLM only)* | `ampere;portable` | `dense` *(no MoE TUs)* | `axd` + `vx` alias |
 | **`adaxceed-dense`** (`AdaXceed-Dense`) | Ada `sm_89` *(Lean Dense/VLM only)* | `ada;ampere;portable` | `dense` *(no MoE TUs)* | `adx` + `vx` alias |
-| **`blackwellxceed-dense`** (`BlackwellXceed-Dense`) | Blackwell `sm_120a;sm_121a` *(Lean Dense/VLM only)* | `blackwell;ampere;portable` | `dense` *(no MoE TUs)* | `bxd` + `vx` alias |
+| **`hopperxceed-dense`** (`HopperXceed-Dense`) | Hopper `sm_90a` *(Lean Dense/VLM only)* | `hopper;ampere;portable` | `dense` *(no MoE TUs)* | `hxd` + `vx` alias |
+| **`blackwellxceed-dense`** (`BlackwellXceed-Dense`) | Blackwell `sm_100a;sm_103a;sm_120a;sm_121a` *(Lean Dense/VLM only)* | `blackwell;ampere;portable` | `dense` *(no MoE TUs)* | `bxd` + `vx` alias |
+
+> **Blackwell Datacenter Opt-In (`B200` / `B300 Ultra`)**: Default release builds target `sm_70..sm_120a` (`120a-real` / ARM64 `121a-real` on `BlackwellXceed*`), while `sm_100a` / `sm_103a` (`B200` / `B300 Ultra`) are explicit opt-in build targets via `-DVX_CUDA_ARCH="100a-real;103a-real"`.
 
 ---
 
@@ -272,21 +278,22 @@ flowchart TD
 
 | Pillar | Summary of Built-In Capabilities |
 | :--- | :--- |
-| **70+ Weight Formats & Native Codecs** | **XQ v2.2** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` — Dense, MoE, CPU AVX2, `TP=2/4`, `DFlash-2`; `TXQ v1` `112..117` — Dense, CPU AVX2, `TP=2/4`, `DFlash-2`), Volta `VTQ 1.0`, Turing `TuringQ TQ4`, Official `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 30+ GGUF, raw SafeTensors *(`FITQ 2.0` scheduled for `v1.1`)* |
-| **Lossless Speculative Decoding & Quality** | Strict lossless default (`--mode default`), `DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`, Grammar Jump-Forward, `--lang-guard`, `--ko-en-penalty`, `--reasoning-replay` |
-| **3-Tier Memory, KV Cache & Heterogeneous Multi-GPU** | `VRAM ↔ RAM ↔ NVMe`, 3-Way Hybrid, 1× `mmap`, PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`, 7 KV modes, Paged Radix FP4 KV, `HiCache`, cross-arch `RankRoute` + `PeerLinkPolicy` |
-| **Production Multi-Protocol Serving & VLM** | OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`), Anthropic (`/v1/messages`, `/count_tokens`), Ollama (`/api/*`), Prometheus (`/metrics`), atomic Router Mode hot-swap, 27L/50L Vision, Runtime LoRA |
+| **Native Quantization Codecs & 70+ Weight Formats** | Dedicated **`XQ v2.2`** (`VXQ v2.1` `80..92` & `ATXQ v2` `96..108` — Dense, MoE, CPU AVX2, `TP=2/4`, `DFlash-2`; `TXQ v1` `112..117` — Dense, CPU AVX2, `TP=2/4`, `DFlash-2`), **`FITQ 2.0`** (`Container v2`, 15 trellis codes + Plain8 + Block-128 A8 + 8-way AVX2 CPU offload), Volta `VTQ 1.0`, Turing `TuringQ TQ4`, Official `FITQ 1.0`, `FITQ-128`, Hopper `W4A8-FP8`/`FP8-E4M3-KV`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 30+ GGUF, raw SafeTensors |
+| **Lossless Speculative Decoding & Quality** | Strict lossless default (`--mode default`), `DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`, lossless 2-bit draft head proxy & fused `topk_sliced`, Grammar Jump-Forward, `--lang-guard`, `--ko-en-penalty`, `--reasoning-replay` |
+| **3-Tier Memory, KV Cache & Heterogeneous Multi-GPU** | `VRAM ↔ RAM ↔ NVMe`, 3-Way Hybrid, 1× `mmap`, PCIe/NVLink `TP+EP`/`PP`/`Peer`/`Hybrid`, SuperChunk-Auto, 7 KV modes (incl. `FP8-E4M3` & Paged Radix FP4 KV), `HiCache`, cross-arch `RankRoute` + `PeerLinkPolicy` + Silicon Atlas dynamic fuse probing |
+| **Production Multi-Protocol Serving & VLM** | OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`), Anthropic (`/v1/messages`, `/count_tokens`), Ollama (`/api/*`), Prometheus (`/metrics`), atomic Router Mode hot-swap, Muse `to=self` reasoning split, 27L/50L Vision, Runtime LoRA |
 
 ---
 
-## Verified Multi-Architecture Benchmarks (`v1.0.0`)
+## Verified Multi-Architecture Benchmarks (`v1.1.0`)
 
-All numbers below are verified directly on physical, full-TDP hardware across **12 physical rigs / 13 master summary profiles** using standardized **`sparkDash` (EN) + `sparkDash-KO` (KO)**, TTFT-separated `vx-prefill`, Best-of-3 excluding warmup (`--reps 4`), and strict lossless verification (`--no-relax`). Full per-rig benchmark tables: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+All numbers below are verified directly on physical, full-TDP hardware across **13 physical rigs / 14 master summary profiles** covering all **6 native architectures** using standardized **`sparkDash` (EN) + `sparkDash-KO` (KO)**, TTFT-separated `vx-prefill`, Best-of-3 excluding warmup (`--reps 4`; Best-of-2 where noted), and strict lossless verification (`--no-relax`). Full per-rig benchmark tables: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ### 1. Cross-Architecture Verified Highlights (Single-GPU & Multi-GPU)
 
 | Architecture & Hardware | Model & Quantization / Placement | Pure Prefill (`4K / 16K / 32K`, `tok/s`) | Lossless RAW `T=0.0` (`mean / max tok/s`) | Lossless Spec `T=0.0` (`mean / max tok/s`, `E[τ]`) | Multi-User Serve / Convergence |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Volta `sm_70`**<br>`1× / 2× V100` (`FITQ 2.0`) | **`Muse-Glimmer-1.5-30B`**<br>**`FITQ 2.0`** *(Full-VRAM & 64c EPYC AVX2 Offload)* | 1× 4K: **`626.2`** *(4.11×)*<br>2× TP2 4K: **`1,133.3`** *(3.82×)* | 1× `M=1`: **`51.80`** *(2.49×)*<br>2× TP2: **`74.39`** *(2.39×)* | — | 1× `C=2` **`55.90/75.60`** · `C=8` **`78.65`** · AVX2 offload **`9.60`** (`22.9×`), `0 B` spills |
 | **Volta `sm_70`**<br>`6× V100-SXM2-16GB` (`NV2 4+2`) | **`Hy4.1-flash` (`220B`)**<br>`VTQ 3.1 bpw` *(100% HBM2 + RAM Engram)* | **`1,741.8 / 1,585.3 / 1,488.6`**<br>*(8K: `1,656.2`)* | **`85.47 / 87.55`** | `DFly2.1`: **`130.46 / 180.91`**<br>*(`E[τ]` `3.51 / 5.77`)* | 6 cycles, `CUPTI dropped=0` |
 | **Volta `sm_70`**<br>`1× V100` (`16G SXM2` / `32G PCIe`) | **`Muse-Glimmer-1.5-30B`**<br>`VTQ T3.5` (16G) / `VTQ T4` (32G) | 32G: **`1,351.4 / 1,265.4 / 1,100.1`** | 16G: **`41.89 / 42.50`**<br>*(+65.4% vs C1 `25.33`)* | `DFlash2`: 16G **`192.72 / 322.72`**<br>32G **`180.38 / 339.94`** *(`E[τ]` `15.94`)* | 32G `C=16` agg **`420.29`** / pure **`544.76`** |
 | **Turing `sm_75`**<br>`1× / 2× Quadro RTX 6000 24GB` | **`Gemma-4-12B`** `VTQ` (1×) · **`NemoChonk-Nano-95B`** `VTQ 3.4 bpw` (2×) | 12B: **`1,623.4 / 1,250.7 / 940.6`**<br>95B: **`2,032.8 / 2,007.7 / 1,970.7`** | 12B: **`56.64 / 57.77`**<br>95B: **`127.39 / 137.63`** | 12B `DFlash2`: **`218.13 / 358.35`**<br>95B `MTP`: **`138.12 / 161.68`** | `TuringQ TQ4` `W4A4` **`190.3 T`** GEMM / **`156.5 T`** E2E (`cos >= 0.999978`, `0 B` spill) |
@@ -297,6 +304,7 @@ All numbers below are verified directly on physical, full-TDP hardware across **
 | **Ampere `sm_86`**<br>`1× RTX 3060 12GB` *(Win11 WDDM)* | **`Qwen4-35B`** `FITQ 2.2 bpw` · **`Muse-30B`** `FITQ 1.0` Hybrid | Q4: **`3,120.3 / 3,415.5 / 3,410.7`**<br>Muse: **`1,043.1 / 936.4 / 847.0`** | Q4: **`68.66 / 69.86`**<br>Muse: **`16.31 / 16.48`** | Q4 `DFlash2`: **`140.35 / 203.38`**<br>Muse `DFlash2`: **`75.69 / 125.91`** | Dual-NUMA AVX2 hybrid offload + WDDM safe |
 | **Ada `sm_89`**<br>`1× RTX 4090 24GB` (`450W`) | **`Qwen4-35B`** `FITQ 4.2 bpw` · **`Gemma-4-12B`** `NVFP4` · **`Muse-30B`** `Ada-NVFP4` | Q4: **`14,407.3 / 16,522.1 / 17,272.2`**<br>G12B: **`9,258.1 / 7,825.8 / 6,544.4`** | Q4: **`222.97 / 296.30`**<br>G12B: **`111.58 / 112.39`** | Q4: **`490.15 / 772.35`** · G12B: **`603.87 / 916.40`** · Muse: **`404.29 / 687.88`** | `C=16` Q4 **`2,894.87/3,178.73`** · G12B **`2,916.33/3,087.22`** |
 | **Ada `sm_89`**<br>`1× RTX 4060 Ti 16GB` (`165W`) | **`Qwen4-35B`** `FITQ 2.2 bpw` · **`Gemma-4-12B`** `NVFP4` · **`Muse-30B`** `Win16G` | Q4: **`4,786.2 / 5,263.2 / 5,294.9`**<br>G12B: **`2,615.7 / 2,192.8 / 1,802.8`** | Q4: **`96.92 / 134.98`**<br>G12B: **`37.26 / 37.43`** | Q4: **`221.31 / 322.25`** · G12B: **`218.97 / 312.34`** · Muse: **`150.38 / 238.36`** | G12B `C=16` **`987.41 / 1,054.13`** |
+| **Hopper `sm_90a`**<br>`1× H100 80GB SXM5` *(Cycle 5)* | **`Muse-30B`** `FITQ 2.0` / `NVFP4-SP` · **`Qwen4-35B`** `FITQ 3.4bpw` · **`NemoChonk-95B`** `MXFP4` | FITQ2: **`9,883.1 / 8,960.1 / 8,095.9`** *(5.80×)*<br>Q4: **`21,598.8 / 19,169.8 / 18,093.4`** · 95B: **`9,933.2`** *(5.03×)* | FITQ2: **`125.71`** · NVFP4: **`84.76`** *(3.85×)*<br>Q4: **`229.50`** · 95B: **`200.64`** | Q4 `DFlash2-B16`: EN **`671.62`** (`E[τ]=9.07`) / KO **`630.33`** (`8.47`) / EN `T=0.7` Code **`640.66`** | `C=16` FITQ2 **`677.23/764.40`** · NVFP4 **`789.15/870.93`**, `CUPTI dropped=0`, `STL=0` |
 | **Blackwell `sm_120a`**<br>`1× RTX 5090 32GB` (`600W`) | **`Qwen4-35B`** `FITQ 4.5 bpw` · **`Gemma-4-31B`** `NVFP4` · **`Llama-3.3-70B`** `Win32G` | Q4: **`20,603.3 / 23,962.8 / 25,670.0`**<br>Muse: **`11,879.7 / 10,921.7 / 10,047.4`** | Q4: **`282.96 / 369.35`**<br>G31B: **`76.23 / 76.79`** · 70B: **`47.01`** | Q4 `DFlash2/DMTP`: **`552.28/866.72`** & **`590.16/818.73`** · G31B: **`496.00 / 870.27`** | `C=16` Q4 **`3,449.58/3,984.34`** · G31B **`3,849.86/4,133.64`** |
 | **Blackwell `sm_120a`**<br>`1× RTX 5060 Ti 16GB` (`180W`) | **`Qwen4-35B`** `FITQ 2.2 bpw` · **`Gemma-4-12B`** `NVFP4` · **`Muse-30B`** `Win16G` | Q4: **`5,890.7 / 6,542.6 / 6,606.4`**<br>G12B: **`4,967.3 / 3,746.6 / 2,527.3`** | Q4: **`128.58 / 175.95`**<br>G12B: **`56.18 / 56.56`** | Q4: **`253.45 / 372.90`** · G12B: **`302.08 / 441.16`** · Muse: **`204.66 / 320.96`** | `C=16` G12B **`2,217.32/2,347.56`** · Q4 **`1,482.06/1,649.53`** |
 | **Blackwell `sm_120a`**<br>`2× RTX 5090 64GB` *(PCIe 5.0 x8)* | **`NemoChonk-Flash-422B`**<br>`MXFP4 184.2 GiB + MTP-MXFP4` *(swap=0)* | **`1,427.9 / 2,626.1 / 3,010.0`**<br>*(4K ctx4k: `1,487.8`, 2.50× vs C1)* | C4B-LRU: **`30.52`** Struct / **`29.25`** Code | `MTP`: **`36.46`** Struct (`8.10×`) / **`34.24`** Code (`7.54×`) / **`30.87`** JSON-Guided | `C=16` RAW **`76.11 / 96.39`**, `CUPTI dropped=0` |
@@ -307,19 +315,20 @@ All numbers below are verified directly on physical, full-TDP hardware across **
 
 | Verification Gate | Verified Result |
 | :--- | :--- |
-| **Linux 6-Arch CUDA 12.9 (`70;75;80;86;89;120a`, GCC 13.3, `-DVX_WERROR=ON`)** | **247/247 targets**, 0 errors, 0 warnings, **30/30 CTest**, `119,938` kernels (`0` >64 KiB static SMEM) |
+| **Linux 7-Arch CUDA & H100 `sm_90a` Gate (`v1.1.0`, GCC 13.3 + CUDA 12.9, `-DVX_WERROR=ON`)** | **37/37 CTest** (H100 `47.02 s`), `vx dense kcheck` **`0 failure(s)`**, `vx gpu-kcheck --synthetic` Hopper **`0 failure(s)`**, `CUPTI dropped=0`, WGMMA `STL=0`, FITQ 2.0 `0 B` spills (`296` Dense + `119` MoE kernels on `sm_70`/`sm_86`), `12/12` fork export selftest PASS |
+| **Linux 6-Arch CUDA 12.9 Baseline (`v1.0.0`, `70;75;80;86;89;120a`)** | **247/247 targets**, 0 errors, 0 warnings, **30/30 CTest**, `119,938` kernels (`0` >64 KiB static SMEM) |
 | **Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9 (`sm_86`)** | **236/236 targets**, 0 errors, 0 warnings, **30/30 CTest** |
-| **Live GPU Kernel Self-Checks** | **0 failures** on Tesla V100 (`sm_70`) & RTX 3060 (`sm_86` WDDM) (`vx gpu-kcheck --synthetic` & `vx dense kcheck`) |
+| **Live GPU Kernel Self-Checks** | **0 failures** on Tesla V100 (`sm_70`), RTX 3060 (`sm_86` WDDM) & H100 SXM5 (`sm_90a`) (`vx gpu-kcheck --synthetic` & `vx dense kcheck`) |
 | **3-Lane Real-World E2E QA (`0 failed`)** | **178/178 passed**: Lane A Mock Linux+Windows (`39/39`), Lane B Live V100 (`48/48` Gemma 4 31B+Vision+DFlash2 & `44/44` Qwen4-35B+DFlash2), Lane C Live Windows 11 RTX 3060 WDDM (`47/47` Muse 30B+DFlash2) |
-| **Codex PR Review Gate v2.1 (`gpt-6.3-astra`)** | 3 bounded rounds (`max`/`high`, `-s read-only`) + final 5 P1 closures & line-by-line Self-Audit → **`P0=0 / P1=0`** |
-| **License & Attribution Hygiene** | **MIT License** ([LICENSE](LICENSE)) + [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) + banned-license scan **0 hits** |
+| **Codex PR Review Gate v2.1 (`gpt-6.3-astra`)** | Bounded rounds (`max`/`high`, `-s read-only`) across every milestone & final release diff → **`P0=0 / P1=0`** |
+| **License & Attribution Hygiene** | **MIT License** ([LICENSE](LICENSE)) + [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`Morrowmake/fitq`, `sparkDash`, `VTQ`, `stb`, Hopper) + banned-license scan **0 hits** |
 
 ---
 
 ## Pre-Quantized Companion Model Hub
 
 <!-- XCEED_HF_MODELS_START -->
-Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face under [**`karwin7664`**](https://huggingface.co/karwin7664) — **147** checkpoints total (**147** live · **0** uploading; full 4-language catalog: **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)**):
+Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face under [**`karwin7664`**](https://huggingface.co/karwin7664) — **160** checkpoints total (**160** live · **0** uploading; full 4-language catalog: **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)**):
 
 | Model Family | Checkpoints | Formats | Flagship Checkpoints (Standard & Uncensored) |
 | :--- | :--- | :--- | :--- |
@@ -328,12 +337,12 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 | [**DeepSeek-V4.1-Flash-1214**](docs/MODELS.md#3-deepseek-v41-flash-1214) | **8** (`8` live) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` | **Shared / Engram**: [VX-Shared](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Shared) · [Engram-FITQ 4.0bpw](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-Engram-FITQ-4.0bpw)<br>**Standard**: [FITQ 2.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-2.0bpw-tp4) · [FITQ 3.0bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.0bpw-tp4) · [FITQ 3.5bpw-tp4](https://huggingface.co/karwin7664/DeepSeek-V4.1-Flash-1214-FITQ-3.5bpw-tp4) · **Uncensored**: **[VX-VTQ-T3](https://huggingface.co/karwin7664/VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3)** |
 | [**NemoChonk-Nano-95B**](docs/MODELS.md#4-nemochonk-nano-95b) | **18** (`18` live) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` | **Standard**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-3.0bpw) · [FITQ 4.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-VTQ-4.2bpw)<br>**Uncensored**: [FITQ 3.0bpw](https://huggingface.co/karwin7664/NemoChonk-Nano-95B-A7B-Uncensored-FITQ-3.0bpw) · [BX-MXFP4](https://huggingface.co/karwin7664/BX-NemoChonk-Nano-95B-Uncensored-MXFP4) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-3.4bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-NemoChonk-Nano-95B-Uncensored-VTQ-4.2bpw) |
 | [**Qwen3.8-Flash-Next (125.7B / VX-P6)**](docs/MODELS.md#5-qwen38-flash-next-1257b--vx-p6) | **29** (`29` live) | `VTQ`, `FITQ`, `NL3/NL4`, `Q8_0`, `GGML`, `Drafters` | **Standard**: [FITQ 3.25bpw-tp2](https://huggingface.co/karwin7664/Qwen3.8-Flash-Next-FITQ-3.25bpw-tp2) · [NL3-CNY256](https://huggingface.co/karwin7664/VX-P6-NL3-CNY256) · **Drafters**: [DFlash2-gen3](https://huggingface.co/karwin7664/vx-p6-ko-dflash2-gen3) · [DMTP-B16](https://huggingface.co/karwin7664/vx-p6-ko-dmtp-b16)<br>**Uncensored**: [FITQ 3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-3.4bpw) · [FITQ 4.2bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-FITQ-4.2bpw) · [VTQ 3.4bpw](https://huggingface.co/karwin7664/VX-P6-Uncensored-VTQ-3.4bpw) · [Q8_0](https://huggingface.co/karwin7664/VX-P6-Uncensored-Q8_0) |
-| [**Qwen4-35B-A3B**](docs/MODELS.md#6-qwen4-35b-a3b) | **25** (`25` live) | `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` | **Standard**: [FITQ-128 2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) · [FITQ-128 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) · [FITQ-128 4.5bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw) · **Drafters**: [DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) · [DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16)<br>**Uncensored**: [FITQ 4.5bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ-4.5bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw) |
+| [**Qwen4-35B-A3B**](docs/MODELS.md#6-qwen4-35b-a3b) | **30** (`30` live) | `FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` | **Standard**: [FITQ-128 2.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw) · [FITQ-128 3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw) · [FITQ-128 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw) · **Drafters**: [DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) · [DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16)<br>**Uncensored**: [FITQ2 2.75bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ2-2.75bpw) · [FITQ2 3.75bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ2-3.75bpw) · [FITQ2 4.5bpw](https://huggingface.co/karwin7664/Qwen4-35B-A3B-Uncensored-FITQ2-4.5bpw) · [VTQ 4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw) |
 | [**Gemma-4-26B-A4B (MoE)**](docs/MODELS.md#7-gemma-4-26b-a4b-moe) | **5** (`5` live) | `FITQ 1.0` | **Standard**: [FITQ 3.25bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-FITQ-3.25bpw) · [FITQ 4.5bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-it-FITQ-4.5bpw)<br>**Uncensored**: [FITQ 3.25bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-3.25bpw) · [FITQ 4.5bpw](https://huggingface.co/karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw) · [Heretic FITQ 4.5bpw](https://huggingface.co/karwin7664/gemma-4-26b-a4b-it-heretic-FITQ-4.5bpw) |
-| [**Universal Dense & VLM**](docs/MODELS.md#8-universal-dense--vlm) | **48** (`48` live) | `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` | **Standard**: [Muse-30B NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4) · [Muse-30B FITQ](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ-4.5bpw) · [Muse-30B VTQ](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) · [Gemma-4-31B NVFP4+VTQ](https://huggingface.co/karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ) · [Gemma-4-12B NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-NVFP4) · [Llama-3.3-70B](https://huggingface.co/karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ) · [Qwen3-32B](https://huggingface.co/karwin7664/AX-Qwen3-32B-FITQ)<br>**Uncensored**: [Muse-30B Unc NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4) · [Muse-30B Unc FITQ](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw) · [Gemma-4-31B Unc VTQ](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) · [Gemma-4-12B Unc NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4) · [Llama-3.3-70B Unc](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) · [Qwen3-32B Unc](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) · [G4-MeroMero-v2-31B](https://huggingface.co/karwin7664/G4-MeroMero-v2-31B-FITQ-3.25bpw) |
+| [**Universal Dense & VLM**](docs/MODELS.md#8-universal-dense--vlm) | **56** (`56` live) | `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` | **Standard**: [Muse-30B FITQ2 16G-32k](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ2-16G-32k) · [Muse-30B FITQ2 4.5bpw](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-FITQ2-4.5bpw) · [Muse-30B NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4) · [Muse-30B VTQ](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw) · [Gemma-4-31B NVFP4+VTQ](https://huggingface.co/karwin7664/BX-Gemma-4-31B-it-NVFP4-VTQ) · [Gemma-4-12B NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-NVFP4) · [Llama-3.3-70B](https://huggingface.co/karwin7664/BX-Llama-3.3-70B-Instruct-NVFP4-VTQ) · [Qwen3-32B](https://huggingface.co/karwin7664/AX-Qwen3-32B-FITQ)<br>**Uncensored**: [Muse-30B Unc FITQ2 12G](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ2-12G-Full) · [Muse-30B Unc FITQ2 16G-32k](https://huggingface.co/karwin7664/Muse-Glimmer-1.5-30B-Uncensored-FITQ2-16G-32k) · [Muse-30B Unc NVFP4](https://huggingface.co/karwin7664/AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4) · [Gemma-4-31B Unc VTQ](https://huggingface.co/karwin7664/VX-Gemma-4-31B-it-Uncensored-VTQ) · [Gemma-4-12B Unc NVFP4](https://huggingface.co/karwin7664/BX-Gemma-4-12B-it-Uncensored-NVFP4) · [Llama-3.3-70B Unc](https://huggingface.co/karwin7664/VX-Llama-3.3-70B-Instruct-Uncensored-VTQ) · [Qwen3-32B Unc](https://huggingface.co/karwin7664/VX-Qwen3-32B-Uncensored-VTQ) · [G4-MeroMero-v2-31B](https://huggingface.co/karwin7664/G4-MeroMero-v2-31B-FITQ-3.25bpw) |
 
-- **Full 147-Checkpoint Catalog**: **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** · Pull VRAM-matched presets via `vx pull --list`.
-- **Bidirectional Sync**: Keep GitHub catalogs and Hugging Face model cards synchronized with `python scripts/sync_hf_catalog.py --fetch-live --sync-github`.
+- **Full 160-Checkpoint Catalog**: **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** · Pull VRAM-matched presets via `vx pull --list`.
+- **Bidirectional Sync**: Keep GitHub catalogs and Hugging Face model cards synchronized with `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`.
 <!-- XCEED_HF_MODELS_END -->
 
 ---
@@ -342,12 +351,13 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 
 | Document | Contents |
 | :--- | :--- |
-| **[docs/RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` patch release notes: single all-in-one 7-arch Linux CUDA tarball (`499.99 MiB`), Windows 4-pack zips, community GGUF fast-GEMVs, agentic server hardening & 5 merged community PRs |
-| **[docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | Full `v1.0.0` GA release notes, convergence summary, `FITQ 2.0` (`v1.1`) roadmap, and 10-fork version bump map |
-| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | Complete 12-rig (13 master summary profiles) verified multi-architecture benchmark tables & comparisons |
-| **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | Two-axis `CX_ARCH_PACKS × CX_MODEL_SCOPE` system, all 10 fork profiles, and deterministic SSOT export |
+| **[docs/RELEASE_NOTES_v1.1.0.md](docs/RELEASE_NOTES_v1.1.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.0.ja.md)** | `v1.1.0` minor release notes: native `FITQ 2.0`, Hopper `sm_90a` + 12-fork ecosystem (`HopperXceed` / `HopperXceed-Dense`), H100 Cycle 5 roofline, 40-GPU Silicon Atlas Waves 1–4, Phase 1 Roofline, 7 RTX 3090 fixes & 3 community PRs (`#16`, `#17`, `VoltaXceed#76`) |
+| **[docs/RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.1.ja.md)** | `v1.0.1` patch release notes: single all-in-one 7-arch Linux CUDA tarball (`499.99 MiB`), Windows 4-pack zips, community GGUF fast-GEMVs, agentic server hardening & 7 merged community PRs |
+| **[docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.0.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)** | Full `v1.0.0` GA release notes, convergence summary, and 10-fork version bump map |
+| **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** · **[한국어](docs/BENCHMARKS.ko.md)** · **[简体中文](docs/BENCHMARKS.zh-CN.md)** · **[日本語](docs/BENCHMARKS.ja.md)** | Complete 13-rig (14 master summary profiles) verified 6-architecture physical benchmark tables |
+| **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** · **[한국어](docs/ARCH_FORK_GUIDE.ko.md)** · **[简体中文](docs/ARCH_FORK_GUIDE.zh-CN.md)** · **[日本語](docs/ARCH_FORK_GUIDE.ja.md)** | Two-axis `CX_ARCH_PACKS × CX_MODEL_SCOPE` system, all 12 fork profiles, and deterministic SSOT export |
 | **[docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)** · **[한국어](docs/QUALITY_GUIDE.ko.md)** · **[简体中文](docs/QUALITY_GUIDE.zh-CN.md)** · **[日本語](docs/QUALITY_GUIDE.ja.md)** | Foreign-script leak prevention, `--lang-guard`, `--ko-en-penalty`, and recommended sampling recipes |
-| **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** | Complete 4-language catalog of all 147 `karwin7664/*` Hugging Face checkpoints (147 live + 0 uploading) & engine compatibility |
+| **[docs/MODELS.md](docs/MODELS.md)** · **[한국어](docs/MODELS.ko.md)** · **[简体中文](docs/MODELS.zh-CN.md)** · **[日本語](docs/MODELS.ja.md)** | Complete 4-language catalog of all 160 `karwin7664/*` Hugging Face checkpoints (160 live + 0 uploading) & engine compatibility |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** · **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | Execution pipeline, 3-tier memory, precision modes, CLI flags, and `VX_*` environment variables |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** | Full changelog (EN/KO/ZH-CN/JA), contributor verification gates, and security policy |
 | **[Interactive Setup Hub](https://wjsghk7664.github.io/CUDAXceed/)** *(Web)* | 10-second GPU setup generator, quick fit check, verified multi-architecture benchmarks & single all-in-one 7-arch Linux (`< 500 MiB`) / Windows download guide |

@@ -305,7 +305,7 @@ axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
     }
   }
   if (b.model_path.empty()) {
-    vx::fail("No runnable .gguf or .fitq model found at '{}'", model_arg);
+    vx::fail("No runnable .gguf, .fitq, or FITQ 2.0 model found at '{}'", model_arg);
   }
 
   model_arg = vx::platform::path_to_utf8(b.model_path);
@@ -333,7 +333,9 @@ axd::cli::DiscoveredBundle resolve_cli_model_input(std::string& model_arg,
               b.model_id.c_str(),
               vx::platform::path_to_utf8(b.model_path.filename()).c_str(),
               sz_str.c_str(),
-              b.is_fitq ? ", FITQ" : (b.shard_count > 1 ? (", " + std::to_string(b.shard_count) + " shards").c_str() : ""),
+              b.is_fitq2 ? ", FITQ 2.0"
+                         : (b.is_fitq ? ", FITQ"
+                                      : (b.shard_count > 1 ? (", " + std::to_string(b.shard_count) + " shards").c_str() : "")),
               d_note.c_str(), v_note.c_str());
   return b;
 }
@@ -840,6 +842,7 @@ struct DenseServeParsedArgs {
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
+  bool vram_margin_explicit = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
   std::vector<std::string> lora_specs;
@@ -1207,6 +1210,7 @@ DenseServeParsedArgs parse_dense_serve_cli_args(int argc,
     else if (a == "--dma-ratio") out.dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       out.vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+      out.vram_margin_explicit = true;
     }
     else if (parse_dense_bool_arg(a, "--kv-q8", bval)) {
       if (bval) { explicit_kv_norm = "i8"; explicit_kv_raw = "kv-q8"; kv_from_cli = true; }
@@ -1628,6 +1632,7 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--dma-ratio") popts.dma_share_override = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       popts.wddm_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+      popts.vram_margin_explicit = true;
     }
     else if (!a.empty() && a[0] != '-' && !cli_positional_model_seen) { model_path = std::string(a); cli_positional_model_seen = true; }
     else {
@@ -1659,12 +1664,12 @@ int cmd_plan(int argc, char** argv) {
   if (!model_path.empty()) {
     auto mfs = vx::platform::utf8_path(model_path);
     std::error_code ec;
-    if (std::filesystem::is_directory(mfs, ec)) {
+    if (std::filesystem::is_directory(mfs, ec) && !axd::fitq::is_fitq2_path(mfs)) {
       const auto b = axd::cli::discover_local_bundle(mfs);
-      if (b.model_path.empty()) vx::fail("vx dense plan: no runnable .gguf or .fitq found in '{}'", model_path);
+      if (b.model_path.empty()) vx::fail("vx dense plan: no runnable .gguf, .fitq, or FITQ 2.0 model found in '{}'", model_path);
       mfs = b.model_path;
     }
-    if (vx::fitq::FitqFile::is_fitq_path(mfs)) {
+    if (axd::fitq::is_any_fitq_path(mfs)) {
       mspec = axd::fitq::bind_dense_fitq(mfs).spec;
     } else {
       auto mf = vx::gguf::ModelFiles::open(mfs);
@@ -2394,6 +2399,45 @@ void cooldown_gpu(const std::string& pci_bus_id, int device, int target_temp_c, 
               tag, device, pci_bus_id.empty() ? "idx" : pci_bus_id.c_str(), temp, target_temp_c, waited);
 }
 
+uint64_t estimate_vision_mmproj_size_bytes(const std::string& mmproj_path) {
+  if (mmproj_path.empty()) return 0;
+  const auto p = vx::platform::utf8_path(mmproj_path);
+  if (axd::fitq::is_fitq2_vision_path(p)) {
+    try {
+      const auto fm = vx::fitq2::Fitq2Model::open(p);
+      uint64_t bytes = 0;
+      for (const auto& t : fm.records()) {
+        if (t.name.find("vision_tower") != std::string::npos ||
+            t.name.find("vision_adapter") != std::string::npos ||
+            t.name.find("vision_projection") != std::string::npos ||
+            t.name.find("embed_vision") != std::string::npos) {
+          for (const auto& [pk, pv] : t.parts) {
+            (void)pk;
+            bytes += pv.nbytes;
+          }
+        }
+      }
+      return bytes > 0 ? bytes : (256ull << 20);
+    } catch (...) {
+      return 256ull << 20;
+    }
+  }
+  std::error_code ec;
+  const auto sz = std::filesystem::file_size(p, ec);
+  return (!ec && sz > 0) ? static_cast<uint64_t>(sz) : 0ull;
+}
+
+std::unique_ptr<axd::vision::VisionEncoder> open_vision_encoder_any(
+    const std::string& mmproj_path,
+    const axd::vision::VisionEncoderConfig& vcfg) {
+  const auto p = vx::platform::utf8_path(mmproj_path);
+  if (axd::fitq::is_fitq2_vision_path(p)) {
+    return std::make_unique<axd::vision::VisionEncoder>(p, vcfg);
+  }
+  auto vmf = vx::gguf::ModelFiles::open(p);
+  return std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
+}
+
 int cmd_vision_check(int argc, char** argv) {
   std::string mmproj_path;
   std::string image_path;
@@ -2422,12 +2466,12 @@ int cmd_vision_check(int argc, char** argv) {
   if (image_path.empty()) vx::fail("axd vision-check: --image <path> is required");
 
   const auto tl0 = std::chrono::steady_clock::now();
-  auto vmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(mmproj_path));
   axd::vision::VisionEncoderConfig vcfg;
   vcfg.device = device;
   vcfg.offload_mode = vmode;
   vcfg.explicit_vram_layers = explicit_vram_layers;
-  axd::vision::VisionEncoder venc(vmf, vcfg);
+  auto venc_ptr = open_vision_encoder_any(mmproj_path, vcfg);
+  auto& venc = *venc_ptr;
   const auto tl1 = std::chrono::steady_clock::now();
   std::printf("%s (loaded in %.2f s)\n", venc.format_summary().c_str(),
               std::chrono::duration<double>(tl1 - tl0).count());
@@ -2467,8 +2511,9 @@ int cmd_vision_check(int argc, char** argv) {
 
 struct PreparedCliDrafter {
   bool requested = false;       // drafter_arg is a path (not empty / "suffix" / "none")
-  bool is_dflash = false;       // true for both GGUF DFlash and HF SafeTensors DFlash
+  bool is_dflash = false;       // true for GGUF, HF SafeTensors, or FITQ 2.0 DFlash
   bool is_safetensors = false;  // true when loaded from HF SafeTensors dir/file
+  bool is_fitq2 = false;        // true when loaded from FITQ 2.0 drafter dir
   std::filesystem::path safetensors_path;
   std::unique_ptr<vx::gguf::ModelFiles> draft_mf;
   std::unique_ptr<axd::ref::RawDenseWeights> draft_rw;  // non-DFlash companion AR drafter (when enabled)
@@ -2476,13 +2521,15 @@ struct PreparedCliDrafter {
   uint64_t svd_head_vram_extra = 0;
   std::string resolved_svd_head;
 
-  bool has_dflash_source() const { return is_dflash && (is_safetensors || draft_mf != nullptr); }
+  bool has_dflash_source() const { return is_dflash && (is_safetensors || is_fitq2 || draft_mf != nullptr); }
 
   uint64_t estimate_vram(int ctx, int slots) const {
     if (!has_dflash_source()) return vram_reserve;
-    const uint64_t base = is_safetensors
-                              ? axd::spec::estimate_dflash_safetensors_vram_bytes(safetensors_path, ctx, slots)
-                              : axd::spec::estimate_dflash_vram_bytes(*draft_mf, ctx, slots);
+    const uint64_t base = is_fitq2
+                              ? axd::spec::estimate_dflash_fitq2_vram_bytes(safetensors_path, ctx, slots)
+                              : (is_safetensors
+                                     ? axd::spec::estimate_dflash_safetensors_vram_bytes(safetensors_path, ctx, slots)
+                                     : axd::spec::estimate_dflash_vram_bytes(*draft_mf, ctx, slots));
     return base + svd_head_vram_extra;
   }
 
@@ -2490,6 +2537,7 @@ struct PreparedCliDrafter {
     draft_mf.reset();
     safetensors_path.clear();
     is_safetensors = false;
+    is_fitq2 = false;
   }
 };
 
@@ -2516,6 +2564,15 @@ PreparedCliDrafter prepare_cli_drafter(const std::string& drafter_arg,
   out.requested = true;
 
   const std::filesystem::path dpath = vx::platform::utf8_path(drafter_arg);
+  if (axd::spec::is_dflash_fitq2_dir(dpath)) {
+    out.is_dflash = true;
+    out.is_fitq2 = true;
+    out.safetensors_path = dpath;
+    out.resolved_svd_head =
+        resolve_draft_svd_head_path(draft_svd_head_arg, model_path, is_fitq1_model, &out.svd_head_vram_extra);
+    out.vram_reserve = out.estimate_vram(max_ctx, max_slots);
+    return out;
+  }
   if (axd::spec::is_dflash_safetensors_dir(dpath)) {
     out.is_dflash = true;
     out.is_safetensors = true;
@@ -2578,7 +2635,7 @@ std::unique_ptr<axd::spec::DFlashDrafter> init_dflash_drafter_or_fallback(
   }
   const auto td0 = std::chrono::steady_clock::now();
   std::unique_ptr<axd::spec::DFlashDrafter> dflash_eng;
-  if (draft.is_safetensors) {
+  if (draft.is_safetensors || draft.is_fitq2) {
     dflash_eng = std::make_unique<axd::spec::DFlashDrafter>(
         draft.safetensors_path, target_eng, device, max_ctx, max_slots, draft.resolved_svd_head);
   } else {
@@ -2663,6 +2720,7 @@ int cmd_run(int argc, char** argv) {
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
+  bool vram_margin_explicit = false;
   float relax_r = 0.0f;        // Default 100% strict lossless
   float relax_r_prose = 0.0f;  // Default 100% strict lossless
   bool no_relax = false;
@@ -2819,6 +2877,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--dma-ratio") dma_ratio = axd::cli::parse_strict_double_flag(next(), "--dma-ratio");
     else if (a == "--wddm-margin-mib" || a == "--vram-margin-mb") {
       vram_margin_bytes = static_cast<uint64_t>(std::stoull(std::string(next()))) * 1024ull * 1024ull;
+      vram_margin_explicit = true;
     }
     else if (parse_dense_bool_arg(a, "--kv-q8", bval)) { if (bval) { kv_q8 = true; kv_fp4 = false; } }
     else if (parse_dense_bool_arg(a, "--kv-f16", bval)) { if (bval) { kv_q8 = false; kv_fp4 = false; } }
@@ -2903,7 +2962,7 @@ int cmd_run(int argc, char** argv) {
   }
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
-  const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
+  const bool is_fitq1_model = axd::fitq::is_any_fitq_path(model_fs_path);
 
   std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
   std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
@@ -2914,7 +2973,7 @@ int cmd_run(int argc, char** argv) {
     fitq1_weights = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(model_fs_path));
     model_spec = fitq1_weights->spec;
     if (fitq1_weights->tokenizer_json_path.empty()) {
-      vx::fail("axd run: missing companion tokenizer.json for FITQ 1.0 model '{}'", model_path);
+      vx::fail("axd run: missing companion tokenizer.json for FITQ model '{}'", model_path);
     }
     vocab_cfg = axd::tok::load_vocab_from_hf_tokenizer_json(
         fitq1_weights->tokenizer_json_path, fitq1_weights->bos_id, fitq1_weights->eos_id, fitq1_weights->pad_id);
@@ -2945,9 +3004,8 @@ int cmd_run(int argc, char** argv) {
 
   uint64_t vision_vram_reserve = 0;
   if (!mmproj_path.empty() && vision_mode == axd::vision::VisionOffloadMode::Vram) {
-    std::error_code ec;
-    const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+    const uint64_t mm_sz = estimate_vision_mmproj_size_bytes(mmproj_path);
+    if (mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
   }
 
   auto engram_adapter = load_cli_engram_adapter(engram_adapter_path, model_spec);
@@ -2976,6 +3034,7 @@ int cmd_run(int argc, char** argv) {
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
+  popts.vram_margin_explicit = vram_margin_explicit;
   popts.cpu_geglu_skip_ratio = geglu_skip;
   popts.dma_share_override = dma_ratio;
   popts.enforce_host_ram_preflight = true;
@@ -3030,9 +3089,8 @@ int cmd_run(int argc, char** argv) {
   ecfg.engram_adapter = engram_adapter;
   ecfg.reserved_vram_after_engine = draft.vram_reserve + vision_vram_reserve;
   if (!mmproj_path.empty() && vision_mode != axd::vision::VisionOffloadMode::Stream && vision_vram_reserve == 0) {
-    std::error_code ec;
-    const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
-    if (!ec && mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
+    const uint64_t mm_sz = estimate_vision_mmproj_size_bytes(mmproj_path);
+    if (mm_sz > 0) ecfg.reserved_vram_after_engine += std::min<uint64_t>(mm_sz + (128ull << 20), 512ull << 20);
   }
   if (exact_fp32) ecfg.exact_fp32_fitq = true;
   if (const char* ef = getenv_axd_vxd("AXD_EXACT_FP32", "VXD_EXACT_FP32"); ef && std::atoi(ef) != 0) {
@@ -3102,7 +3160,6 @@ int cmd_run(int argc, char** argv) {
   std::unique_ptr<axd::vision::VisionEncoder> vision_eng;
   if (!mmproj_path.empty()) {
     const auto tv0 = std::chrono::steady_clock::now();
-    auto vmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(mmproj_path));
     axd::vision::VisionEncoderConfig vcfg;
     vcfg.device = device;
     vcfg.offload_mode = vision_mode;
@@ -3110,7 +3167,7 @@ int cmd_run(int argc, char** argv) {
     vcfg.max_soft_tokens = vision_tokens;
     vcfg.max_soft_tokens_cap = target_eng.stats().max_batch;
     vcfg.vram_margin_bytes = vram_margin_bytes;
-    vision_eng = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
+    vision_eng = open_vision_encoder_any(mmproj_path, vcfg);
     if (vision_eng->spec().text_hidden_size != target_eng.spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
                vision_eng->spec().text_hidden_size, target_eng.spec().n_embd);
@@ -3490,6 +3547,7 @@ struct DenseServeLoadParams {
   double geglu_skip = 0.0;
   double dma_ratio = -1.0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
+  bool vram_margin_explicit = false;
   bool kv_q8 = true;
   bool kv_fp4 = false;
   std::vector<std::string> lora_specs;
@@ -3512,7 +3570,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     const DenseServeLoadParams& lp) {
   auto rt = std::make_unique<axd::server::LoadedModelRuntime>();
   const auto model_fs_path = vx::platform::utf8_path(model_path);
-  const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
+  const bool is_fitq1_model = axd::fitq::is_any_fitq_path(model_fs_path);
 
   std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
   std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
@@ -3523,7 +3581,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     fitq1_weights = std::make_unique<axd::fitq::Fitq1DenseWeights>(axd::fitq::bind_dense_fitq(model_fs_path));
     model_spec = fitq1_weights->spec;
     if (fitq1_weights->tokenizer_json_path.empty()) {
-      vx::fail("vx dense serve: missing companion tokenizer.json for FITQ 1.0 model '{}'", model_path);
+      vx::fail("vx dense serve: missing companion tokenizer.json for FITQ model '{}'", model_path);
     }
     vocab_cfg = axd::tok::load_vocab_from_hf_tokenizer_json(
         fitq1_weights->tokenizer_json_path, fitq1_weights->bos_id, fitq1_weights->eos_id, fitq1_weights->pad_id);
@@ -3549,15 +3607,14 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
 
   uint64_t vision_vram_reserve = 0;
   if (!mmproj_path.empty()) {
-    std::error_code ec;
-    const auto mm_sz = std::filesystem::file_size(vx::platform::utf8_path(mmproj_path), ec);
+    const uint64_t mm_sz = estimate_vision_mmproj_size_bytes(mmproj_path);
     if (lp.vision_mode == axd::vision::VisionOffloadMode::Vram) {
-      if (!ec && mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
+      if (mm_sz > 0) vision_vram_reserve = mm_sz + (256ull * 1024 * 1024);
     } else if (lp.vision_mode != axd::vision::VisionOffloadMode::Stream) {
       vision_vram_reserve = (model_spec.family == axd::model::Family::MuseGlimmer)
                                 ? (384ull * 1024 * 1024)
                                 : (320ull * 1024 * 1024);
-      if (!ec && mm_sz > 0) {
+      if (mm_sz > 0) {
         vision_vram_reserve = std::min<uint64_t>(std::max<uint64_t>(vision_vram_reserve, mm_sz + (128ull << 20)), 512ull << 20);
       }
     }
@@ -3594,6 +3651,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
   popts.lora_vram_bytes += engram_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = lp.vram_margin_bytes;
+  popts.vram_margin_explicit = lp.vram_margin_explicit;
   popts.cpu_geglu_skip_ratio = lp.geglu_skip;
   popts.dma_share_override = lp.dma_ratio;
   popts.enforce_host_ram_preflight = true;
@@ -3699,7 +3757,6 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
 
   if (!mmproj_path.empty()) {
     const auto tv0 = std::chrono::steady_clock::now();
-    auto vmf = vx::gguf::ModelFiles::open(vx::platform::utf8_path(mmproj_path));
     axd::vision::VisionEncoderConfig vcfg;
     vcfg.device = lp.device;
     if (const char* vd = getenv_axd_vxd("AXD_VISION_DEVICE", "VXD_VISION_DEVICE"); vd && vd[0]) {
@@ -3713,7 +3770,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
     vcfg.max_soft_tokens = lp.vision_tokens;
     vcfg.max_soft_tokens_cap = rt->target->stats().max_batch;
     vcfg.vram_margin_bytes = lp.vram_margin_bytes;
-    rt->vision_encoder = std::make_unique<axd::vision::VisionEncoder>(vmf, vcfg);
+    rt->vision_encoder = open_vision_encoder_any(mmproj_path, vcfg);
     if (rt->vision_encoder->spec().text_hidden_size != rt->target->spec().n_embd) {
       vx::fail("vision mmproj text_hidden_size ({}) != target n_embd ({})",
                rt->vision_encoder->spec().text_hidden_size, rt->target->spec().n_embd);
@@ -3829,6 +3886,7 @@ int cmd_serve(int argc, char** argv) {
   lp.geglu_skip = parsed.geglu_skip;
   lp.dma_ratio = parsed.dma_ratio;
   lp.vram_margin_bytes = parsed.vram_margin_bytes;
+  lp.vram_margin_explicit = parsed.vram_margin_explicit;
   lp.kv_q8 = parsed.kv_q8;
   lp.kv_fp4 = parsed.kv_fp4;
   lp.lora_specs = std::move(parsed.lora_specs);
@@ -4390,7 +4448,7 @@ int cmd_chat(int argc, char** argv) {
   const auto hw = axd::plan::envelope_from_probe(pr, device);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
-  const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
+  const bool is_fitq1_model = axd::fitq::is_any_fitq_path(model_fs_path);
   std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
   std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
   std::unique_ptr<axd::fitq::Fitq1DenseWeights> fitq1_weights;
@@ -4896,7 +4954,7 @@ int cmd_bench_serve(int argc, char** argv) {
   const auto hw = axd::plan::envelope_from_probe(pr, device);
 
   const auto model_fs_path = vx::platform::utf8_path(model_path);
-  const bool is_fitq1_model = vx::fitq::FitqFile::is_fitq_path(model_fs_path);
+  const bool is_fitq1_model = axd::fitq::is_any_fitq_path(model_fs_path);
   std::unique_ptr<vx::gguf::ModelFiles> mf_holder;
   std::unique_ptr<axd::model::BoundDenseModel> gguf_bound;
   std::unique_ptr<axd::fitq::Fitq1DenseWeights> fitq1_weights;
@@ -5227,9 +5285,18 @@ bool is_dense_gguf(const vx::gguf::ModelFiles& mf) {
 bool is_dense_model_path(const std::filesystem::path& path) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) return false;
+  if (axd::fitq::is_fitq2_path(path)) {
+    if (axd::fitq::is_fitq2_drafter_path(path)) return false;
+    try {
+      const auto fw = axd::fitq::bind_dense_fitq2(path);
+      return fw.spec.n_layer > 0;
+    } catch (...) {
+      return false;
+    }
+  }
   if (std::filesystem::is_directory(path, ec)) {
     const auto b = axd::cli::discover_local_bundle(path, /*disable_drafter=*/true, /*disable_vision=*/true);
-    if (b.model_path.empty()) return false;
+    if (b.model_path.empty() || b.model_path == path) return false;
     return is_dense_model_path(b.model_path);
   }
   if (vx::fitq::FitqFile::is_fitq_path(path)) {
@@ -5261,18 +5328,21 @@ bool is_dense_model_path(const std::filesystem::path& path) {
 
 DenseModelMeta inspect_dense_model_meta(const std::filesystem::path& path) {
   DenseModelMeta out;
-  if (vx::fitq::FitqFile::is_fitq_path(path)) {
+  if (axd::fitq::is_any_fitq_path(path)) {
     const auto fw = axd::fitq::bind_dense_fitq(path);
     out.name = fw.spec.name;
     out.arch = fw.spec.arch_str;
     out.family = axd::model::family_name(fw.spec.family);
-    out.quant_summary = fw.spec.fitq1_recipe_summary.empty() ? "FITQ-1.0" : fw.spec.fitq1_recipe_summary;
+    out.quant_summary = fw.spec.fitq1_recipe_summary.empty()
+                            ? (fw.spec.is_fitq2_container ? "FITQ-2.0" : "FITQ-1.0")
+                            : fw.spec.fitq1_recipe_summary;
     out.n_layer = fw.spec.n_layer;
     out.n_embd = fw.spec.n_embd;
     out.n_vocab = fw.spec.n_vocab;
     out.ctx_train = fw.spec.ctx_train;
     out.total_bytes = fw.spec.total_model_bytes();
-    out.is_fitq1_container = true;
+    out.is_fitq1_container = fw.spec.is_fitq1_container;
+    out.is_fitq2_container = fw.spec.is_fitq2_container;
     out.tokenizer_json_path = fw.tokenizer_json_path;
     return out;
   }
@@ -5288,6 +5358,7 @@ DenseModelMeta inspect_dense_model_meta(const std::filesystem::path& path) {
   out.ctx_train = bm.spec.ctx_train;
   out.total_bytes = bm.spec.total_model_bytes();
   out.is_fitq1_container = false;
+  out.is_fitq2_container = false;
   return out;
 }
 
@@ -5295,7 +5366,7 @@ int print_dense_inspect(const std::filesystem::path& path, const std::string& js
   const DenseModelMeta meta = inspect_dense_model_meta(path);
   std::printf("Model  %s (%s, %s): %d layers, hidden %d, vocab %d, context %d\n",
               meta.name.c_str(), meta.arch.c_str(),
-              meta.is_fitq1_container ? "FITQ 1.0" : "GGUF Dense",
+              meta.is_fitq2_container ? "FITQ 2.0" : (meta.is_fitq1_container ? "FITQ 1.0" : "GGUF Dense"),
               meta.n_layer, meta.n_embd, meta.n_vocab, meta.ctx_train);
   std::printf("  family: %s | quant: %s | total bytes: %.3f GB (%llu)\n",
               meta.family.c_str(), meta.quant_summary.c_str(),
@@ -5307,7 +5378,7 @@ int print_dense_inspect(const std::filesystem::path& path, const std::string& js
         .key("name").value(meta.name)
         .key("arch").value(meta.arch)
         .key("family").value(meta.family)
-        .key("format").value(std::string(meta.is_fitq1_container ? "FITQ" : "GGUF"))
+        .key("format").value(std::string(meta.is_fitq2_container ? "FITQ2" : (meta.is_fitq1_container ? "FITQ" : "GGUF")))
         .key("quant").value(meta.quant_summary)
         .key("n_layer").value(static_cast<int64_t>(meta.n_layer))
         .key("n_embd").value(static_cast<int64_t>(meta.n_embd))
@@ -5330,7 +5401,7 @@ int print_dense_plan(const std::filesystem::path& path,
                      bool kv_int8,
                      bool kv_fp4) {
   axd::model::DenseModelSpec spec;
-  if (vx::fitq::FitqFile::is_fitq_path(path)) {
+  if (axd::fitq::is_any_fitq_path(path)) {
     spec = axd::fitq::bind_dense_fitq(path).spec;
   } else {
     const auto mf = vx::gguf::ModelFiles::open(path);
