@@ -260,11 +260,14 @@ DENSE_SHARED_SRC_FILES = [
     "arch/ada/ada_l2_policy.cuh",
     "arch/ada/ada_nvfp4_e4m3_sm89.cuh",
     "arch/ada/ada_policy.h",
+    "arch/ada/ada_xq_fp8_sm89.cuh",
     "arch/ada/adapair_s8_imma_sm89.cuh",
     "arch/blackwell/bw_datacenter_policy.h",
     "arch/blackwell/bw_tcgen05_sm100.cuh",
     "arch/blackwell/bw_tcgen05_sm100.h",
     "arch/blackwell/bw_tma_reduce.cuh",
+    "arch/blackwell/bxq_tcgen05_sm100.cuh",
+    "arch/blackwell/bxq_xq_mxfp8_sm120.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
     "arch/hopper/hopper_fitq2_sm90.cuh",
@@ -277,6 +280,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/hopper/hopper_policy.h",
     "arch/hopper/hopper_tma.cuh",
     "arch/hopper/hopper_wgmma.cuh",
+    "arch/hopper/hxq_wgmma_sm90.cuh",
     "arch/turing/turingq_imma4_sm75.cuh",
     "core/cuda_arch_compat.h",
     "core/error.h",
@@ -310,6 +314,7 @@ DENSE_SHARED_SRC_FILES = [
     "kern/kcommon.cuh",
     "kern/vtq_common.cuh",
     "kern/vtq_kernels.cuh",
+    "kern/xq_moe_common.cuh",
     "multi/peer_link_policy.h",
     "platform/platform.h",
     "platform/platform_common.cpp",
@@ -329,6 +334,10 @@ DENSE_SHARED_SRC_FILES = [
     "quant/nvfp4.h",
     "quant/nvfp4_bxd.h",
     "quant/vtq.h",
+    "quant/xq/atxq.h",
+    "quant/xq/txq.h",
+    "quant/xq/vxq.h",
+    "quant/xq/xq_common.h",
 ]
 
 DENSE_SHARED_THIRD_PARTY_FILES = [
@@ -1332,6 +1341,7 @@ if({pfx}_CUDA)
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
+    src/quant/xq_encoder.cu
     src/kern/gpu_fitq1.cu
     src/kern/gpu_fitq2.cu
     src/engine/hybrid_engine.cu
