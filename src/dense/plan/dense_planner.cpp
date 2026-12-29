@@ -441,7 +441,7 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
 
 void validate_xq_kv_options(const model::DenseModelSpec& m,
                             const PlanOptions& opts,
-                            bool is_tp,
+                            bool /*is_tp*/,
                             std::string_view context_label) {
   if (opts.kv_xq_bits == 0) return;
   if (opts.kv_xq_bits != 2 && opts.kv_xq_bits != 3 && opts.kv_xq_bits != 4) {
@@ -452,14 +452,11 @@ void validate_xq_kv_options(const model::DenseModelSpec& m,
     vx::fail("{}: --kv-mode xq{} is currently supported on GGUF models only",
              context_label, opts.kv_xq_bits);
   }
-  if (is_tp || opts.tp_world > 1 || opts.parallel_pref == ParallelPref::TensorParallel) {
-    vx::fail("{}: --kv-mode xq{} is currently supported on single-GPU / PP models only (TP not supported)",
-             context_label, opts.kv_xq_bits);
-  }
   for (int l = 0; l < m.n_layer; ++l) {
-    if (m.layers[static_cast<size_t>(l)].head_dim != 128) {
-      vx::fail("{}: --kv-mode xq{} requires head_dim == 128 across all layers (layer {} has {})",
-               context_label, opts.kv_xq_bits, l, m.layers[static_cast<size_t>(l)].head_dim);
+    const int hd = m.layers[static_cast<size_t>(l)].head_dim;
+    if (hd != 128 && hd != 256 && hd != 512) {
+      vx::fail("{}: --kv-mode xq{} requires head_dim in {{128, 256, 512}} across all layers (layer {} has {})",
+               context_label, opts.kv_xq_bits, l, hd);
     }
   }
 }

@@ -385,5 +385,69 @@ Quantizing all `24,576` routed experts (`48 × 512`) of `Qwen3.8-Flash-Next` (17
 | **`VXQ_T2.0` `3× V100 16GB` Pure PP (`--gpu-mode pp`, `M=1`)** | **`24,576 / 24,576` VRAM (`1.0000`, `0` misses)** | **`62.55`** (EN, **`7.81×`** vs. `Q8_0`) / **`62.64`** (KO) | **`63.18`** / **`62.53`** | `load 65.8 s` (`31.2×` faster); `3.60–4.29 GB` free/GPU; **51/51** consecutive Python body tokens identical to `Q8_0` Teacher |
 | **`VXQ_T2.0` `3× V100 16GB` Pure PP (`--gpu-mode pp`, `C=16` EN `code_c16`)** | **`24,576 / 24,576` VRAM (`1.0000`, `0` misses)** | **`181.82`** (`921` tok / `5.066 s`) | — | **`14.7×`** vs. spilled hybrid `12.34 tok/s`; `2.90–3.83 GB` free VRAM / GPU |
 
+### 5.10 `XQ-KV v2` Roofline Upgrade, `Qwen3-14B` Multi-Model Generalization, & Real Downstream / `4K–32K` NIAH Verification
+
+Verification across the final committed tree passes with `0` warnings / `0` errors: Linux Host-only (`-DVX_CUDA=OFF -DVX_WERROR=ON`) **`38/38` CTest (`61.24 s`)**; Linux 7-arch Dense (`sm_70;75;80;86;89;90a;120a`, `-DVX_WERROR=ON`) **`0 B` spills** on all new `XQ-KV v2` kernels (`gqa4_split` `80` regs / `16 B` stack, `split_combine`, `decompress_to_f16`, `head_dim ∈ {256, 512}`); Linux Volta (`sm_70`) **`6/6` CTest** + `V100 GPUs 2,3` `AXD_KCHECK_ONLY_XQ=1 vx dense kcheck` **`0` failures** (incl. `head_dim=256/512` `cos=1.000000`, `TP=2` vs. 1-GPU `ar_KL=0.00e+00`, `tree_commit_KL=0.00e+00`); Windows MSVC 19.44 (`/W4 /WX`, CUDA 12.9 `sm_86`) **`0` warnings** + `RTX 3060 12GB` `AXD_KCHECK_ONLY_XQ=1 vx.exe dense kcheck --device 0` **`34/34` PASS (`0` failures)**.
+
+#### 5.10.1 `XQ-KV v2` `O(N)` Zero-VRAM Decompress Prefill, `GQA4-Shared + Split-KV` Decode, & `TP=2` NVLink (`Qwen3-8B`, `V100`)
+
+Replacing inline KV-compressed prefill with tiled `O(N)` zero-VRAM decompress (`k_xq_kv2_decompress_to_f16<BITS>` → FP16 Tensor-Core FlashPrefill) and replacing the single-head decode loop with `0 B`-inner-stack `GQA4-Shared + Split-KV` (`k_flash_attention_xq_kv2_gqa4_split<BITS>`, `80` regs = `3 CTAs/SM`) plus native `TP=2/4` NVLink (`tp2_engine.cu`) closes both the prefill and long-context decode gaps (`Tesla V100-SXM2-16GB`, Pure-AR `T=0.0`, `--no-drafter`, Best-of-3):
+
+| Hardware & Model | KV Mode (`ctx=36000` / `28672`) | `4K / 16K / 32K` Pure Prefill (`tok/s`) | `13.7K` `M=1` Decode (`tok/s`) | `27.5K` `M=1` Decode (`tok/s`) | `27.5K` `DFlash2` (`tok/s`, `E[τ]`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `1× V100` `Qwen3-8B Q8_0` | `FP16` (`5,068 MiB` at `36K`) | `3,688.9 / 2,609.6 / 1,888.8` | — | — | — |
+| `1× V100` `Qwen3-8B Q8_0` | `INT8` (`2,613 MiB` at `36K`) | `3,641.1 / 2,577.8 / 1,861.5` | — | — | — |
+| `1× V100` `Qwen3-8B Q8_0` | **`XQ-KV4`** (`1,485 MiB`) | **`3,478.5 / 2,553.0 / 1,862.2`** (`98.6%`) | — | — | — |
+| `1× V100` `Qwen3-8B Q8_0` | **`XQ-KV3`** (`1,168 MiB`, `4.34×`↓) | **`3,495.1 / 2,554.4 / 1,863.5`** (`98.7%`) | — | — | — |
+| `1× V100` `Qwen3-8B Q8_0` | **`XQ-KV2`** (`851 MiB`, `5.95×`↓) | **`3,479.7 / 2,553.0 / 1,861.9`** (`98.6%`) | — | — | — |
+| `1× V100` `Qwen3-8B V4_B2` (`2.25 bpw`) | `FP16` (`4,038 MiB` at `28K`) | — | `62.13` | `35.80` | `33.99` (`1.09`) |
+| `1× V100` `Qwen3-8B V4_B2` (`2.25 bpw`) | `INT8` (`2,082 MiB` at `28K`) | — | `51.42` | — | — |
+| `1× V100` `Qwen3-8B V4_B2` (`2.25 bpw`) | **`XQ-KV4`** (`GQA4-Split`) | — | **`87.32`** (`1.41×` FP16) | **`56.06`** (`1.57×` FP16) | — |
+| `1× V100` `Qwen3-8B V4_B2` (`2.25 bpw`) | **`XQ-KV3`** (`GQA4-Split`) | — | **`84.63`** (`1.36×` FP16) | **`52.03`** (`1.45×` FP16) | **`47.40`** (`1.39×`, `1.43`) |
+| `1× V100` `Qwen3-8B V4_B2` (`2.25 bpw`) | **`XQ-KV2`** (`GQA4-Split`) | — | **`89.53`** (`1.44×` FP16) | **`55.52`** (`1.55×` FP16) | **`47.28`** (`1.39×`, `1.21`) |
+| `2× V100 NV2 TP=2` `Qwen3-8B Q8_0` | `FP16` (`2,534 MiB`/GPU at `36K`) | `32K: 3,275.2` | `16.80` (`pf 4,623.9`) | — | — |
+| `2× V100 NV2 TP=2` `Qwen3-8B Q8_0` | **`XQ-KV4` / `XQ-KV3` / `XQ-KV2`** | `XQ-KV3 32K`: **`3,244.7`** (`99.1%`, `584 MiB`/GPU) | **`77.17` / `75.92` / `78.41`** (`4.52–4.67×`) | — | — |
+| `2× V100 NV2 TP=2` `Qwen3-8B V4_B2` | `FP16` (`2,019 MiB`/GPU) vs. **`XQ-KV3`** (`465 MiB`/GPU) | — | — | `9.35` → **`66.81`** (**`7.15×`**, `pf 3,638.9`) | — |
+
+#### 5.10.2 Multi-Model Generalization: `Qwen3-14B` `XQ-Forge v4.0 v4_b2` (`160-Group`, `2.250 bpw`, `4.611 GiB`)
+
+Quantizing `Qwen3-14B` (`BF16`, 40 layers, `160` decoupled groups with `VXQ_T4F` LMHead, `3.84 GiB` GPU weights + `0.77 GiB` Host TokenEmbd) with `XQ-Forge v4.0` (`Beam-32/LA-6` + monotonic BCD + `160`-step Proximal E2E Forward-KL Healing, `+0 B`) and unlocking decoupled `wo_type`/`ffn_down_type` in `tp2_engine.cu` yields:
+
+**0%-Overlap 4-Split Full-Vocab OOD (`16 × 512` = `8,176` scored tokens/split, `32,704` total, vs. `BF16` Teacher)**:
+
+| Stage (`Qwen3-14B V4_B2`, `2.250 bpw`) | `wt_test` (`BF16 10.9463`) PPL / KL / Top-1 | `ood_code` (`BF16 3.4509`) PPL / KL / Top-1 | `ood_en` (`BF16 8.5724`) PPL / KL / Top-1 | `ood_ko` (`BF16 9.3144`) PPL / KL / Top-1 | **3-Split OOD-AVG KL / EAR / Top-1** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `PTQ` (`Beam-32/LA-6` + BCD) | `12.8172 / 0.34717 / 77.03%` | `4.7203 / 0.34997 / 83.92%` | `9.4365 / 0.18457 / 84.48%` | `9.5687 / 0.11701 / 85.69%` | `0.21718 / 0.8600 / 84.70%` |
+| **`HEAL-1`** (`160`-step Proximal KL, `+0 B`) | **`12.0372 / 0.28967`** (`-16.6%`) / **`79.17%`** | **`4.2964 / 0.30079`** (`-14.1%`) / **`84.36%`** | **`9.0986 / 0.16430`** (`-11.0%`) / **`85.38%`** | **`9.5322 / 0.10653`** (`-9.0%`) / **`86.29%`** | **`0.19054`** (`-12.3%`) / **`0.8627`** / **`85.34%`** |
+
+**Live Multi-Rig Runtime (`Qwen3-14B V4_B2 HEAL-1`, `4.611 GiB`, `sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3; RTX 3060 long-ctx prefill Best-of-2)**:
+
+| Hardware & Topology | KV Mode (Total VRAM / KV) | `M=1` Decode EN / KO (`tok/s`) | `4K / 16K / 32K` Pure Prefill (`tok/s`) | `13.7K / 27.5K` `M=1` Decode (`tok/s`) | `C=16 ctx=4096` (`agg / pure_dec`, `TTFT`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `1× V100 16GB` (`sm_70`) | `FP16` (`4.69 GiB` at `4K`, `5,631.2 MiB` at `36K`) | `125.81 / 125.27` | `2,064.7 / 1,565.1 / 1,191.7` | `44.58 / 28.38` | `454.50 / 673.00` (`47.2 ms`, `14.28 GiB`) |
+| `1× V100 16GB` (`sm_70`) | **`XQ-KV3`** (`4.20 GiB` at `4K`, `1,297.8 MiB` at `36K`) | `114.37 / 113.96` | **`2,011.6 / 1,548.6 / 1,184.3`** (`99.4%`) | **`46.43 / 28.32`** | `450.42 / 627.13` (`41.2 ms`, `6.51 GiB`) |
+| `1× V100 16GB` (`sm_70`) | **`XQ-KV2`** (`4.16 GiB` at `4K`, `945.9 MiB` at `36K`) | `116.20 / 115.95` | **`2,013.6 / 1,541.5 / 1,184.4`** (`99.4%`) | **`49.96 / 30.97`** (`+12.1% / +9.1%`) | **`460.91 / 644.37`** (`40.9 ms`, `5.88 GiB`) |
+| `2× V100 NV2 TP=2` (`sm_70`) | `FP16` (`2.50 GiB`/GPU at `4K`, `2,815.6 MiB`/GPU at `36K`) | **`176.59 / 175.43`** | **`3,873.1 / 2,920.2 / 2,244.7`** (`1.88×`) | `15.83 / 8.30` | — |
+| `2× V100 NV2 TP=2` (`sm_70`) | **`XQ-KV3`** (`2.26 GiB`/GPU at `4K`, `648.9 MiB`/GPU at `36K`) | `153.01 / 166.04` | **`3,572.2 / 2,890.3 / 2,232.9`** (`99.5%`) | **`80.43 / 52.83`** (`5.08× / 6.37×`) | — |
+| `2× V100 NV2 TP=2` (`sm_70`) | **`XQ-KV2`** (`2.24 GiB`/GPU at `4K`, `376.8 MiB`/GPU at `28K`) | **`168.81 / 168.90`** | — | **`85.41 / 57.35`** (`5.40× / 6.91×`) | — |
+| `1× RTX 3060 12GB` (`5.16 GiB` WDDM) | `FP16` / `INT8` (`4.69` / `4.38 GiB` at `4K`) | `57.90/58.25` · `58.33/57.24` | `ctx=32,832`: `FP16` **OOM** · `INT8` **spilled `60.5%` FFN** | — | — |
+| `1× RTX 3060 12GB` (`5.16 GiB` WDDM) | **`XQ-KV3`** (`4.20 GiB` at `4K`, `4.64 GiB` Full-VRAM at `16.6K`) | `55.54 / 55.58` | **`1,080.8 / 866.5`** (`ctx=16,640`, `100%` VRAM) | — | — |
+| `1× RTX 3060 12GB` (`5.16 GiB` WDDM) | **`XQ-KV2`** (`4.16 GiB` at `4K`, **`4.90 GiB` Full-VRAM at `32.8K`**) | **`60.07 / 53.03`** | **`1,072.2 / 851.6 / 656.9`** (`ctx=32,832`, `100%` VRAM) | — | — |
+
+#### 5.10.3 Real Downstream Accuracy & `300/300 (100.0%)` `4K–32K` NIAH (`T=0.0`, `/no_think`, `1× V100`)
+
+Evaluated end-to-end through `vx dense serve` on real HumanEval (`164` code problems, `pass@1`), GSM8K (`200` math problems), ARC-Challenge (`250` science questions), and `4K / 8K / 16K / 32K` Needle-In-A-Haystack (`5` depths × `4` lengths = `20` needles per config; **`300 / 300 = 100.0%`** across all 15 `Qwen3-8B` + `Qwen3-14B` weight × KV configurations):
+
+| Model & Weight Quantization (GGUF Size) | KV Mode | HumanEval (`164`) | GSM8K (`200`) | ARC-Challenge (`250`) | `4K–32K` NIAH (`20`) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `Qwen3-8B Q8_0` Teacher (`8.54 GiB`) | `FP16` | `120 / 164` (`73.2%`) | `181 / 200` (`90.5%`) | `221 / 250` (`88.4%`) | **`20 / 20` (`100.0%`)** |
+| `Qwen3-8B Q8_0` Teacher (`8.54 GiB`) | `XQ-KV4` / `XQ-KV3` | — | `179` (`89.5%`) / `173` (`86.5%`) | **`224`** (`89.6%`) / **`221`** (`88.4%`) | **`20 / 20`** · **`20 / 20`** (`INT8`/`XQ-KV2`: `20/20`) |
+| `Qwen3-8B TXQ` `2.125 bpw` (`B9`, `2.70 GiB`) | `FP16` / `XQ-KV3` | `108` (`65.9%`) / `104` (`63.4%`) | **`174`** (`87.0%`) / `158` (`79.0%`) | `198` (`79.2%`) / `191` (`76.4%`) | **`20 / 20`** · **`20 / 20`** |
+| `Qwen3-8B VXQ` `2.25 bpw` (`B10`, `2.80 GiB`) | `FP16` / `XQ-KV3` | `107` (`65.2%`) / **`108`** (`65.9%`) | `160` (`80.0%`) / `151` (`75.5%`) | `194` (`77.6%`) / `182` (`72.8%`) | **`20 / 20`** · **`20 / 20`** (`XQ-KV4`/`XQ-KV2`: `20/20`) |
+| `Qwen3-8B VXQ` `2.00 bpw` (`B8`, `2.70 GiB`) | `FP16` | `99 / 164` (`60.4%`) | `154 / 200` (`77.0%`) | `195 / 250` (`78.0%`) | **`20 / 20` (`100.0%`)** |
+| **`Qwen3-14B V4_B2 HEAL-1` (`2.250 bpw`, `4.611 GiB`)** | **`FP16`** | **`121 / 164` (`73.78%`)** | **`172 / 200` (`86.0%`)** | **`209 / 250` (`83.6%`)** | **`20 / 20` (`100.0%`)** |
+| **`Qwen3-14B V4_B2 HEAL-1` (`2.250 bpw`, `4.611 GiB`)** | **`XQ-KV3`** (`4.34×`↓) | **`116 / 164` (`70.73%`)** | **`172 / 200` (`86.0%`)** | **`213 / 250` (`85.2%`)** | **`20 / 20` (`100.0%`)** |
+| **`Qwen3-14B V4_B2 HEAL-1` (`2.250 bpw`, `4.611 GiB`)** | **`XQ-KV2`** (`5.95×`↓) | — | — | — | **`20 / 20` (`100.0%`)** |
+
 > [!NOTE]
-> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 / v4.0 / XQ-KV v2 / 176B MoE real-silicon verification logs).
+> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 / v4.0 / XQ-KV v2 / 176B MoE / `Qwen3-14B` real-silicon verification logs).

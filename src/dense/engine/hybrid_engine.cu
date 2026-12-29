@@ -962,9 +962,10 @@ struct GgufEngineImpl {
         vx::fail("HybridDenseEngine: --kv-mode xq{} unsupported (expected xq2, xq3, or xq4)", cfg.kv_xq_bits);
       }
       for (int l = stage.l_begin; l < stage.l_end; ++l) {
-        if (spec.layers[l].head_dim != 128) {
-          vx::fail("HybridDenseEngine: --kv-mode xq{} requires head_dim == 128 (layer {} has {})",
-                   cfg.kv_xq_bits, l, spec.layers[l].head_dim);
+        const int hd = spec.layers[l].head_dim;
+        if (hd != 128 && hd != 256 && hd != 512) {
+          vx::fail("HybridDenseEngine: --kv-mode xq{} requires head_dim in {{128, 256, 512}} (layer {} has {})",
+                   cfg.kv_xq_bits, l, hd);
         }
       }
       kv_xq_bits = cfg.kv_xq_bits;
@@ -1106,7 +1107,7 @@ struct GgufEngineImpl {
         if (!use_paged_kv && ls.is_sliding) {
           swa_kv_row_bytes +=
               (kv_xq_bits > 0)
-                  ? (static_cast<uint64_t>(ls.n_head_kv) *
+                  ? (static_cast<uint64_t>(ls.n_head_kv * (ls.head_dim / 128)) *
                      static_cast<uint64_t>(kern::gpu::xq_kv2_k_bytes_per_head(kv_xq_bits) +
                                            kern::gpu::xq_kv2_v_bytes_per_head(kv_xq_bits)))
                   : (kv_fp4 ? (static_cast<uint64_t>(ls.kv_dim() >> 1) * 2ull + static_cast<uint64_t>(ls.kv_dim() >> 5) * 4ull)
@@ -1562,12 +1563,13 @@ struct GgufEngineImpl {
                  static_cast<size_t>(max_slots) * kMaxSpecWindow)
               : (static_cast<size_t>(rt.kv_cap_tokens) * static_cast<size_t>(max_slots));
       if (kv_xq_bits > 0) {
+        const size_t n_sub_kv = static_cast<size_t>(ls.n_head_kv) * static_cast<size_t>(ls.head_dim / 128);
         const size_t code_b = static_cast<size_t>(kern::gpu::xq_kv2_code_bytes_128(kv_xq_bits));
-        const size_t kc_bytes = total_kv_rows * static_cast<size_t>(ls.n_head_kv) * code_b;
-        const size_t kq_bytes = total_kv_rows * static_cast<size_t>(ls.n_head_kv) * 5ull * sizeof(uint32_t);
-        const size_t vu_bytes = total_kv_rows * static_cast<size_t>(ls.n_head_kv) * sizeof(uint16_t);
+        const size_t kc_bytes = total_kv_rows * n_sub_kv * code_b;
+        const size_t kq_bytes = total_kv_rows * n_sub_kv * 5ull * sizeof(uint32_t);
+        const size_t vu_bytes = total_kv_rows * n_sub_kv * sizeof(uint16_t);
         const size_t mu_bytes =
-            static_cast<size_t>(max_slots) * static_cast<size_t>(ls.n_head_kv) * 128ull * sizeof(float);
+            static_cast<size_t>(max_slots) * n_sub_kv * 128ull * sizeof(float);
         AXD_CU_CK(cudaMalloc(&rt.d_k_cache, kc_bytes));
         AXD_CU_CK(cudaMalloc(&rt.d_v_cache, kc_bytes));
         AXD_CU_CK(cudaMalloc(&rt.d_k_qjl5, kq_bytes));
@@ -2380,7 +2382,9 @@ struct GgufEngineImpl {
         h_kvd[static_cast<size_t>(i)].d_k_qjl5 = layers[l].d_k_qjl5;
         h_kvd[static_cast<size_t>(i)].d_v_unit = layers[l].d_v_unit;
         h_kvd[static_cast<size_t>(i)].kv_dim = spec.layers[l].kv_dim();
-        h_kvd[static_cast<size_t>(i)].n_head_kv = spec.layers[l].n_head_kv;
+        h_kvd[static_cast<size_t>(i)].n_head_kv =
+            (kv_xq_bits > 0) ? (spec.layers[l].n_head_kv * (spec.layers[l].head_dim / 128))
+                             : spec.layers[l].n_head_kv;
         h_kvd[static_cast<size_t>(i)].swa_ring_cap = layers[l].swa_ring_cap;
         h_kvd[static_cast<size_t>(i)].is_sliding = spec.layers[l].is_sliding ? 1 : 0;
         h_kvd[static_cast<size_t>(i)].xq_code_bytes =
@@ -3470,8 +3474,9 @@ struct GgufEngineImpl {
     }
     const size_t row_off = static_cast<size_t>(slot_id) * static_cast<size_t>(rt.kv_cap_tokens);
     if (kv_xq_bits > 0) {
+      const size_t n_sub_kv = static_cast<size_t>(ls.n_head_kv) * static_cast<size_t>(ls.head_dim / 128);
       const size_t code_row =
-          static_cast<size_t>(ls.n_head_kv) * static_cast<size_t>(kern::gpu::xq_kv2_code_bytes_128(kv_xq_bits));
+          n_sub_kv * static_cast<size_t>(kern::gpu::xq_kv2_code_bytes_128(kv_xq_bits));
       k_out = static_cast<uint8_t*>(rt.d_k_cache) + row_off * code_row;
       v_out = static_cast<uint8_t*>(rt.d_v_cache) + row_off * code_row;
       ks_out = nullptr;
@@ -4175,6 +4180,10 @@ struct GgufEngineImpl {
         const bool can_fuse_fa_rot_m1 = (fuse_fa_rot_m1_env != 0) && (!kv_fp4) && (kv_xq_bits == 0) && (M == 1) && (batch_args == nullptr) &&
                                         (!stable_q4k_batch) && (eff_d_vision_block_id == nullptr) &&
                                         (ls.head_dim == 128) && (!ls.has_attn_gate) && wo_fq && ((ls.q_dim() % 128) == 0);
+        const bool can_xq_m1_32w = (fuse_fa_rot_m1_env != 0) && (kv_xq_bits > 0) && (M == 1) && (batch_args == nullptr) &&
+                                   (!stable_q4k_batch) && (eff_d_vision_block_id == nullptr) &&
+                                   (ls.head_dim == 128);
+        const bool can_fuse_xq_fa_rot_m1 = can_xq_m1_32w && (!ls.has_attn_gate) && wo_fq && ((ls.q_dim() % 128) == 0);
         bool fa_rot_fused = false;
         kern::gpu::FlashSpecDeferCombine defer_comb{};
         if (kv_xq_bits > 0) {
@@ -4189,9 +4198,10 @@ struct GgufEngineImpl {
               nullptr, nullptr, q_prep_in, ld_qkv_in, ld_qkv_in,
               ls.rope_llama3_factor, ls.rope_llama3_low_freq, ls.rope_llama3_high_freq, ls.rope_llama3_orig_ctx,
               d_rope_tbl, rope_mscale);
+          const int xq_n_sub = ls.n_head_kv * (ls.head_dim / 128);
           const size_t xq_mu_slot_off =
               (batch_args == nullptr && active_prefill_slot > 0)
-                  ? (static_cast<size_t>(active_prefill_slot) * static_cast<size_t>(ls.n_head_kv) * 128ull)
+                  ? (static_cast<size_t>(active_prefill_slot) * static_cast<size_t>(xq_n_sub) * 128ull)
                   : 0ull;
           float* layer_mu_k = rt.d_xq_kv_mu_k + xq_mu_slot_off;
           float* layer_mu_v = rt.d_xq_kv_mu_v + xq_mu_slot_off;
@@ -4200,19 +4210,19 @@ struct GgufEngineImpl {
           if (!use_paged_kv && batch_args == nullptr && active_prefill_slot > 0) {
             const size_t row_off =
                 static_cast<size_t>(active_prefill_slot) * static_cast<size_t>(rt.kv_cap_tokens);
-            layer_k_qjl5 += row_off * static_cast<size_t>(ls.n_head_kv) * 5ull;
-            layer_v_unit += row_off * static_cast<size_t>(ls.n_head_kv);
+            layer_k_qjl5 += row_off * static_cast<size_t>(xq_n_sub) * 5ull;
+            layer_v_unit += row_off * static_cast<size_t>(xq_n_sub);
           }
           if (init_mu_this_step) {
-            kern::gpu::k_xq_kv2_compute_head_means<<<static_cast<unsigned>(ls.n_head_kv), 128, 0, compute_stream>>>(
-                d_kv_f16_k_tmp, d_kv_f16_v_tmp, M, ls.n_head_kv, layer_mu_k, layer_mu_v);
+            kern::gpu::k_xq_kv2_compute_head_means<<<static_cast<unsigned>(xq_n_sub), 128, 0, compute_stream>>>(
+                d_kv_f16_k_tmp, d_kv_f16_v_tmp, M, xq_n_sub, layer_mu_k, layer_mu_v);
           } else if (init_mu_batch) {
             const kern::gpu::BatchSeqDesc* d_mu_seqs = ls.is_sliding ? batch_args->d_seqs_swa : batch_args->d_seqs_glob;
             const int mu_slot_stride = ls.is_sliding ? uniform_swa_slot_stride : uniform_glob_slot_stride;
             kern::gpu::k_xq_kv2_compute_head_means_batch<<<
-                dim3(static_cast<unsigned>(ls.n_head_kv), static_cast<unsigned>(batch_args->n_seqs)),
+                dim3(static_cast<unsigned>(xq_n_sub), static_cast<unsigned>(batch_args->n_seqs)),
                 128, 0, compute_stream>>>(
-                d_kv_f16_k_tmp, d_kv_f16_v_tmp, d_mu_seqs, batch_args->n_seqs, ls.n_head_kv,
+                d_kv_f16_k_tmp, d_kv_f16_v_tmp, d_mu_seqs, batch_args->n_seqs, xq_n_sub,
                 mu_slot_stride, use_paged_kv, rt.d_xq_kv_mu_k, rt.d_xq_kv_mu_v);
           }
           const kern::gpu::BatchSeqDesc* d_xq_seqs =
@@ -4230,9 +4240,21 @@ struct GgufEngineImpl {
               batch_args ? rt.d_k_qjl5 : layer_k_qjl5,
               static_cast<uint8_t*>(batch_args ? rt.d_v_cache : layer_v_cache),
               batch_args ? rt.d_v_unit : layer_v_unit,
-              d_xq_seqs, d_xq_tok_seq, xq_slot_stride, use_paged_kv);
+              d_xq_seqs, d_xq_tok_seq, xq_slot_stride, use_paged_kv, ls.head_dim);
           pt1(3);
           pt0();
+          void* xq_scratch = nullptr;
+          size_t xq_scratch_bytes = 0;
+          if (batch_args == nullptr && d_gate_buf != nullptr && gate_up_slab_bytes > 0) {
+            const size_t gate_used_b =
+                (packed_qkvg && ls.has_attn_gate)
+                    ? (((static_cast<size_t>(M) * static_cast<size_t>(rt.qkvg_rows) * sizeof(float)) + 255ull) & ~size_t(255))
+                    : 0ull;
+            if (gate_up_slab_bytes > gate_used_b) {
+              xq_scratch = reinterpret_cast<uint8_t*>(d_gate_buf) + gate_used_b;
+              xq_scratch_bytes = gate_up_slab_bytes - gate_used_b;
+            }
+          }
           if (batch_args != nullptr) {
             kern::gpu::launch_flash_attention_xq_kv2(
                 compute_stream, kv_xq_bits, d_q,
@@ -4244,7 +4266,26 @@ struct GgufEngineImpl {
                 ls.n_head, ls.n_head_kv,
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_layer_slots, eff_d_tree_mask, d_attn_out,
-                d_layer_bt_batch, bt_stride_batch, nullptr, nullptr, xq_slot_stride);
+                d_layer_bt_batch, bt_stride_batch, nullptr, nullptr, xq_slot_stride,
+                /*force_scalar=*/false, ls.head_dim);
+          } else if (can_xq_m1_32w) {
+            const bool need_xq = can_fuse_xq_fa_rot_m1 && !skip_int8_xq_for_sp();
+            kern::gpu::launch_flash_attention_xq_kv2_rot128_m1(
+                compute_stream, kv_xq_bits, d_q,
+                static_cast<const uint8_t*>(layer_k_cache), layer_k_qjl5,
+                static_cast<const uint8_t*>(layer_v_cache), layer_v_unit,
+                layer_mu_k, layer_mu_v,
+                prefix_before, ls.n_head, ls.n_head_kv,
+                ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                eff_d_positions, d_attn_slots, eff_d_tree_mask,
+                (!can_fuse_xq_fa_rot_m1 || rt.has_o_lora || cfg.exact_fp32_fitq) ? d_attn_out : nullptr,
+                d_layer_bt_single, eff_d_prefix_ptr,
+                need_xq ? d_xq : nullptr,
+                can_fuse_xq_fa_rot_m1 ? opt_x_rot_fp32() : nullptr,
+                can_fuse_xq_fa_rot_m1 ? opt_x_sum_fp32() : nullptr,
+                (can_fuse_xq_fa_rot_m1 && need_wmma_f16_rot(1, rt.wo_type)) ? d_x_rot_f16 : nullptr,
+                wo_vtq, allow_adapair_mode, xq_scratch, xq_scratch_bytes);
+            fa_rot_fused = can_fuse_xq_fa_rot_m1;
           } else {
             kern::gpu::launch_flash_attention_xq_kv2(
                 compute_stream, kv_xq_bits, d_q,
@@ -4257,7 +4298,8 @@ struct GgufEngineImpl {
                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
                 eff_d_positions, d_attn_slots, eff_d_tree_mask, d_attn_out,
                 d_layer_bt_single, d_layer_bt_single ? 1 : 0, eff_d_prefix_ptr,
-                ls.is_sliding ? eff_d_vision_block_id : nullptr, 0);
+                ls.is_sliding ? eff_d_vision_block_id : nullptr, 0,
+                /*force_scalar=*/false, ls.head_dim, xq_scratch, xq_scratch_bytes);
           }
           pt1(ls.is_sliding ? 4 : 5);
         } else if (kv_fp4) {
@@ -5976,9 +6018,9 @@ class GgufEngineBackend final : public EngineBackend {
     impl_->slot_mu_frozen[static_cast<size_t>(slot_id)] = 0u;
     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     for (int l = impl_->stage.l_begin; l < impl_->stage.l_end; ++l) {
-      const size_t nh = static_cast<size_t>(impl_->spec.layers[static_cast<size_t>(l)].n_head_kv);
-      const size_t off = static_cast<size_t>(slot_id) * nh * 128ull;
-      const size_t nb = nh * 128ull * sizeof(float);
+      const size_t kv_d = static_cast<size_t>(impl_->spec.layers[static_cast<size_t>(l)].kv_dim());
+      const size_t off = static_cast<size_t>(slot_id) * kv_d;
+      const size_t nb = kv_d * sizeof(float);
       if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k) {
         AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k + off, 0, nb, impl_->compute_stream));
       }

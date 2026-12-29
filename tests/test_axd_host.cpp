@@ -5615,25 +5615,32 @@ void test_xq_v22_cpu_avx2_and_dflash_state() {
 static void test_xq_kv2_planner_and_cli_validation() {
   auto hw_a100 = axd::plan::make_preset_card("a100-80g");
 
-  // 1. gemma4-12b has head_dim 256/512 -> both build_split_plan and recommend_auto_context_length MUST reject XQ-KV!
+  // 1. gemma4-12b has head_dim 256/512 -> both build_split_plan and recommend_auto_context_length MUST accept XQ-KV!
+  //    While unsupported head_dim (e.g. 64) MUST still be rejected.
   {
     const auto gemma4 = axd::model::make_preset_spec("gemma4-12b");
     axd::plan::PlanOptions po;
     po.max_context = 4096;
     po.kv_fp8_or_q8 = false;
+    po.kv_xq_bits = 0;
+    const auto sp_g4_f16 = axd::plan::build_split_plan(gemma4, hw_a100, po);
     po.kv_xq_bits = 3;
-    bool rejected_plan = false;
-    try { (void)axd::plan::build_split_plan(gemma4, hw_a100, po); }
-    catch (const std::exception&) { rejected_plan = true; }
-    AXD_EXPECT(rejected_plan, "dense_planner rejects XQ-KV on head_dim != 128 model (gemma4-12b)");
+    const auto sp_g4_xq3 = axd::plan::build_split_plan(gemma4, hw_a100, po);
+    AXD_EXPECT(sp_g4_xq3.kv_cache_vram_bytes < sp_g4_f16.kv_cache_vram_bytes / 3,
+               "dense_planner accepts XQ-KV on head_dim 256/512 model (gemma4-12b) with >3x KV savings");
+    const auto auto_ctx = axd::plan::recommend_auto_context_length(gemma4, hw_a100, po);
+    AXD_EXPECT(auto_ctx.recommended_context >= 4096,
+               "recommend_auto_context_length accepts XQ-KV on head_dim 256/512 model");
 
-    bool rejected_auto = false;
-    try { (void)axd::plan::recommend_auto_context_length(gemma4, hw_a100, po); }
-    catch (const std::exception&) { rejected_auto = true; }
-    AXD_EXPECT(rejected_auto, "recommend_auto_context_length rejects XQ-KV on head_dim != 128 model");
+    auto bad_hd = gemma4;
+    bad_hd.layers[0].head_dim = 64;
+    bool rejected_hd64 = false;
+    try { (void)axd::plan::build_split_plan(bad_hd, hw_a100, po); }
+    catch (const std::exception&) { rejected_hd64 = true; }
+    AXD_EXPECT(rejected_hd64, "dense_planner rejects XQ-KV on unsupported head_dim=64");
   }
 
-  // 2. FITQ container model & TP=2 on head_dim=128 GGUF MUST be rejected; valid single/PP GGUF MUST succeed!
+  // 2. FITQ container model MUST be rejected; valid single/TP=2/PP=2 GGUF MUST succeed!
   {
     auto qwen_gguf = axd::model::make_preset_spec("qwen3-32b");
     axd::plan::PlanOptions po_ok;
@@ -5652,16 +5659,15 @@ static void test_xq_kv2_planner_and_cli_validation() {
                    sp_xq4.kv_cache_vram_bytes < sp_f16.kv_cache_vram_bytes,
                "XQ-KV2 < XQ-KV3 < XQ-KV4 < FP16 KV VRAM sizing on head_dim=128 GGUF");
 
-    // TP=2 rejected
+    // TP=2 accepted on head_dim=128 GGUF
     axd::plan::PlanOptions po_tp = po_ok;
     po_tp.kv_xq_bits = 3;
     po_tp.devices = {0, 1};
     po_tp.tp_world = 2;
     po_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
-    bool rejected_tp = false;
-    try { (void)axd::plan::build_split_plan(qwen_gguf, hw_a100, po_tp); }
-    catch (const std::exception&) { rejected_tp = true; }
-    AXD_EXPECT(rejected_tp, "dense_planner rejects XQ-KV on TP=2");
+    const auto sp_tp = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_tp);
+    AXD_EXPECT(sp_tp.tp_world == 2 && sp_tp.kv_cache_vram_bytes < sp_f16.kv_cache_vram_bytes / 4,
+               "dense_planner allows XQ-KV on TP=2 head_dim=128 GGUF with sharded KV sizing");
 
     // PP=2 accepted on head_dim=128 GGUF
     axd::plan::PlanOptions po_pp = po_ok;

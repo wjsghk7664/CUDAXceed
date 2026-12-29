@@ -236,10 +236,10 @@ def _write_minimal_dense_qwen3_gguf(out_path: Path) -> None:
         pack_kv_str("general.name", "tiny-qwen3-xq-test"),
         pack_kv_u32("qwen3.block_count", 1),
         pack_kv_u32("qwen3.embedding_length", 128),
-        pack_kv_u32("qwen3.feed_forward_length", 128),
+        pack_kv_u32("qwen3.feed_forward_length", 256),
         pack_kv_u32("qwen3.context_length", 4096),
-        pack_kv_u32("qwen3.attention.head_count", 1),
-        pack_kv_u32("qwen3.attention.head_count_kv", 1),
+        pack_kv_u32("qwen3.attention.head_count", 2),
+        pack_kv_u32("qwen3.attention.head_count_kv", 2),
         pack_kv_u32("qwen3.attention.key_length", 128),
         pack_kv_u32("qwen3.attention.value_length", 128),
     ]
@@ -249,14 +249,14 @@ def _write_minimal_dense_qwen3_gguf(out_path: Path) -> None:
         ("token_embd.weight", (128, 16)),
         ("output_norm.weight", (128,)),
         ("blk.0.attn_norm.weight", (128,)),
-        ("blk.0.attn_q.weight", (128, 128)),
-        ("blk.0.attn_k.weight", (128, 128)),
-        ("blk.0.attn_v.weight", (128, 128)),
-        ("blk.0.attn_output.weight", (128, 128)),
+        ("blk.0.attn_q.weight", (128, 256)),
+        ("blk.0.attn_k.weight", (128, 256)),
+        ("blk.0.attn_v.weight", (128, 256)),
+        ("blk.0.attn_output.weight", (256, 128)),
         ("blk.0.ffn_norm.weight", (128,)),
-        ("blk.0.ffn_gate.weight", (128, 128)),
-        ("blk.0.ffn_up.weight", (128, 128)),
-        ("blk.0.ffn_down.weight", (128, 128)),
+        ("blk.0.ffn_gate.weight", (128, 256)),
+        ("blk.0.ffn_up.weight", (128, 256)),
+        ("blk.0.ffn_down.weight", (256, 128)),
     ]
 
     align = 32
@@ -296,6 +296,7 @@ def run_unified_plan_xq_regression(vx_bin: Path) -> None:
             (["plan", str(gguf_path), "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV3 KV Cache"),
             (["plan", "--kv", "xq2", str(gguf_path), "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV2 KV Cache"),
             (["plan", str(gguf_path), "--kv-mode", "xq4", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV4 KV Cache"),
+            (["dense", "plan", str(gguf_path), "--card", "v100-16g,v100-16g", "--parallel", "tp", "--kv-mode", "xq3", "--ctx", "1024"], "XQ-KV3 KV Cache"),
         ):
             proc = subprocess.run(
                 [str(vx_bin), *cli_args],
@@ -312,13 +313,13 @@ def run_unified_plan_xq_regression(vx_bin: Path) -> None:
                     f"vx {' '.join(cli_args)} failed (rc={proc.returncode}, expected {expect_lbl!r}):\n{combined}"
                 )
 
-        # Invalid KV values, non-Dense invocations, exact-mode conflicts, and TP+XQ must fail closed.
+        # Invalid KV values, non-Dense invocations, exact-mode conflicts, and 0-GPU TP requests must fail closed.
         for bad_args, expect_err, extra_env in (
             (["plan", str(gguf_path), "--kv", "invalid_kv", "--no-gpu", "--no-mem", "--no-link"], "", None),
             (["plan", "--kv", "xq3"], "", None),
             (["plan", str(gguf_path), "--mode", "exact", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "exact", None),
             (["plan", str(gguf_path), "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "exact", {"VX_MODE": "exact"}),
-            (["plan", str(gguf_path), "--parallel", "tp", "--devices", "0,1", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "TP", None),
+            (["plan", str(gguf_path), "--parallel", "tp", "--devices", "0,1", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "--parallel tp requires", None),
         ):
             env = os.environ.copy()
             env.pop("VX_MODE", None)
