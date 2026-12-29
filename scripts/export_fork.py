@@ -335,9 +335,11 @@ DENSE_SHARED_SRC_FILES = [
     "quant/nvfp4_bxd.h",
     "quant/vtq.h",
     "quant/xq/atxq.h",
+    "quant/xq/bxq.h",
     "quant/xq/txq.h",
     "quant/xq/vxq.h",
     "quant/xq/xq_common.h",
+    "quant/xq/xq_kv.h",
 ]
 
 DENSE_SHARED_THIRD_PARTY_FILES = [

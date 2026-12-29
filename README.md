@@ -43,7 +43,7 @@
   - All **6** native architecture packs (`volta`, `turing`, `ampere`, `ada`, `hopper`, `blackwell`) compile into one fat binary and dispatch at runtime per GPU (`RankRoute` + `PerDeviceOnce`, zero global static CUDA caches).
   - The universal `portable` pack runs Pascal (`sm_61`) and unspecialized combinations out-of-the-box (`✅ Portable Compat`).
 - **Zero External Runtime Frameworks & Dedicated Quantization Codecs**:
-  - Self-contained C++20/CUDA Tensor Core PTX/SASS: dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, Block-128 A8, Dense/MoE/AVX2, `0 B` spills), **`XQ v4.0`** (100% wire-compatible with v2.2 / v3.0: `VXQ v2.1` `80..92` & `ATXQ v2` `96..108` across Dense, MoE, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`; `TXQ v1` `112..117` across Dense, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`; zero-barrier 4-warp `VXQ`/`ATXQ` `M=1` `dp4a.u32.s32` + `-kCtrF*sum_a` kernels unlocked for all `cc_maj >= 7`, 1-launch 32-warp fused `FlashAttn+Rot128`, 144-block decoupled `wo`/`ffn_down` mixed-precision fusion, direct `HMMA.884` `M=2..32`, wide `RMSNorm+Rot128`, and `FlashAttn_Glob` tree reduction), Volta `HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` bit-sliced `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + full-rate `FP8 E4M3/128` QMMA, **Hopper `sm_90a`** 3-WG Ping-Pong WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2, and **Blackwell** 5th-gen `tcgen05`/TMEM (`sm_100a/103a`), `mxf4nvf4`, unit-scale `MXFP8` `2.00×`, and hardware 1D TMA Reduce-Add Split-K (`sm_120a/121a`) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
+  - Self-contained C++20/CUDA Tensor Core PTX/SASS: dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, Block-128 A8, Dense/MoE/AVX2, `0 B` spills), **`XQ v4.0` + `XQ-KV v2`** (100% wire-compatible with v2.2 / v3.0: `VXQ v2.1` `80..92` & `ATXQ v2` `96..108` across Dense, MoE, CPU AVX2 INT8 offload, `TP=2/4` NVLink, and `DFlash-2`; `TXQ v1` `112..117` across Dense, CPU AVX2 offload, `TP=2/4` NVLink, and `DFlash-2`; zero-barrier 4-warp `VXQ`/`ATXQ` `M=1` `dp4a.u32.s32` + `-kCtrF*sum_a` kernels unlocked for all `cc_maj >= 7`, direct `sm_75+` `VXQ`/`ATXQ` `INT8 IMMA` prefill, 1-launch 32-warp fused `FlashAttn+Rot128`, 144-block decoupled `wo`/`ffn_down` mixed-precision fusion, direct `HMMA.884` `M=2..32`, wide `RMSNorm+Rot128`, `FlashAttn_Glob` tree reduction, and native `--kv-mode xq2|xq3|xq4` `XQ-KV v2` online mean-centered orthonormal `R_128` spherical Lloyd-Max + unbiased QJL KV compression with `SHFL.IDX` 1-cycle LUT, Tensor-Core WMMA FlashPrefill, and batched prefill), Volta `HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` bit-sliced `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + full-rate `FP8 E4M3/128` QMMA, **Hopper `sm_90a`** 3-WG Ping-Pong WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2, and **Blackwell** 5th-gen `tcgen05`/TMEM (`sm_100a/103a`), `mxf4nvf4`, unit-scale `MXFP8` `2.00×`, and hardware 1D TMA Reduce-Add Split-K (`sm_120a/121a`) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
   - Lossless speculative decoding (`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`) and multi-protocol OpenAI / Anthropic / Responses / Ollama HTTP serving with atomic Router Mode hot-swap.
 
 > [!NOTE]
@@ -170,12 +170,12 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# Direct Dense CLI: Continuous Batching, 4-bit FP4-KV, Vision VLM, and Multi-GPU
+# Direct Dense CLI: Continuous Batching, 2/3/4-bit XQ-KV v2 (`xq2|xq3|xq4`) or FP4-KV, Vision VLM, and Multi-GPU
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
 ```
 
 **V100 and Q4_K.** When a single SM70 GPU holds the full model and DFlash and all layer projections use Q4_K, automatic FP16 KV verification shares eight rows across active slots. Steps with more than four active slots skip drafting.

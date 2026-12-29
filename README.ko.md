@@ -43,7 +43,7 @@
   - **6대** 네이티브 아키텍처 팩(`volta`, `turing`, `ampere`, `ada`, `hopper`, `blackwell`)이 단일 팻 바이너리에 함께 컴파일되어 GPU별로 독립 런타임 디스패치됩니다(`RankRoute` + `PerDeviceOnce`, 전역 정적 CUDA 캐시 제로).
   - 범용 `portable` 팩이 Pascal(`sm_61`) 및 미특화 조합의 즉시 실행(`✅ Portable Compat`)을 보장합니다.
 - **외부 추론 프레임워크 의존성 제로 & 아키텍처 전용 양자화 코덱**:
-  - 자체 C++20/CUDA Tensor Core PTX/SASS: 전용 **`FITQ 2.0`**(`Container v2`, 15-code 트렐리스, Block-128 A8, Dense/MoE/AVX2, `0 B` 스필), **`XQ v4.0`**(v2.2 / v3.0과 100% 와이어 호환: `VXQ v2.1` `80..92`·`ATXQ v2` `96..108`의 Dense·MoE·CPU AVX2 오프로드·`TP=2/4` NVLink·`DFlash-2`; `TXQ v1` `112..117`의 Dense·CPU AVX2 오프로드·`TP=2/4` NVLink·`DFlash-2`; 전 `cc_maj >= 7` 해금 무배리어 4-워프 `VXQ`/`ATXQ` `M=1` `dp4a.u32.s32` + `-kCtrF*sum_a` 커널, 1-런치 32-워프 융합 `FlashAttn+Rot128`, 144-블록 디커플링 `wo`/`ffn_down` 혼합 정밀도 융합, 직결 `HMMA.884` `M=2..32`, 와이드 `RMSNorm+Rot128`, `FlashAttn_Glob` 트리 리덕션), Volta `HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` 비트-슬라이스 `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + 풀레이트 `FP8 E4M3/128` QMMA, **Hopper `sm_90a`** 3-WG 핑퐁 WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2, **Blackwell** 5세대 `tcgen05`/TMEM(`sm_100a/103a`), `mxf4nvf4`, 단위 스케일 `MXFP8` `2.00×`, 하드웨어 1D TMA Reduce-Add Split-K(`sm_120a/121a`)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩 내장.
+  - 자체 C++20/CUDA Tensor Core PTX/SASS: 전용 **`FITQ 2.0`**(`Container v2`, 15-code 트렐리스, Block-128 A8, Dense/MoE/AVX2, `0 B` 스필), **`XQ v4.0` + `XQ-KV v2`**(v2.2 / v3.0과 100% 와이어 호환: `VXQ v2.1` `80..92`·`ATXQ v2` `96..108`의 Dense·MoE·CPU AVX2 INT8 오프로드·`TP=2/4` NVLink·`DFlash-2`; `TXQ v1` `112..117`의 Dense·CPU AVX2 오프로드·`TP=2/4` NVLink·`DFlash-2`; 전 `cc_maj >= 7` 해금 무배리어 4-워프 `VXQ`/`ATXQ` `M=1` `dp4a.u32.s32` + `-kCtrF*sum_a` 커널, `sm_75+` 직결 `VXQ`/`ATXQ` `INT8 IMMA` 프리필, 1-런치 32-워프 융합 `FlashAttn+Rot128`, 144-블록 디커플링 `wo`/`ffn_down` 혼합 정밀도 융합, 직결 `HMMA.884` `M=2..32`, 와이드 `RMSNorm+Rot128`, `FlashAttn_Glob` 트리 리덕션, 그리고 네이티브 `--kv-mode xq2|xq3|xq4` `XQ-KV v2` 온라인 평균 중심화 직교 `R_128` 구면 Lloyd-Max + 비편향 QJL KV 압축[`SHFL.IDX` 1-사이클 LUT·Tensor-Core WMMA FlashPrefill·배치 프리필]), Volta `HMMA.884`, Turing `TuringQ TQ4` `IMMA.8832` 비트-슬라이스 `W4A8`/`W4A4`, Ampere `IMMA`/`m16n8k64`, Ada `Ada-Dual-8` `AdaPair-S8` + 풀레이트 `FP8 E4M3/128` QMMA, **Hopper `sm_90a`** 3-WG 핑퐁 WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2, **Blackwell** 5세대 `tcgen05`/TMEM(`sm_100a/103a`), `mxf4nvf4`, 단위 스케일 `MXFP8` `2.00×`, 하드웨어 1D TMA Reduce-Add Split-K(`sm_120a/121a`)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩 내장.
   - 무손실 투기적 디코딩(`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`) 및 원자적 Router 모드 핫스왑을 지원하는 OpenAI / Anthropic / Responses / Ollama 멀티 프로토콜 HTTP 서버.
 
 > [!NOTE]
@@ -170,12 +170,12 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# Dense 전용 직접 CLI: Continuous Batching, 4-bit FP4-KV, 비전 VLM, 멀티-GPU
+# Dense 전용 직접 CLI: Continuous Batching, 2/3/4-bit XQ-KV v2(`xq2|xq3|xq4`) 또는 FP4-KV, 비전 VLM, 멀티-GPU
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
 ```
 
 **V100과 Q4_K** 모델 전체와 DFlash가 SM70 GPU 한 장에 들어가고 모든 레이어의 선형 가중치가 Q4_K이면 FP16 KV 자동 모드는 활성 슬롯에 검증용 8행을 나눠 배정합니다. 활성 슬롯이 5개 이상인 단계에서는 드래프트를 건너뜁니다.

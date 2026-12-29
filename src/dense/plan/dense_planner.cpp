@@ -477,7 +477,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const int ctx = std::max(64, opts.max_context);
   const int slots = std::clamp(opts.max_slots, 1, 32);
   const int spec_pad = std::max(32, opts.spec_window_m) + 8;  // matches kMaxSpecWindow (32) + 8
-  const double elem_bytes = (opts.kv_fp4 || opts.kv_q4_fwht) ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
+  const double elem_bytes =
+      (opts.kv_xq_bits == 2) ? (86.0 / 256.0)
+      : (opts.kv_xq_bits == 3) ? (118.0 / 256.0)
+      : (opts.kv_xq_bits == 4) ? (150.0 / 256.0)
+      : ((opts.kv_fp4 || opts.kv_q4_fwht) ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0));
   const uint64_t eff_drafter_reserve = (opts.spec_window_m > 1 || opts.drafter_loaded) ? opts.drafter_vram_bytes : 0ull;
 
   int active_tp = explicit_tp ? req_tp_world : 1;
@@ -1411,7 +1415,11 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format("--------------------------------------------------------------------------------\n");
   out += std::format(" VRAM Allocation Ledger ({:.2f} / {:.2f} GiB used):\n",
                      gib(p.total_vram_used_bytes), gib(p.usable_vram_budget));
-  const char* kv_lbl = p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16");
+  const char* kv_lbl =
+      (p.opts.kv_xq_bits == 2) ? "XQ-KV2"
+      : (p.opts.kv_xq_bits == 3) ? "XQ-KV3"
+      : (p.opts.kv_xq_bits == 4) ? "XQ-KV4"
+      : (p.opts.kv_fp4 ? "FP4" : (p.opts.kv_fp8_or_q8 ? "INT8" : "FP16"));
   const int disp_slots = std::clamp(p.opts.max_slots, 1, 32);
   if (p.paged_kv_global_blocks > 0) {
     out += std::format("   - {} Paged KV ({}x, pool={} tok) : {:6.1f} MiB  [Saved {:.2f} GiB vs naive {:.2f} GiB FP16 KV!]\n",

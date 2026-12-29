@@ -46,7 +46,8 @@ int print_dense_plan(const std::filesystem::path& path,
                      int max_ctx,
                      int max_slots,
                      bool kv_int8,
-                     bool kv_fp4);
+                     bool kv_fp4,
+                     int kv_xq_bits = 0);
 
 // Executes the full Xceed-Dense CLI (`probe`, `plan`, `kcheck`, `vision-check`, `speedbench`,
 // `quantize`, `run`, `bench`, `bench-serve`, `chat`, `serve`).

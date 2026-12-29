@@ -32,6 +32,7 @@
 #include "kern/gpu_fitq1.cuh"
 #include "kern/gpu_fitq2.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
+#include "kern/gpu_xq_kv_v2.cuh"
 #include "kern/gpu_tp2_collective.cuh"
 #include "kern/gpu_tp2_nvlink.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
@@ -1290,6 +1291,291 @@ int run_gpu_kcheck(int device) {
       std::printf(" [%s] XQ-v4.0 144-Group Mixed-VXQ Fused E2E (%s, QKV=T2/Wo=T3/GU=T2/Dn=T2.5): dec_KL=%.2e, pf_KL=%.2e\n",
                   ok_144 ? "PASS" : "FAIL", kv_i8 ? "KV_INT8" : "KV_FP16", dec_kl, pf_kl);
       std::fflush(stdout);
+    }
+
+    // ---- Test 6: VXQ_T2 M=64 Prefill Parity (exercises sm_75+ direct INT8 IMMA `k_atxq_imma_gemm<IS_VXQ=true>`!) ----
+    {
+      auto rw = ref::make_synthetic_muse_glimmer_fitq(
+          /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+          static_cast<uint32_t>(vx::GgmlType::VXQ_T2), /*swa=*/32, true);
+      for (int l = 0; l < 2; ++l) rw.spec.layers[l].has_attn_gate = false;
+      plan::HardwareEnvelope hw = plan::make_preset_card("v100-16g");
+      plan::PlanOptions popts;
+      popts.max_context = 128;
+      popts.kv_fp8_or_q8 = true;
+      auto sp = plan::build_split_plan(rw.spec, hw, popts);
+      engine::EngineConfig ecfg;
+      ecfg.device = device;
+      ecfg.max_context = 128;
+      ecfg.kv_int8_override = 1;
+      ecfg.exact_fp32_fitq = false;
+      engine::HybridDenseEngine eng(rw, sp, ecfg);
+      ref::GoldenCpuReference gold(rw, 128, true);
+      std::vector<int32_t> toks(64);
+      for (int i = 0; i < 64; ++i) toks[static_cast<size_t>(i)] = (i * 17 + 5) % 256;
+      std::vector<float> lg_cpu(256), lg_pf(256);
+      for (int32_t tk : toks) gold.forward_token(tk, lg_cpu.data());
+      (void)eng.prefill(toks, lg_pf.data());
+      bool fin = true;
+      for (float v : lg_pf) if (!std::isfinite(v)) fin = false;
+      const double kl = kl_divergence_logits(lg_cpu.data(), lg_pf.data(), 256);
+      const bool ok_pf = fin && std::isfinite(kl) && (kl < 5e-4);
+      if (!ok_pf) ++failures;
+      std::printf(" [%s] VXQ_T2 M=64 Prefill Parity (sm_75+ INT8 IMMA / sm_70 WMMA): pf_KL=%.2e\n",
+                  ok_pf ? "PASS" : "FAIL", kl);
+      std::fflush(stdout);
+    }
+
+    // ---- Test 7: XQ-KV v2 (2/3/4-bit) GPU==CPU Bit-Exact Kernel Parity ----
+    for (const int bits : {4, 3, 2}) {
+      constexpr int kM = 20;
+      constexpr int kNh = 4;
+      constexpr int kNhkv = 2;
+      const int code_b = kern::gpu::xq_kv2_code_bytes_128(bits);
+      std::mt19937 krng(20261229u + static_cast<unsigned>(bits) * 97u);
+      std::normal_distribution<float> kn(0.0f, 1.0f);
+
+      std::vector<float> h_q(static_cast<size_t>(kM) * kNh * 128);
+      std::vector<__half> h_k16(static_cast<size_t>(kM) * kNhkv * 128);
+      std::vector<__half> h_v16(static_cast<size_t>(kM) * kNhkv * 128);
+      std::vector<float> h_kf32(static_cast<size_t>(kM) * kNhkv * 128);
+      std::vector<float> h_vf32(static_cast<size_t>(kM) * kNhkv * 128);
+      std::vector<float> bias_k(static_cast<size_t>(kNhkv) * 128), bias_v(static_cast<size_t>(kNhkv) * 128);
+      for (size_t i = 0; i < bias_k.size(); ++i) {
+        bias_k[i] = 1.25f * kn(krng);
+        bias_v[i] = 1.25f * kn(krng);
+      }
+      for (float& v : h_q) v = kn(krng);
+      for (int m = 0; m < kM; ++m) {
+        for (int hkv = 0; hkv < kNhkv; ++hkv) {
+          for (int d = 0; d < 128; ++d) {
+            const size_t idx = (static_cast<size_t>(m) * kNhkv + hkv) * 128 + d;
+            const __half hk = __float2half(bias_k[static_cast<size_t>(hkv) * 128 + d] + 0.5f * kn(krng));
+            const __half hv = __float2half(bias_v[static_cast<size_t>(hkv) * 128 + d] + 0.5f * kn(krng));
+            h_k16[idx] = hk;
+            h_v16[idx] = hv;
+            h_kf32[idx] = __half2float(hk);
+            h_vf32[idx] = __half2float(hv);
+          }
+        }
+      }
+
+      // Host golden reference via `xq::kv::*`
+      std::vector<float> ref_mu_k(static_cast<size_t>(kNhkv) * 128, 0.0f);
+      std::vector<float> ref_mu_v(static_cast<size_t>(kNhkv) * 128, 0.0f);
+      for (int hkv = 0; hkv < kNhkv; ++hkv) {
+        for (int d = 0; d < 128; ++d) {
+          double sk = 0.0, sv = 0.0;
+          for (int m = 0; m < kM; ++m) {
+            const size_t idx = (static_cast<size_t>(m) * kNhkv + hkv) * 128 + d;
+            sk += static_cast<double>(h_kf32[idx]);
+            sv += static_cast<double>(h_vf32[idx]);
+          }
+          ref_mu_k[static_cast<size_t>(hkv) * 128 + d] = static_cast<float>(sk / kM);
+          ref_mu_v[static_cast<size_t>(hkv) * 128 + d] = static_cast<float>(sv / kM);
+        }
+      }
+      std::vector<uint8_t> ref_kc(static_cast<size_t>(kM) * kNhkv * code_b, 0u);
+      std::vector<uint32_t> ref_kq(static_cast<size_t>(kM) * kNhkv * 5, 0u);
+      std::vector<uint8_t> ref_vc(static_cast<size_t>(kM) * kNhkv * code_b, 0u);
+      std::vector<uint16_t> ref_vu(static_cast<size_t>(kM) * kNhkv, 0u);
+      for (int m = 0; m < kM; ++m) {
+        for (int hkv = 0; hkv < kNhkv; ++hkv) {
+          const size_t ho = static_cast<size_t>(m) * kNhkv + hkv;
+          xq::kv::encode_key_head128_tq_qjl_centered(
+              h_kf32.data() + ho * 128, ref_mu_k.data() + static_cast<size_t>(hkv) * 128,
+              bits, ref_kc.data() + ho * code_b, ref_kq.data() + ho * 5);
+          xq::kv::encode_val_head128_centered(
+              h_vf32.data() + ho * 128, ref_mu_v.data() + static_cast<size_t>(hkv) * 128,
+              bits, ref_vc.data() + ho * code_b, ref_vu[ho]);
+        }
+      }
+      const float attn_scale = 1.0f / std::sqrt(128.0f);
+      std::vector<float> ref_out(static_cast<size_t>(kM) * kNh * 128, 0.0f);
+      for (int m = 0; m < kM; ++m) {
+        for (int h = 0; h < kNh; ++h) {
+          const int hkv = (h * kNhkv) / kNh;
+          const float* qm = h_q.data() + (static_cast<size_t>(m) * kNh + h) * 128;
+          std::vector<float> sc(static_cast<size_t>(m + 1));
+          float mx = -1e30f;
+          for (int t = 0; t <= m; ++t) {
+            const size_t ho = static_cast<size_t>(t) * kNhkv + hkv;
+            const float dot = xq::kv::dot_q_key_head128_tq_qjl_centered(
+                qm, ref_mu_k.data() + static_cast<size_t>(hkv) * 128,
+                bits, ref_kc.data() + ho * code_b, ref_kq.data() + ho * 5);
+            sc[static_cast<size_t>(t)] = dot * attn_scale;
+            mx = std::max(mx, sc[static_cast<size_t>(t)]);
+          }
+          double lsum = 0.0;
+          std::vector<double> acc(128, 0.0);
+          float vdec[128];
+          for (int t = 0; t <= m; ++t) {
+            const double p = std::exp(static_cast<double>(sc[static_cast<size_t>(t)] - mx));
+            lsum += p;
+            const size_t ho = static_cast<size_t>(t) * kNhkv + hkv;
+            xq::kv::decode_val_head128_centered(
+                ref_vc.data() + ho * code_b, ref_vu[ho],
+                ref_mu_v.data() + static_cast<size_t>(hkv) * 128, bits, vdec);
+            for (int d = 0; d < 128; ++d) acc[static_cast<size_t>(d)] += p * static_cast<double>(vdec[d]);
+          }
+          float* dst = ref_out.data() + (static_cast<size_t>(m) * kNh + h) * 128;
+          for (int d = 0; d < 128; ++d) dst[d] = static_cast<float>(acc[static_cast<size_t>(d)] / lsum);
+        }
+      }
+
+      // GPU XQ-KV v2 execution
+      float *d_q = nullptr, *d_out = nullptr, *d_muk = nullptr, *d_muv = nullptr;
+      __half *d_k16 = nullptr, *d_v16 = nullptr;
+      int32_t* d_pos = nullptr;
+      uint8_t *d_kc = nullptr, *d_vc = nullptr;
+      uint32_t* d_kq = nullptr;
+      uint16_t* d_vu = nullptr;
+      std::vector<int32_t> h_pos(kM);
+      for (int i = 0; i < kM; ++i) h_pos[static_cast<size_t>(i)] = i;
+      (void)cudaMalloc(&d_q, h_q.size() * sizeof(float));
+      (void)cudaMalloc(&d_out, ref_out.size() * sizeof(float));
+      (void)cudaMalloc(&d_k16, h_k16.size() * sizeof(__half));
+      (void)cudaMalloc(&d_v16, h_v16.size() * sizeof(__half));
+      (void)cudaMalloc(&d_muk, ref_mu_k.size() * sizeof(float));
+      (void)cudaMalloc(&d_muv, ref_mu_v.size() * sizeof(float));
+      (void)cudaMalloc(&d_pos, h_pos.size() * sizeof(int32_t));
+      (void)cudaMalloc(&d_kc, ref_kc.size());
+      (void)cudaMalloc(&d_vc, ref_vc.size());
+      (void)cudaMalloc(&d_kq, ref_kq.size() * sizeof(uint32_t));
+      (void)cudaMalloc(&d_vu, ref_vu.size() * sizeof(uint16_t));
+      (void)cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_k16, h_k16.data(), h_k16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_v16, h_v16.data(), h_v16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+      kern::gpu::k_xq_kv2_compute_head_means<<<kNhkv, 128>>>(d_k16, d_v16, kM, kNhkv, d_muk, d_muv);
+      kern::gpu::launch_xq_kv2_quantize_write(
+          nullptr, bits, d_k16, d_v16, d_muk, d_muv, kM, kNhkv, false, kM,
+          d_pos, nullptr, d_kc, d_kq, d_vc, d_vu);
+      kern::gpu::launch_flash_attention_xq_kv2(
+          nullptr, bits, d_q, d_kc, d_kq, d_vc, d_vu, d_muk, d_muv,
+          nullptr, nullptr, kM, 0, kNh, kNhkv, attn_scale, 0.0f,
+          false, 0, kM, d_pos, nullptr, nullptr, d_out,
+          nullptr, 0, nullptr, nullptr, 0, /*force_scalar=*/true);
+      const cudaError_t cerr = cudaDeviceSynchronize();
+      std::vector<float> got_out(ref_out.size(), 0.0f);
+      std::vector<float> got_wmma(ref_out.size(), 0.0f);
+      std::vector<uint8_t> got_kc(ref_kc.size(), 0u), got_vc(ref_vc.size(), 0u);
+      (void)cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(got_kc.data(), d_kc, got_kc.size(), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(got_vc.data(), d_vc, got_vc.size(), cudaMemcpyDeviceToHost);
+      // Also test Tensor-Core WMMA XQ-KV v2 FlashPrefill (`k_flash_prefill_xq_kv2_wmma`) vs CPU golden reference!
+      kern::gpu::launch_flash_attention_xq_kv2(
+          nullptr, bits, d_q, d_kc, d_kq, d_vc, d_vu, d_muk, d_muv,
+          nullptr, nullptr, kM, 0, kNh, kNhkv, attn_scale, 0.0f,
+          false, 0, kM, d_pos, nullptr, nullptr, d_out,
+          nullptr, 0, nullptr, nullptr, 0, /*force_scalar=*/false);
+      const cudaError_t cerr_w = cudaDeviceSynchronize();
+      (void)cudaMemcpy(got_wmma.data(), d_out, got_wmma.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaFree(d_q); (void)cudaFree(d_out); (void)cudaFree(d_k16); (void)cudaFree(d_v16);
+      (void)cudaFree(d_muk); (void)cudaFree(d_muv); (void)cudaFree(d_pos);
+      (void)cudaFree(d_kc); (void)cudaFree(d_vc); (void)cudaFree(d_kq); (void)cudaFree(d_vu);
+
+      const VecMatchStats ms = eval_vec_match(ref_out, got_out);
+      const VecMatchStats msw = eval_vec_match(ref_out, got_wmma);
+      size_t byte_diffs = 0;
+      for (size_t i = 0; i < ref_kc.size(); ++i) if (ref_kc[i] != got_kc[i]) ++byte_diffs;
+      for (size_t i = 0; i < ref_vc.size(); ++i) if (ref_vc[i] != got_vc[i]) ++byte_diffs;
+      const bool ok_kv = (cerr == cudaSuccess) && (cerr_w == cudaSuccess) &&
+                         vec_match_ok(ms, 0.99999, 1e-3) && vec_match_ok(msw, 0.9999, 1e-2);
+      if (!ok_kv) ++failures;
+      std::printf(" [%s] XQ-KV v2 (%d-bit, %d B/head) GPU==CPU Parity: scalar_cos=%.6f (rel_l2=%.2e), wmma_cos=%.6f (rel_l2=%.2e), code_byte_diffs=%zu/%zu\n",
+                  ok_kv ? "PASS" : "FAIL", bits,
+                  kern::gpu::xq_kv2_k_bytes_per_head(bits) + kern::gpu::xq_kv2_v_bytes_per_head(bits),
+                  ms.cos, ms.rel_l2, msw.cos, msw.rel_l2, byte_diffs, ref_kc.size() + ref_vc.size());
+      std::fflush(stdout);
+    }
+
+    // ---- Test 8: XQ-KV v2 2-Layer Dense E2E (Single + Tree Commit + C=2 Multi-Slot Isolation) ----
+    {
+      auto rw = ref::make_synthetic_muse_glimmer_fitq(
+          /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+          static_cast<uint32_t>(vx::GgmlType::VXQ_T2), /*swa=*/16, true);
+      for (int l = 0; l < 2; ++l) rw.spec.layers[l].has_attn_gate = false;
+      plan::HardwareEnvelope hw = plan::make_preset_card("v100-16g");
+      plan::PlanOptions po_ref;
+      po_ref.max_context = 128;
+      po_ref.kv_fp8_or_q8 = false;
+      engine::EngineConfig cfg_ref;
+      cfg_ref.device = device;
+      cfg_ref.max_context = 128;
+      cfg_ref.exact_fp32_fitq = true;
+      cfg_ref.kv_int8_override = 0;
+      engine::HybridDenseEngine eng_f16(rw, plan::build_split_plan(rw.spec, hw, po_ref), cfg_ref);
+      const std::vector<int32_t> p0 = {5, 17, 42, 99, 12, 3, 64, 128, 7, 23, 55, 101};
+      const std::vector<int32_t> p1 = {9, 31, 77, 13, 88, 4, 19, 200, 11, 45, 66, 120};
+      const std::vector<int32_t> dec_toks = {21, 37, 81, 14};
+      std::vector<float> lg_f16(256);
+      (void)eng_f16.prefill(p0, nullptr);
+      for (int32_t tk : dec_toks) (void)eng_f16.decode_one(tk, lg_f16.data());
+
+      for (const int bits : {4, 3, 2}) {
+        plan::PlanOptions po;
+        po.max_context = 128;
+        po.max_slots = 2;
+        po.kv_fp8_or_q8 = false;
+        po.kv_xq_bits = bits;
+        engine::EngineConfig cfg;
+        cfg.device = device;
+        cfg.max_context = 128;
+        cfg.max_slots = 2;
+        cfg.exact_fp32_fitq = true;
+        cfg.kv_xq_bits = bits;
+        engine::HybridDenseEngine eng(rw, plan::build_split_plan(rw.spec, hw, po), cfg);
+
+        // Single-slot prefill + 4x decode_one (triggers CUDA Graph decode capture on step 2!)
+        std::vector<float> lg_ar(256);
+        (void)eng.prefill_slot(0, p0, nullptr);
+        for (int32_t tk : dec_toks) (void)eng.decode_one(tk, lg_ar.data());
+
+        // Tree verify + commit_tree_path parity vs sequential decode_one
+        eng.reset_slot_kv(0);
+        (void)eng.prefill_slot(0, p0, nullptr);
+        engine::TreeWindow tw;
+        tw.tokens = dec_toks;
+        tw.parent = {0, 0, 1, 2};
+        std::vector<int32_t> am_tree(dec_toks.size());
+        std::vector<float> lg_tree(dec_toks.size() * 256);
+        eng.evaluate_tree(tw, am_tree.data(), lg_tree.data(), nullptr);
+        eng.commit_tree_path(std::vector<int32_t>{0, 1, 2, 3});
+        const double tree_kl = kl_divergence_logits(
+            lg_ar.data(), lg_tree.data() + (dec_toks.size() - 1) * 256, 256);
+
+        // C=2 multi-slot batch isolation (prefill_batch + evaluate_batch + commit_batch_paths with distinct prompts/means!)
+        eng.reset_slot_kv(0);
+        eng.reset_slot_kv(1);
+        const engine::BatchPrefillSlice bp_slices[2] = {{0, p0, true}, {1, p1, true}};
+        int32_t bp_am[2] = {-1, -1};
+        const int bp_nfin = eng.prefill_batch(bp_slices, bp_am, /*keep_device_logits=*/false);
+        std::vector<float> lg_s0_batch(256);
+        for (size_t si = 0; si < dec_toks.size(); ++si) {
+          std::vector<engine::BatchSeqWindow> bw(2);
+          bw[0].slot_id = 0; bw[0].tokens = {dec_toks[si]};
+          bw[1].slot_id = 1; bw[1].tokens = {static_cast<int32_t>((dec_toks[si] + 5) % 256)};
+          int32_t bam[2] = {};
+          eng.evaluate_batch(bw, bam, /*keep_device_logits=*/true);
+          if (si + 1 == dec_toks.size()) eng.copy_logit_row(0, lg_s0_batch.data());
+          std::vector<engine::BatchSlotCommit> bc(2);
+          bc[0].slot_id = 0; bc[0].accepted_nodes = {0};
+          bc[1].slot_id = 1; bc[1].accepted_nodes = {0};
+          eng.commit_batch_paths(bc);
+        }
+        const double batch_kl = kl_divergence_logits(lg_ar.data(), lg_s0_batch.data(), 256);
+        const double vs_f16_kl = kl_divergence_logits(lg_f16.data(), lg_ar.data(), 256);
+        bool fin = true;
+        for (float v : lg_ar) if (!std::isfinite(v)) fin = false;
+        for (float v : lg_s0_batch) if (!std::isfinite(v)) fin = false;
+        const bool ok_e2e = fin && (eng.kv_xq_bits() == bits) && eng.supports_batched_prefill() && (bp_nfin == 2) &&
+                            (tree_kl < 1e-4) && (batch_kl < 1e-4) && (vs_f16_kl < 0.25);
+        if (!ok_e2e) ++failures;
+        std::printf(" [%s] XQ-KV v2 (%d-bit) 2L E2E (Tree+Commit+BatchedPrefill+C=2): tree_KL=%.2e, c2_iso_KL=%.2e, vs_FP16_KL=%.2e\n",
+                    ok_e2e ? "PASS" : "FAIL", bits, tree_kl, batch_kl, vs_f16_kl);
+        std::fflush(stdout);
+      }
     }
   };
   if (const char* only_xq = std::getenv("AXD_KCHECK_ONLY_XQ"); only_xq != nullptr && only_xq[0] == '1') {

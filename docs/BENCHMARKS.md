@@ -327,5 +327,63 @@ All `XQ v4.0` checkpoints are **100% wire-compatible with XQ v2.2 / v3.0** (`VXQ
 **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, Windows 11 WDDM, MSVC 19.44 `/W4 /WX` + CUDA 12.9, `gemma4-12b`)**:
 - `VXQ_T2`: `65.92 → 69.46 tok/s` (`+5.4%`) · `ATXQ_T2`: `67.47 → 67.97 tok/s` (`+0.7%`).
 
+### 5.9 XQ v4.0 Consumer Ampere (`sm_86`), Native `XQ-KV v2`, & 176B MoE `VXQ_T2.0` Production Verification
+
+All changes are verified with `0` warnings / `0` errors on both Linux 7-arch CUDA (`-Werror`, `sm_70;75;80;86;89;90a;120a`) and Windows 11 MSVC 19.44 (`/W4 /WX` + CUDA 12.9 `sm_86`): `AXD_KCHECK_ONLY_XQ=1 vx dense kcheck` passes **`35/35` (`0` failures)** on `Tesla V100-SXM2-16GB` (`sm_70`), and the full `vx.exe dense kcheck --device 0` suite passes with **`0` failures** on `GeForce RTX 3060 12GB` (`sm_86`, including `VXQ_T2 M=64` IMMA parity `pf_KL=1.25e-05`, `XQ-KV v2` `scalar_cos=1.000000` / `wmma_cos=1.000000`, `code_byte_diffs=0`, and `2L E2E Tree+Commit+BatchedPrefill+C=2` `c2_iso_KL=0.00e+00`).
+
+#### 5.9.1 Consumer Ampere `sm_86` 4-Way `XQ v4.0` Runtime & Direct `INT8 IMMA` Prefill (`GeForce RTX 3060 12GB`)
+
+Hardware & conditions: `NVIDIA GeForce RTX 3060 12GB` (`sm_86`, 28 SMs, `339.2 GB/s` GDDR6 read, Windows 11 WDDM, `5.25 GiB` usable VRAM guard), `Qwen3-8B XQ v4.0`, `INT8 KV` (`ctx=4096` / `max-tokens=128` for `M=1`; `ctx=1024` / `max-tokens=64` for `C=16`), `sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3. Unlocking direct `sm_75+` `VXQ` `INT8 IMMA` prefill (`0 B` weight SMEM, `0` spills) raises `V4_A2 VXQ_T2.0` `4K` pure prefill **`9.92×`** (`208.5 → 2,067.3 tok/s`).
+
+| Configuration (`Qwen3-8B XQ v4.0`, `RTX 3060 12GB`) | GGUF Size | `M=1` Decode EN / KO (`tok/s`) | `C=16 ctx=1024` (`agg / pure_dec`, `TTFT`) | `4K / 16K` Pure Prefill (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`V4_A2` `VXQ_T2.0` + `VXQ_T4F` LMH** | `2.640 GiB` | **`113.64`** (`114.19` FP16 KV) / `104.86` | `501.78 / 669.02` (`33.4 ms`) | **`2,067.3 / 1,557.0`** (`9.92×` vs. `208.5`) |
+| **`ATXQ_T2.0` + `ATXQ_T4F` LMH** | `2.640 GiB` | `105.97` / `104.74` | **`689.89 / 972.69`** (`27.6 ms`, `+45.4%`) | **`2,345.1 / 1,716.5`** (`+13.4% / +10.2%`) |
+| **`V4_B2` 144-Block Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | `2.741 GiB` | `108.34` / **`107.01`** | `522.09 / 698.60` (`32.4 ms`) | **`2,039.1 / 1,558.1`** (`32K`: `1,175.7`*) |
+| **`V4_C2` Mixed-`TXQ` `2.125` + `VXQ_T4F` LMH** | `2.639 GiB` | `78.99` / `76.25` | `547.60 / 734.19` (`31.0 ms`) | **`2,124.8 / 1,577.6`** |
+
+*\*`V4_B2` `32K` pure prefill (`ctx=32832`, `INT8 KV`, `4.67 / 5.28 GiB` VRAM) measured Best-of-2 (`4K / 16K / 32K = 2,074.5 / 1,557.9 / 1,175.7 tok/s`).*
+
+#### 5.9.2 Native `XQ-KV v2` (`--kv-mode xq2 | xq3 | xq4`) Real-Silicon Speed & VRAM Compression (`Qwen3-8B V4_B2`)
+
+`XQ-KV v2` applies online mean-centered orthonormal `R_128` (`H_128 * D_s`) rotation, spherical Beta Lloyd-Max (`2/3/4`-bit), and 1-bit unbiased QJL (`86 / 118 / 150 B` per `128`-dim K+V head vs. `512 B` FP16 = `-83.2% / -77.0% / -70.7%`), accelerated by 1-cycle `SHFL.IDX` warp-register centroid LUTs, Warp-0 hoisted `q_rot/sq`, coalesced KV loads, true batched prefill (`k_xq_kv2_compute_head_means_batch`), universal Anti-Stagger Burst Coalescing, and `sm_70..sm_120a` Tensor-Core `WMMA` FlashPrefill (`k_flash_prefill_xq_kv2_wmma` via exact QJL symmetric-orthogonal adjoint `sq^T s_k = q_rot^T (D (H s_k))`, `29.25 KiB` SMEM, `wmma_cos = 1.000000`).
+
+**Volta `sm_70` (`Tesla V100-SXM2-16GB`, 100% Idle GPU, `Qwen3-8B V4_B2`, `sparkDash code_c1` `max-tokens=128` & `code_c16` `max-tokens=64`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3; `FP16/INT8` prefill Best-of-2, `XQ-KV` WMMA prefill Best-of-3)**:
+
+| KV Mode (`Bytes / 128-d K+V`) | `M=1` KV (`ctx=4096`) | `M=1` Decode (`tok/s`) | `C=16 ctx=4096` KV (`65,536` tok) | `C=16 ctx=4096` (`agg / pure_dec`, `TTFT`) | `4K / 16K / 32K` Prefill (`tok/s`, `ctx=32832` KV) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `FP16` (`512 B`, `0%`) | `581.6 MiB` | `228.14` | `9,306.0 MiB` | `856.42 / 1,143.84` (`19.6 ms`) | `3,686.8 / 2,583.7 / 1,876.7` (`4,622.6 MiB`) |
+| `INT8` (`256 B`, `-48.4%`) | `299.9 MiB` | `217.73` | `4,798.4 MiB` | `865.91 / 1,159.14` (`19.6 ms`) | `3,655.9 / 2,554.6 / 1,854.8` (`2,383.5 MiB`) |
+| `FP4` (`136 B`, `-71.9%`) | `163.6 MiB` | `164.34` | `2,617.3 MiB` | `378.72 / 1,063.56` (`109.7 ms`) | — |
+| **`XQ-KV4`** (`150 B`, **`-70.7%`**) | `170.4 MiB` | **`185.86`** (`+60.5%`†) | `2,726.4 MiB` (`-6.34 GiB`) | **`790.30 / 1,068.99`** (`21.8 ms`) | **`2,694.2 / 1,400.1 / 842.3`** (`1,354.3 MiB`) |
+| **`XQ-KV3`** (`118 B`, **`-77.0%`**) | `134.0 MiB` | **`185.13`** (`+30.6%`†) | `2,144.7 MiB` (`-6.91 GiB`) | **`784.69 / 1,054.36`** (`21.6 ms`) | **`2,609.9 / 1,324.5 / 764.9`** (`1,065.4 MiB`) |
+| **`XQ-KV2`** (`86 B`, **`-83.2%`**) | **`97.7 MiB`** | **`188.86`** (`+13.6%`†) | **`1,563.1 MiB`** (`-7.47 GiB`) | **`800.70 / 1,085.84`** (`21.7 ms`, `95.0%` FP16) | **`2,699.7 / 1,348.6 / 785.2`** (`776.5 MiB`) |
+
+*†`M=1` gains on identical `V4_B2` checkpoint vs. pre-`SHFL.IDX` baseline (`115.77 / 141.76 / 166.29 tok/s`). `C=16` gains vs. pre-batched-prefill/anti-stagger baseline (`362.47 / 357.43 / 365.48` agg; `394.78 / 388.80 / 398.05` pure dec; `111.0 / 111.7 / 110.5 ms` TTFT): **`2.18–2.20×` aggregate**, **`2.71–2.73×` pure decode**, **`5.1×` lower TTFT**.*
+
+**Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, Desktop `5.27 GiB` Usable VRAM Guard, `Qwen3-8B V4_B2`, `sparkDash code_c1 / code_c16` `max-tokens=64`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3; `4K/16K/32K` prefill Best-of-2)**:
+
+| KV Mode | `M=1` Decode (`ctx=4096`) | `C=16 ctx=4096` (`5.27 GiB` VRAM Budget) | `C=16 ctx=1024` (`agg / pure_dec`, `TTFT`) | `4K / 16K / 32K` Prefill (`ctx=32832`, Total VRAM) |
+| :--- | ---: | ---: | ---: | ---: |
+| `FP16` | `111.51` | **OOM** (`required >= 9.57 GiB`) | — | **OOM** (`4,622.6 MiB` KV, `10/36` attn layers) |
+| `INT8` | `109.98` | **OOM** (`4,798.4 MiB` KV, `9/36` attn layers) | `522.09 / 698.60` (`32.4 ms`, `3.67 GiB`) | `2,074.5 / 1,557.9 / 1,175.7` (`4.67 GiB`) |
+| `FP4` | `102.55` | `418.36 / 633.16` (`53.4 ms`, `5.02 GiB`) | `415.16 / 621.96` (`52.8 ms`, `3.12 GiB`) | — |
+| **`XQ-KV4`** | **`100.69`** | **`458.64 / 626.77`** (`37.7 ms`, `5.13 GiB`) | `451.84 / 627.61` (`39.9 ms`, `3.15 GiB`) | `1,348.3 / 588.3 / 335.7` (`3.66 GiB`) |
+| **`XQ-KV3`** | **`104.27`** | **`447.48 / 618.62`** (`39.8 ms`, `4.56 GiB`) | `446.53 / 614.11` (`39.5 ms`, `3.00 GiB`) | `1,331.6 / 583.9 / 334.6` (`3.38 GiB`) |
+| **`XQ-KV2`** | **`104.57`** (`95.1%` INT8) | **`458.17 / 633.51`** (`38.9 ms`, **`3.99 GiB`**, `1.28 GiB` free) | **`459.37 / 636.89`** (`39.2 ms`, `2.86 GiB`) | `1,327.7 / 582.9 / 333.7` (`3.10 GiB`) |
+
+#### 5.9.3 Large-Scale 176B MoE `VXQ_T2.0` Pilot & AVX2 INT8 CPU Offload (`Qwen3.8-Flash-Next`, 48L × 512 Experts)
+
+Quantizing all `24,576` routed experts (`48 × 512`) of `Qwen3.8-Flash-Next` (176B MoE) to `VXQ_T2.0` (`2.125 bpw`, zero healing) compresses expert weights **`4.0×`** (`128.35 GB` `Q8_0` → **`32.09 GB`** `VXQ_T2.0`), fitting **100% of all routed experts in `3× Tesla V100-SXM2-16GB` (`48 GB` VRAM, `0` misses)** while unlocking AVX2 INT8 `VXQ`/`ATXQ` CPU offload (`VX_FITQ_CPU_I8=1`) for single-GPU RAM-offload deployments (`sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, `--gen 64`, `T=0.0`):
+
+| Configuration (`Qwen3.8-Flash-Next` 176B MoE, `sparkDash` / `sparkDash-KO`) | Expert Residency / Hit Rate | Cold 64-tok (`tok/s`) | Warm Bench (`tok/s`) | Notes |
+| :--- | :--- | ---: | ---: | :--- |
+| `Q8_0` Teacher Reference (`3× V100 16GB --gpu-mode pp`, `128.35 GB` experts) | `7,654` VRAM + `16,922` RAM (`0.8610`) | `8.01` (EN) | `32.62` | `load 2,051.6 s`; `4.0×` larger expert footprint |
+| `VXQ_T2.0` `1× V100 16GB` + EPYC RAM (`FP32` CPU act, `int8 0/467`) | `8,220` VRAM + `16,356` RAM (`0.9496`) | `39.33` (EN) | `50.01` | Pre-`VX_FITQ_CPU_I8` baseline (`32.09 GB` experts) |
+| **`VXQ_T2.0` `1× V100 16GB` + EPYC RAM (`VX_FITQ_CPU_I8=1`, `int8 5/5`)** | `8,220` VRAM + `16,356` RAM (`0.9503`) | **`44.98`** (EN, **`+14.4%`**, `5.62×` vs. `Q8_0`) | **`51.01`** | 64 tokens **100% bit-identical** to `3× V100` Full-VRAM |
+| **`VXQ_T2.0` `3× V100 16GB` Hybrid (`PP[0,17) -> TP-EP-2[17,48)`)** | **`24,576 / 24,576` VRAM (`1.0000`, `0` misses)** | **`73.66`** (EN, **`9.20×`** vs. `Q8_0`) / `60.39` (KO) | **`74.79`** / `54.53` | `M=1` fastest 3-card layout |
+| **`VXQ_T2.0` `3× V100 16GB` Pure PP (`--gpu-mode pp`, `M=1`)** | **`24,576 / 24,576` VRAM (`1.0000`, `0` misses)** | **`62.55`** (EN, **`7.81×`** vs. `Q8_0`) / **`62.64`** (KO) | **`63.18`** / **`62.53`** | `load 65.8 s` (`31.2×` faster); `3.60–4.29 GB` free/GPU; **51/51** consecutive Python body tokens identical to `Q8_0` Teacher |
+| **`VXQ_T2.0` `3× V100 16GB` Pure PP (`--gpu-mode pp`, `C=16` EN `code_c16`)** | **`24,576 / 24,576` VRAM (`1.0000`, `0` misses)** | **`181.82`** (`921` tok / `5.066 s`) | — | **`14.7×`** vs. spilled hybrid `12.34 tok/s`; `2.90–3.83 GB` free VRAM / GPU |
+
 > [!NOTE]
-> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 / v4.0 real-silicon verification logs).
+> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 / v4.0 / XQ-KV v2 / 176B MoE real-silicon verification logs).

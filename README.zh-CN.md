@@ -43,7 +43,7 @@
   - 全部 **6** 个原生架构包（`volta`、`turing`、`ampere`、`ada`、`hopper`、`blackwell`）编译进同一多架构二进制并在运行时按 GPU 独立调度（`RankRoute` + `PerDeviceOnce`，零全局静态 CUDA 缓存）。
   - 通用 `portable` 包开箱支持 Pascal（`sm_61`）及非特化组合（`✅ Portable Compat`）。
 - **零外部运行时框架与专用量化编解码器**：
-  - 纯自包含 C++20/CUDA Tensor Core PTX/SASS：专用 **`FITQ 2.0`**（`Container v2`、15-code 格状量化、Block-128 A8、Dense/MoE/AVX2、`0 B` 溢出）、**`XQ v4.0`**（与 v2.2 / v3.0 100% 线格式兼容：`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` 覆盖 Dense、MoE、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`；`TXQ v1` `112..117` 覆盖 Dense、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`；向全 `cc_maj >= 7` 解锁无屏障 4-warp `VXQ`/`ATXQ` `M=1` `dp4a.u32.s32` + `-kCtrF*sum_a` 内核、单次启动 32-warp 融合 `FlashAttn+Rot128`、144 块解耦 `wo`/`ffn_down` 混合精度融合、直连 `HMMA.884` `M=2..32`、宽 `RMSNorm+Rot128` 与 `FlashAttn_Glob` 树归约）、Volta `HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` 位切片 `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + 全速 `FP8 E4M3/128` QMMA、**Hopper `sm_90a`** 3-WG 乒乓 WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2、**Blackwell** 第 5 代 `tcgen05`/TMEM（`sm_100a/103a`）、`mxf4nvf4`、单位缩放 `MXFP8` `2.00×` 与硬件 1D TMA Reduce-Add Split-K（`sm_120a/121a`）以及三层 `VRAM ↔ RAM ↔ NVMe SSD` 卸载。
+  - 纯自包含 C++20/CUDA Tensor Core PTX/SASS：专用 **`FITQ 2.0`**（`Container v2`、15-code 格状量化、Block-128 A8、Dense/MoE/AVX2、`0 B` 溢出）、**`XQ v4.0` + `XQ-KV v2`**（与 v2.2 / v3.0 100% 线格式兼容：`VXQ v2.1` `80..92` 与 `ATXQ v2` `96..108` 覆盖 Dense、MoE、CPU AVX2 INT8 卸载、`TP=2/4` NVLink 与 `DFlash-2`；`TXQ v1` `112..117` 覆盖 Dense、CPU AVX2 卸载、`TP=2/4` NVLink 与 `DFlash-2`；向全 `cc_maj >= 7` 解锁无屏障 4-warp `VXQ`/`ATXQ` `M=1` `dp4a.u32.s32` + `-kCtrF*sum_a` 内核、`sm_75+` 直连 `VXQ`/`ATXQ` `INT8 IMMA` 预填充、单次启动 32-warp 融合 `FlashAttn+Rot128`、144 块解耦 `wo`/`ffn_down` 混合精度融合、直连 `HMMA.884` `M=2..32`、宽 `RMSNorm+Rot128`、`FlashAttn_Glob` 树归约，以及原生 `--kv-mode xq2|xq3|xq4` `XQ-KV v2` 在线均值中心化正交 `R_128` 球面 Lloyd-Max + 无偏 QJL KV 压缩〔`SHFL.IDX` 单周期 LUT、Tensor-Core WMMA FlashPrefill 与批量预填充〕）、Volta `HMMA.884`、Turing `TuringQ TQ4` `IMMA.8832` 位切片 `W4A8`/`W4A4`、Ampere `IMMA`/`m16n8k64`、Ada `Ada-Dual-8` `AdaPair-S8` + 全速 `FP8 E4M3/128` QMMA、**Hopper `sm_90a`** 3-WG 乒乓 WGMMA + TMA 2D + 228 KiB FA3/MLA + `W4A8-FP8` + PDL + 50 MiB L2、**Blackwell** 第 5 代 `tcgen05`/TMEM（`sm_100a/103a`）、`mxf4nvf4`、单位缩放 `MXFP8` `2.00×` 与硬件 1D TMA Reduce-Add Split-K（`sm_120a/121a`）以及三层 `VRAM ↔ RAM ↔ NVMe SSD` 卸载。
   - 无损推测解码（`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`DFly2.1`/`Suffix 2.0`）与 OpenAI / Anthropic / Responses / Ollama 多协议 HTTP 服务及原子 Router Mode 热切换。
 
 > [!NOTE]
@@ -170,12 +170,12 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# 直接调用 Dense CLI：连续批处理、4-bit FP4-KV、多模态视觉与多 GPU
+# 直接调用 Dense CLI：连续批处理、2/3/4-bit XQ-KV v2（`xq2|xq3|xq4`）或 FP4-KV、多模态视觉与多 GPU
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
 ```
 
 **V100 与 Q4_K。** 当单张 SM70 GPU 装下完整模型和 DFlash 且所有层线性投影均使用 Q4_K 时，FP16 KV 自动验证模式会在活跃槽位之间共享 8 行验证预算；活跃槽位超过 4 个的步骤会跳过草稿生成。

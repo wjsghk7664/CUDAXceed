@@ -1273,7 +1273,7 @@ __global__ void __launch_bounds__(64) k_atxq_dp4a_gemv(
 //   - `sm_75` : single-buffered synchronous `uint4` XOR-swizzled `X` (<=8.5 KiB SMEM -> 6-7 CTAs/SM in 64 KiB!) + `ldmatrix` + 4x `m8n8k16`
 //   - `WARPS_K == 1`: 64 rows/CTA (`64x64` Prefill w/ L2 Tile Swizzle GROUP_M=4)
 //   - `WARPS_K == 2` (`NT_W <= 2`, `M <= 16`): 32 rows/CTA x 2 split-K warps (2x CTAs on Wo/Down/QKV, 0 global atomics!)
-template <int TIER_IDX, int NT_W, int WARPS_K, typename ActT, typename OutSegT>
+template <int TIER_IDX, int NT_W, int WARPS_K, typename ActT, typename OutSegT, bool IS_VXQ = false>
 __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
     const uint8_t* __restrict__ W_aligned, int N, int nb,
     const ActT* __restrict__ Xq, int M,
@@ -1455,8 +1455,15 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
 
     if (valid_m && b < nb) {
       uint32_t qw0[8], qw1[8];
-      xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w0_cur, xq::atxq::prev_chain_lane(lane), t_id == 0, qw0);
-      xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w1_cur, xq::atxq::prev_chain_lane(lane), t_id == 0, qw1);
+      if constexpr (IS_VXQ) {
+        xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(
+            w0_cur, xq::vxq::prev_chain_lane(lane), xq::vxq::lane_quadpair(lane) == 0, qw0);
+        xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(
+            w1_cur, xq::vxq::prev_chain_lane(lane), xq::vxq::lane_quadpair(lane) == 0, qw1);
+      } else {
+        xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w0_cur, xq::atxq::prev_chain_lane(lane), t_id == 0, qw0);
+        xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w1_cur, xq::atxq::prev_chain_lane(lane), t_id == 0, qw1);
+      }
 #pragma unroll
       for (int s8 = 0; s8 < 8; ++s8) {
         qw0[s8] = xq::u8x4_to_s8x4(TIER_IDX, qw0[s8]);
@@ -1471,7 +1478,26 @@ __global__ void __launch_bounds__(128, (NT_W <= 2 ? 5 : 3)) k_atxq_imma_gemm(
 
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
-        const uint32_t a0 = qw0[2 * ks], a1 = qw1[2 * ks], a2 = qw0[2 * ks + 1], a3 = qw1[2 * ks + 1];
+        uint32_t a0, a1, a2, a3;
+        if constexpr (IS_VXQ) {
+          const int base_st = (ks >= 2) ? 4 : 0;
+          const int q_lo = (ks & 1) ? 2 : 0;
+          const int src_lo = xq::vxq::make_lane(g_id, q_lo);
+          const int src_hi = xq::vxq::make_lane(g_id, q_lo + 1);
+          auto fetch_vxq = [&](const uint32_t qw[8], int sl) -> uint32_t {
+            const uint32_t v0 = __shfl_sync(0xFFFFFFFFu, qw[base_st + 0], sl);
+            const uint32_t v1 = __shfl_sync(0xFFFFFFFFu, qw[base_st + 1], sl);
+            const uint32_t v2 = __shfl_sync(0xFFFFFFFFu, qw[base_st + 2], sl);
+            const uint32_t v3 = __shfl_sync(0xFFFFFFFFu, qw[base_st + 3], sl);
+            return (t_id == 0) ? v0 : ((t_id == 1) ? v1 : ((t_id == 2) ? v2 : v3));
+          };
+          a0 = fetch_vxq(qw0, src_lo);
+          a1 = fetch_vxq(qw1, src_lo);
+          a2 = fetch_vxq(qw0, src_hi);
+          a3 = fetch_vxq(qw1, src_hi);
+        } else {
+          a0 = qw0[2 * ks]; a1 = qw1[2 * ks]; a2 = qw0[2 * ks + 1]; a3 = qw1[2 * ks + 1];
+        }
         if constexpr (NT_W == 1) {
           uint32_t xb0, xb1;
           const int c16_swz = (ks * 2 + b2_k16) ^ (b2_r_off & 7);

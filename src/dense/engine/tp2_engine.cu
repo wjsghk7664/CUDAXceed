@@ -2225,6 +2225,9 @@ struct GgufTpState {
       if (ls.is_sliding) { any_sliding_layers = true; break; }
     }
 
+    if (cfg.kv_xq_bits != 0) {
+      vx::fail("Tp2Impl: --kv-mode xq{} is currently supported on single-GPU / PP models only (use --pp for multi-GPU)", cfg.kv_xq_bits);
+    }
     if (cfg.kv_int8_override >= 0) {
       kv_fmt = (cfg.kv_int8_override != 0) ? kKvFmtInt8 : kKvFmtFp16;
     } else if (!cfg.exact_fp32_fitq && plan.opts.kv_fp8_or_q8) {
