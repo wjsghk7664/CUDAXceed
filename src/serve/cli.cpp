@@ -252,6 +252,14 @@ std::vector<std::string> split_lines(std::string_view s) {
   return out;
 }
 
+int parse_dense_xq_kv_bits(std::string_view raw) {
+  const std::string kvm = to_lower_copy(raw);
+  if (kvm == "xq2" || kvm == "xq-kv2" || kvm == "xq_kv2" || kvm == "kv-xq2" || kvm == "kv_xq2") return 2;
+  if (kvm == "xq3" || kvm == "xq-kv3" || kvm == "xq_kv3" || kvm == "kv-xq3" || kvm == "kv_xq3") return 3;
+  if (kvm == "xq4" || kvm == "xq-kv4" || kvm == "xq_kv4" || kvm == "kv-xq4" || kvm == "kv_xq4") return 4;
+  return 0;
+}
+
 std::string normalize_kv_mode_alias_value(std::string_view raw) {
   std::string kvm = to_lower_copy(raw);
   if (kvm == "int8" || kvm == "q8" || kvm == "fp8") return "i8";
@@ -259,6 +267,9 @@ std::string normalize_kv_mode_alias_value(std::string_view raw) {
   if (kvm == "fp4" || kvm == "nvfp4" || kvm == "nvfp4-raw" || kvm == "nvfp4_raw" ||
       kvm == "nvfp4-fwht" || kvm == "nvfp4_fwht") {
     return "q4";
+  }
+  if (const int xq_bits = parse_dense_xq_kv_bits(kvm); xq_bits > 0) {
+    return "xq" + std::to_string(xq_bits);
   }
   return kvm;
 }
@@ -3433,12 +3444,17 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     bool kv_int8 = true;
     int kv_xq_bits = 0;
     if (a.has("kv")) {
-      const std::string kv_s = a.get("kv");
-      if (kv_s == "q4" || kv_s == "k8v4") { kv_fp4 = true; kv_int8 = false; }
-      else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") { kv_fp4 = false; kv_int8 = false; }
-      else if (kv_s == "xq2" || kv_s == "xq-kv2" || kv_s == "xq_kv2") { kv_xq_bits = 2; kv_int8 = false; }
-      else if (kv_s == "xq3" || kv_s == "xq-kv3" || kv_s == "xq_kv3") { kv_xq_bits = 3; kv_int8 = false; }
-      else if (kv_s == "xq4" || kv_s == "xq-kv4" || kv_s == "xq_kv4") { kv_xq_bits = 4; kv_int8 = false; }
+      const std::string kv_s = normalize_kv_mode_alias_value(a.get("kv"));
+      if (const int xq_bits = parse_dense_xq_kv_bits(kv_s); xq_bits > 0) {
+        kv_xq_bits = xq_bits;
+        kv_int8 = false;
+      } else if (kv_s == "q4" || kv_s == "k8v4") {
+        kv_fp4 = true;
+        kv_int8 = false;
+      } else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") {
+        kv_fp4 = false;
+        kv_int8 = false;
+      }
     } else if (sel.mode == kern::Mode::Exact) {
       kv_int8 = false;
     }
@@ -5333,7 +5349,14 @@ int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) 
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
-      if (!kv_str.empty() && kv_str != "auto" && !parse_kv_mode(kv_str).has_value()) {
+      const bool dense_plan_xq_ok =
+#if defined(CX_ENABLE_DENSE_MODELS)
+          (cmd == "plan" && parse_dense_xq_kv_bits(kv_str) > 0 &&
+           !a.pos.empty() && axd::cli::is_dense_model_path(utf8_path(a.pos[0])));
+#else
+          false;
+#endif
+      if (!kv_str.empty() && kv_str != "auto" && !parse_kv_mode(kv_str).has_value() && !dense_plan_xq_ok) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }

@@ -617,6 +617,16 @@ int cmd_probe(const Args& a) {
 }
 
 // ---- plan ---------------------------------------------------------------------------------------
+int parse_dense_xq_kv_bits(std::string_view raw) {
+  std::string lo;
+  lo.reserve(raw.size());
+  for (unsigned char ch : raw) lo.push_back(static_cast<char>(std::tolower(ch)));
+  if (lo == "xq2" || lo == "xq-kv2" || lo == "xq_kv2" || lo == "kv-xq2" || lo == "kv_xq2") return 2;
+  if (lo == "xq3" || lo == "xq-kv3" || lo == "xq_kv3" || lo == "kv-xq3" || lo == "kv_xq3") return 3;
+  if (lo == "xq4" || lo == "xq-kv4" || lo == "xq_kv4" || lo == "kv-xq4" || lo == "kv_xq4") return 4;
+  return 0;
+}
+
 int cmd_plan(const Args& a) {
   if (a.pos.empty())
     fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
@@ -627,14 +637,23 @@ int cmd_plan(const Args& a) {
     const int req_slots = parse_strict_int(a.get("slots", a.get("requests", "1")), "--slots");
     bool kv_fp4 = false;
     bool kv_int8 = true;
+    int kv_xq_bits = 0;
     if (a.has("kv")) {
       const std::string kv_s = a.get("kv");
-      if (kv_s == "q4" || kv_s == "k8v4") { kv_fp4 = true; kv_int8 = false; }
-      else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") { kv_fp4 = false; kv_int8 = false; }
+      if (const int xq_bits = parse_dense_xq_kv_bits(kv_s); xq_bits > 0) {
+        kv_xq_bits = xq_bits;
+        kv_int8 = false;
+      } else if (kv_s == "q4" || kv_s == "k8v4") {
+        kv_fp4 = true;
+        kv_int8 = false;
+      } else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") {
+        kv_fp4 = false;
+        kv_int8 = false;
+      }
     } else if (a.get("mode", "") == "exact") {
       kv_int8 = false;
     }
-    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots, kv_int8, kv_fp4);
+    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots, kv_int8, kv_fp4, kv_xq_bits);
   }
 #endif
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
@@ -2972,7 +2991,14 @@ int main(int argc, char** argv) {
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
-      if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
+      const bool dense_plan_xq_ok =
+#if defined(CX_ENABLE_DENSE_MODELS)
+          (cmd == "plan" && parse_dense_xq_kv_bits(kv_str) > 0 &&
+           !a.pos.empty() && axd::cli::is_dense_model_path(utf8_path(a.pos[0])));
+#else
+          false;
+#endif
+      if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value() && !dense_plan_xq_ok) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }

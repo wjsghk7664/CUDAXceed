@@ -10,6 +10,7 @@ import os
 import platform
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -217,6 +218,118 @@ def run_install_sh_regression() -> None:
                 raise AssertionError(f"{bp} payload corrupted during rollback: got {got!r}, expected {expected!r}")
 
 
+def _write_minimal_dense_qwen3_gguf(out_path: Path) -> None:
+    """Write a minimal valid 1-layer head_dim=128 Dense Qwen3 GGUF v3 for offline CLI plan tests."""
+    # GGUF v3 value types: 4=UINT32, 8=STRING
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    def pack_kv_str(k: str, v: str) -> bytes:
+        return pack_str(k) + struct.pack("<I", 8) + pack_str(v)
+
+    def pack_kv_u32(k: str, v: int) -> bytes:
+        return pack_str(k) + struct.pack("<II", 4, v)
+
+    kvs = [
+        pack_kv_str("general.architecture", "qwen3"),
+        pack_kv_str("general.name", "tiny-qwen3-xq-test"),
+        pack_kv_u32("qwen3.block_count", 1),
+        pack_kv_u32("qwen3.embedding_length", 128),
+        pack_kv_u32("qwen3.feed_forward_length", 128),
+        pack_kv_u32("qwen3.context_length", 4096),
+        pack_kv_u32("qwen3.attention.head_count", 1),
+        pack_kv_u32("qwen3.attention.head_count_kv", 1),
+        pack_kv_u32("qwen3.attention.key_length", 128),
+        pack_kv_u32("qwen3.attention.value_length", 128),
+    ]
+
+    # Tensor dims are in GGML order (ne0, ne1, ...), type=0 (F32, 4 bytes/elem).
+    tensors = [
+        ("token_embd.weight", (128, 16)),
+        ("output_norm.weight", (128,)),
+        ("blk.0.attn_norm.weight", (128,)),
+        ("blk.0.attn_q.weight", (128, 128)),
+        ("blk.0.attn_k.weight", (128, 128)),
+        ("blk.0.attn_v.weight", (128, 128)),
+        ("blk.0.attn_output.weight", (128, 128)),
+        ("blk.0.ffn_norm.weight", (128,)),
+        ("blk.0.ffn_gate.weight", (128, 128)),
+        ("blk.0.ffn_up.weight", (128, 128)),
+        ("blk.0.ffn_down.weight", (128, 128)),
+    ]
+
+    align = 32
+    header = bytearray()
+    header += b"GGUF"
+    header += struct.pack("<IQQ", 3, len(tensors), len(kvs))
+    for kv in kvs:
+        header += kv
+
+    offset = 0
+    for name, dims in tensors:
+        header += pack_str(name)
+        header += struct.pack("<I", len(dims))
+        n_elems = 1
+        for d in dims:
+            header += struct.pack("<Q", d)
+            n_elems *= d
+        header += struct.pack("<IQ", 0, offset)  # GGML_TYPE_F32 = 0
+        nbytes = n_elems * 4
+        offset = (offset + nbytes + align - 1) // align * align
+
+    pad = (align - (len(header) % align)) % align
+    header += b"\x00" * pad
+
+    with out_path.open("wb") as f:
+        f.write(header)
+        f.write(b"\x00" * offset)
+
+
+def run_unified_plan_xq_regression(vx_bin: Path) -> None:
+    """Regression (R2 P1-1): unified `vx plan <dense.gguf> --kv xq{2,3,4}` must pass common KV validation."""
+    with tempfile.TemporaryDirectory(prefix="vx_plan_xq_test_") as td:
+        gguf_path = Path(td) / "tiny_qwen3.gguf"
+        _write_minimal_dense_qwen3_gguf(gguf_path)
+
+        for cli_args, expect_lbl in (
+            (["plan", str(gguf_path), "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV3 KV Cache"),
+            (["plan", "--kv", "xq2", str(gguf_path), "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV2 KV Cache"),
+            (["plan", str(gguf_path), "--kv-mode", "xq4", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV4 KV Cache"),
+        ):
+            proc = subprocess.run(
+                [str(vx_bin), *cli_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            combined = proc.stdout + proc.stderr
+            if proc.returncode != 0 or expect_lbl not in combined:
+                raise AssertionError(
+                    f"vx {' '.join(cli_args)} failed (rc={proc.returncode}, expected {expect_lbl!r}):\n{combined}"
+                )
+
+        # Invalid KV values and non-Dense invocations must still fail closed.
+        for bad_args in (
+            ["plan", str(gguf_path), "--kv", "invalid_kv", "--no-gpu", "--no-mem", "--no-link"],
+            ["plan", "--kv", "xq3"],
+        ):
+            proc = subprocess.run(
+                [str(vx_bin), *bad_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if proc.returncode == 0:
+                raise AssertionError(f"vx {' '.join(bad_args)} unexpectedly succeeded:\n{proc.stdout}\n{proc.stderr}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin-dir", required=True)
@@ -256,6 +369,7 @@ def main() -> int:
                     f"vx {' '.join(cli_args)} did not delegate to Dense CLI (rc={proc.returncode}):\n{combined}"
                 )
 
+    run_unified_plan_xq_regression(vx_bin)
     run_install_sh_regression()
     print(f"test_multicall_links: PASS (cuda={args.cuda})")
     return 0
