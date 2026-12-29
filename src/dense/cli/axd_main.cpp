@@ -5488,7 +5488,7 @@ int print_dense_plan(const std::filesystem::path& path,
                      std::string_view mode_str,
                      std::string_view kv_raw,
                      std::string_view parallel_str,
-                     std::string_view devices_str) {
+                     const std::vector<int>& devices) {
   bool eff_kv_int8 = kv_int8;
   bool eff_kv_fp4 = kv_fp4;
   int eff_kv_xq_bits = kv_xq_bits;
@@ -5540,14 +5540,10 @@ int print_dense_plan(const std::filesystem::path& path,
       else if (par_lo == "tp4") opts.tp_world = 4;
     }
   }
-  if (!devices_str.empty()) {
-    std::string dev_lo(devices_str);
-    for (char& ch : dev_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (dev_lo != "auto") {
-      opts.devices = parse_int_csv(devices_str);
-      if (opts.devices.size() > 1) {
-        populate_dense_device_hints(opts, pr);
-      }
+  if (!devices.empty()) {
+    opts.devices = devices;
+    if (opts.devices.size() > 1) {
+      populate_dense_device_hints(opts, pr);
     }
   }
   const int primary_dev = !opts.devices.empty() ? opts.devices.front() : 0;

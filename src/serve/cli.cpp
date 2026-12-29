@@ -599,7 +599,7 @@ std::string strip_stage_layers_suffix(std::string tok) {
   return plan::split_stage_token(tok).dev_tok;
 }
 
-std::vector<int> resolve_cli_probe_devices(const Args& a, const GpuHooks* gpu) {
+std::vector<int> resolve_cli_probe_devices(const Args& a, const GpuHooks* gpu, bool preserve_order = false) {
   if (a.has("no-gpu")) return {};
   if (!a.has("stages") && !a.has("device")) return {};
   if (!gpu || !gpu->probe_gpus) return {};
@@ -623,7 +623,7 @@ std::vector<int> resolve_cli_probe_devices(const Args& a, const GpuHooks* gpu) {
       a.has("stages") ? std::optional<std::string_view>(st_s) : std::nullopt,
       a.has("device") ? std::optional<std::string_view>(dv_s) : std::nullopt,
       inv.gpus);
-  std::sort(out.begin(), out.end());
+  if (!preserve_order) std::sort(out.begin(), out.end());
   return out;
 }
 
@@ -3436,8 +3436,15 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
 #endif
 #if defined(CX_ENABLE_DENSE_MODELS)
   if (axd::cli::is_dense_model_path(utf8_path(a.pos[0]))) {
+    std::vector<int> sel_devs = resolve_cli_probe_devices(a, gpu, /*preserve_order=*/true);
     bool cached_dn = false;
-    const probe::Result pr_dn = probe_cached(a, gpu, &cached_dn, resolve_cli_probe_devices(a, gpu));
+    const probe::Result pr_dn = probe_cached(a, gpu, &cached_dn, sel_devs);
+    if (sel_devs.empty() && !pr_dn.gpus.empty() && (a.has("stages") || a.has("device"))) {
+      sel_devs = plan::resolve_cli_selected_gpu_indices(
+          a.has("stages") ? std::optional<std::string_view>(a.get("stages")) : std::nullopt,
+          a.has("device") ? std::optional<std::string_view>(a.get("device")) : std::nullopt,
+          pr_dn.gpus);
+    }
     const int req_ctx = a.has("ctx") ? a.geti("ctx", 8192) : a.geti("max-context", 8192);
     const int req_slots = a.has("slots") ? a.geti("slots", 1) : a.geti("requests", 1);
     bool kv_fp4 = false;
@@ -3458,13 +3465,14 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     } else if (sel.mode == kern::Mode::Exact) {
       kv_int8 = false;
     }
-    const std::string mode_s = a.get("mode", "");
+    const std::string mode_s =
+        (sel.mode == kern::Mode::Exact) ? "exact"
+        : (sel.lossless_preset ? "lossless" : a.get("mode", ""));
     const std::string kv_raw_s = a.has("kv") ? a.get("kv") : "";
     const std::string par_s = a.get("parallel", "");
-    const std::string dev_s = a.has("stages") ? a.get("stages") : a.get("device", "");
     return axd::cli::print_dense_plan(utf8_path(a.pos[0]), pr_dn, req_ctx, req_slots,
                                       kv_int8, kv_fp4, kv_xq_bits,
-                                      mode_s, kv_raw_s, par_s, dev_s);
+                                      mode_s, kv_raw_s, par_s, sel_devs);
   }
 #endif
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));

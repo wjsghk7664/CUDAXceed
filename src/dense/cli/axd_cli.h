@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace vx::gguf {
 class ModelFiles;
@@ -52,7 +53,7 @@ int print_dense_plan(const std::filesystem::path& path,
                      std::string_view mode_str = "",
                      std::string_view kv_raw = "",
                      std::string_view parallel_str = "",
-                     std::string_view devices_str = "");
+                     const std::vector<int>& devices = {});
 
 // Executes the full Xceed-Dense CLI (`probe`, `plan`, `kcheck`, `vision-check`, `speedbench`,
 // `quantize`, `run`, `bench`, `bench-serve`, `chat`, `serve`).

@@ -313,14 +313,20 @@ def run_unified_plan_xq_regression(vx_bin: Path) -> None:
                 )
 
         # Invalid KV values, non-Dense invocations, exact-mode conflicts, and TP+XQ must fail closed.
-        for bad_args, expect_err in (
-            (["plan", str(gguf_path), "--kv", "invalid_kv", "--no-gpu", "--no-mem", "--no-link"], ""),
-            (["plan", "--kv", "xq3"], ""),
-            (["plan", str(gguf_path), "--mode", "exact", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "exact"),
-            (["plan", str(gguf_path), "--parallel", "tp", "--devices", "0,1", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "TP"),
+        for bad_args, expect_err, extra_env in (
+            (["plan", str(gguf_path), "--kv", "invalid_kv", "--no-gpu", "--no-mem", "--no-link"], "", None),
+            (["plan", "--kv", "xq3"], "", None),
+            (["plan", str(gguf_path), "--mode", "exact", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "exact", None),
+            (["plan", str(gguf_path), "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "exact", {"VX_MODE": "exact"}),
+            (["plan", str(gguf_path), "--parallel", "tp", "--devices", "0,1", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "TP", None),
         ):
+            env = os.environ.copy()
+            env.pop("VX_MODE", None)
+            if extra_env:
+                env.update(extra_env)
             proc = subprocess.run(
                 [str(vx_bin), *bad_args],
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

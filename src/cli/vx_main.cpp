@@ -635,6 +635,12 @@ int cmd_plan(const Args& a) {
 #if defined(CX_ENABLE_DENSE_MODELS)
   if (axd::cli::is_dense_model_path(utf8_path(a.pos[0]))) {
     const auto r = run_probe(a);
+    const std::string eff_mode_raw = kern::resolve_mode_string(
+        a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt, "default");
+    const kern::ModePreset eff_mp = kern::parse_mode_preset(eff_mode_raw, "--mode");
+    const std::string mode_s =
+        (eff_mp.mode == kern::Mode::Exact) ? "exact"
+        : (eff_mp.lossless_alias ? "lossless" : eff_mode_raw);
     const int req_ctx = parse_strict_int(a.get("ctx", a.get("max-context", "8192")), "--ctx");
     const int req_slots = parse_strict_int(a.get("slots", a.get("requests", "1")), "--slots");
     bool kv_fp4 = false;
@@ -652,16 +658,23 @@ int cmd_plan(const Args& a) {
         kv_fp4 = false;
         kv_int8 = false;
       }
-    } else if (a.get("mode", "") == "exact") {
+    } else if (eff_mp.mode == kern::Mode::Exact) {
       kv_int8 = false;
     }
-    const std::string mode_s = a.get("mode", "");
     const std::string kv_raw_s = a.has("kv") ? a.get("kv") : "";
     const std::string par_s = a.has("parallel") ? a.get("parallel") : a.get("gpu-mode", "");
-    const std::string dev_s = a.has("devices") ? a.get("devices") : (a.has("stages") ? a.get("stages") : a.get("device", ""));
+    const std::optional<std::string_view> stages_opt =
+        a.has("devices") ? std::optional<std::string_view>(a.get("devices"))
+                         : (a.has("stages") ? std::optional<std::string_view>(a.get("stages")) : std::nullopt);
+    const std::optional<std::string_view> dev_opt =
+        a.has("device") ? std::optional<std::string_view>(a.get("device")) : std::nullopt;
+    const std::vector<int> sel_devs =
+        (!r.gpus.empty() && (stages_opt.has_value() || dev_opt.has_value()))
+            ? vx::plan::resolve_cli_selected_gpu_indices(stages_opt, dev_opt, r.gpus)
+            : std::vector<int>{};
     return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots,
                                       kv_int8, kv_fp4, kv_xq_bits,
-                                      mode_s, kv_raw_s, par_s, dev_s);
+                                      mode_s, kv_raw_s, par_s, sel_devs);
   }
 #endif
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
