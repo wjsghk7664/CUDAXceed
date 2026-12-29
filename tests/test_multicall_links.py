@@ -312,10 +312,12 @@ def run_unified_plan_xq_regression(vx_bin: Path) -> None:
                     f"vx {' '.join(cli_args)} failed (rc={proc.returncode}, expected {expect_lbl!r}):\n{combined}"
                 )
 
-        # Invalid KV values and non-Dense invocations must still fail closed.
-        for bad_args in (
-            ["plan", str(gguf_path), "--kv", "invalid_kv", "--no-gpu", "--no-mem", "--no-link"],
-            ["plan", "--kv", "xq3"],
+        # Invalid KV values, non-Dense invocations, exact-mode conflicts, and TP+XQ must fail closed.
+        for bad_args, expect_err in (
+            (["plan", str(gguf_path), "--kv", "invalid_kv", "--no-gpu", "--no-mem", "--no-link"], ""),
+            (["plan", "--kv", "xq3"], ""),
+            (["plan", str(gguf_path), "--mode", "exact", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "exact"),
+            (["plan", str(gguf_path), "--parallel", "tp", "--devices", "0,1", "--kv", "xq3", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "TP"),
         ):
             proc = subprocess.run(
                 [str(vx_bin), *bad_args],
@@ -326,14 +328,18 @@ def run_unified_plan_xq_regression(vx_bin: Path) -> None:
                 errors="replace",
                 timeout=30,
             )
-            if proc.returncode == 0:
-                raise AssertionError(f"vx {' '.join(bad_args)} unexpectedly succeeded:\n{proc.stdout}\n{proc.stderr}")
+            combined = proc.stdout + proc.stderr
+            if proc.returncode == 0 or (expect_err and expect_err not in combined):
+                raise AssertionError(
+                    f"vx {' '.join(bad_args)} failed expected rejection (rc={proc.returncode}, expect={expect_err!r}):\n{combined}"
+                )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin-dir", required=True)
     ap.add_argument("--cuda", action="store_true")
+    ap.add_argument("--dense", action="store_true")
     args = ap.parse_args()
 
     bin_dir = Path(args.bin_dir)
@@ -348,30 +354,31 @@ def main() -> int:
         run_check(bin_dir / "vx-tier", ["--help"], 0, "vx-tier")
         run_check(bin_dir / "vx-prefill", ["--help"], 0, "vx-prefill")
 
-    # Regression (P1-4): unified `vx run` must delegate Dense models regardless of --kv-xq{2,3,4} arg order.
-    for flag in ("--kv-xq2", "--kv-xq3", "--kv-xq4"):
-        for cli_args in (
-            ["run", flag, "hf:dummy/repo", "--xq-order-probe-unknown"],
-            ["run", "hf:dummy/repo", flag, "--xq-order-probe-unknown"],
-        ):
-            proc = subprocess.run(
-                [str(vx_bin), *cli_args],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-            )
-            combined = proc.stdout + proc.stderr
-            if proc.returncode == 0 or "vx dense run" not in combined:
-                raise AssertionError(
-                    f"vx {' '.join(cli_args)} did not delegate to Dense CLI (rc={proc.returncode}):\n{combined}"
+    if args.dense:
+        # Regression (P1-4): unified `vx run` must delegate Dense models regardless of --kv-xq{2,3,4} arg order.
+        for flag in ("--kv-xq2", "--kv-xq3", "--kv-xq4"):
+            for cli_args in (
+                ["run", flag, "hf:dummy/repo", "--xq-order-probe-unknown"],
+                ["run", "hf:dummy/repo", flag, "--xq-order-probe-unknown"],
+            ):
+                proc = subprocess.run(
+                    [str(vx_bin), *cli_args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=30,
                 )
+                combined = proc.stdout + proc.stderr
+                if proc.returncode == 0 or "vx dense run" not in combined:
+                    raise AssertionError(
+                        f"vx {' '.join(cli_args)} did not delegate to Dense CLI (rc={proc.returncode}):\n{combined}"
+                    )
 
-    run_unified_plan_xq_regression(vx_bin)
+        run_unified_plan_xq_regression(vx_bin)
     run_install_sh_regression()
-    print(f"test_multicall_links: PASS (cuda={args.cuda})")
+    print(f"test_multicall_links: PASS (cuda={args.cuda}, dense={args.dense})")
     return 0
 
 

@@ -510,12 +510,14 @@ void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4, int
            mode_str);
 }
 
+#if defined(AXD_HAVE_CUDA)
 inline const char* dense_kv_mode_label(bool kv_q8, bool kv_fp4, int kv_xq_bits) noexcept {
   if (kv_xq_bits == 2) return "xq2";
   if (kv_xq_bits == 3) return "xq3";
   if (kv_xq_bits == 4) return "xq4";
   return kv_fp4 ? "fp4" : (kv_q8 ? "int8" : "fp16");
 }
+#endif
 
 void warn_if_ctx_exceeds_train(const char* cmd_label, bool auto_ctx, int max_ctx,
                                const axd::model::DenseModelSpec& spec) {
@@ -1361,6 +1363,8 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
                                                   const axd::plan::SplitPlan& target_plan,
                                                   int max_ctx,
                                                   bool kv_q8,
+                                                  bool kv_fp4,
+                                                  int kv_xq_bits,
                                                   uint64_t vram_margin_bytes) {
   // Target's `total_vram_used_bytes` already includes `drafter_vram_bytes` (reserved for the companion!)
   // and `vision_vram_bytes` (inside `workspace_vram_bytes`). Subtract ONLY target's own allocation so we
@@ -1377,6 +1381,8 @@ axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSp
   dpopts.max_context = max_ctx;
   dpopts.spec_window_m = 1;
   dpopts.kv_fp8_or_q8 = kv_q8;
+  dpopts.kv_fp4 = kv_fp4;
+  dpopts.kv_xq_bits = kv_xq_bits;
   dpopts.drafter_vram_bytes = 0;
   dpopts.wddm_margin_bytes = vram_margin_bytes;
   return axd::plan::build_split_plan(draft_spec, dhw, dpopts);
@@ -3203,7 +3209,7 @@ int cmd_run(int argc, char** argv) {
         "vx dense run", parallel_pref, draft, target_eng, device, max_ctx, 1, nullptr);
   } else if (draft.requested && draft.draft_rw) {
     const auto dplan = build_companion_drafter_plan(
-        draft.draft_rw->spec, hw, splan, max_ctx, kv_q8, vram_margin_bytes);
+        draft.draft_rw->spec, hw, splan, max_ctx, kv_q8, kv_fp4, kv_xq_bits, vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
     decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
@@ -3804,7 +3810,7 @@ std::unique_ptr<axd::server::LoadedModelRuntime> load_dense_server_runtime(
         "vx dense serve", lp.parallel_pref, draft, *rt->target, lp.device, max_ctx, eff_df_slots, &eff_spec_w);
   } else if (draft.requested && draft.draft_rw) {
     const auto dplan = build_companion_drafter_plan(
-        draft.draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.vram_margin_bytes);
+        draft.draft_rw->spec, hw, splan, max_ctx, lp.kv_q8, lp.kv_fp4, lp.kv_xq_bits, lp.vram_margin_bytes);
     axd::engine::EngineConfig decfg = ecfg;
     decfg.engram_adapter.reset();
     decfg.reserved_vram_after_engine = vision_vram_reserve;
@@ -5478,7 +5484,40 @@ int print_dense_plan(const std::filesystem::path& path,
                      int max_slots,
                      bool kv_int8,
                      bool kv_fp4,
-                     int kv_xq_bits) {
+                     int kv_xq_bits,
+                     std::string_view mode_str,
+                     std::string_view kv_raw,
+                     std::string_view parallel_str,
+                     std::string_view devices_str) {
+  bool eff_kv_int8 = kv_int8;
+  bool eff_kv_fp4 = kv_fp4;
+  int eff_kv_xq_bits = kv_xq_bits;
+  if (!mode_str.empty() || !kv_raw.empty()) {
+    std::string mode_lo(mode_str);
+    for (char& ch : mode_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (mode_lo.empty() || mode_lo == "default" || mode_lo == "lossless" || mode_lo == "exact") {
+      std::string kv_norm;
+      if (!kv_raw.empty()) {
+        kv_norm = normalize_dense_kv_mode_value(kv_raw);
+        if (kv_norm.empty()) {
+          std::string kv_lo(kv_raw);
+          for (char& ch : kv_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (kv_lo == "f32" || kv_lo == "k32") kv_norm = "f16";
+        }
+      }
+      bool exact_fp32 = false;
+      bool no_relax = false;
+      std::string final_kv;
+      std::string resolve_err;
+      if (!resolve_dense_mode_and_kv(mode_lo, !mode_lo.empty(), kv_norm, kv_raw, !kv_raw.empty(),
+                                     exact_fp32, no_relax, final_kv, resolve_err)) {
+        vx::fail("vx plan: {}", resolve_err);
+      }
+      if (!final_kv.empty()) {
+        apply_kv_mode_str(final_kv, eff_kv_int8, eff_kv_fp4, &eff_kv_xq_bits);
+      }
+    }
+  }
   axd::model::DenseModelSpec spec;
   if (axd::fitq::is_any_fitq_path(path)) {
     spec = axd::fitq::bind_dense_fitq(path).spec;
@@ -5486,13 +5525,33 @@ int print_dense_plan(const std::filesystem::path& path,
     const auto mf = vx::gguf::ModelFiles::open(path);
     spec = axd::model::bind_dense_gguf(mf).spec;
   }
-  const axd::plan::HardwareEnvelope hw = axd::plan::envelope_from_probe(pr, 0);
   axd::plan::PlanOptions opts;
   opts.max_context = std::max(64, max_ctx);
   opts.max_slots = std::clamp(max_slots, 1, 32);
-  opts.kv_fp8_or_q8 = kv_int8;
-  opts.kv_fp4 = kv_fp4;
-  opts.kv_xq_bits = kv_xq_bits;
+  opts.kv_fp8_or_q8 = eff_kv_int8;
+  opts.kv_fp4 = eff_kv_fp4;
+  opts.kv_xq_bits = eff_kv_xq_bits;
+  if (!parallel_str.empty()) {
+    std::string par_lo(parallel_str);
+    for (char& ch : par_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (par_lo != "single") {
+      opts.parallel_pref = axd::plan::parse_parallel_pref(par_lo);
+      if (par_lo == "tp2") opts.tp_world = 2;
+      else if (par_lo == "tp4") opts.tp_world = 4;
+    }
+  }
+  if (!devices_str.empty()) {
+    std::string dev_lo(devices_str);
+    for (char& ch : dev_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (dev_lo != "auto") {
+      opts.devices = parse_int_csv(devices_str);
+      if (opts.devices.size() > 1) {
+        populate_dense_device_hints(opts, pr);
+      }
+    }
+  }
+  const int primary_dev = !opts.devices.empty() ? opts.devices.front() : 0;
+  const axd::plan::HardwareEnvelope hw = axd::plan::envelope_from_probe(pr, primary_dev);
   const axd::plan::SplitPlan sp = axd::plan::build_split_plan(spec, hw, opts);
   const std::string report = axd::plan::format_split_plan(spec, sp);
   std::printf("%s\n", report.c_str());

@@ -617,6 +617,7 @@ int cmd_probe(const Args& a) {
 }
 
 // ---- plan ---------------------------------------------------------------------------------------
+#if defined(CX_ENABLE_DENSE_MODELS)
 int parse_dense_xq_kv_bits(std::string_view raw) {
   std::string lo;
   lo.reserve(raw.size());
@@ -626,6 +627,7 @@ int parse_dense_xq_kv_bits(std::string_view raw) {
   if (lo == "xq4" || lo == "xq-kv4" || lo == "xq_kv4" || lo == "kv-xq4" || lo == "kv_xq4") return 4;
   return 0;
 }
+#endif
 
 int cmd_plan(const Args& a) {
   if (a.pos.empty())
@@ -653,7 +655,13 @@ int cmd_plan(const Args& a) {
     } else if (a.get("mode", "") == "exact") {
       kv_int8 = false;
     }
-    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots, kv_int8, kv_fp4, kv_xq_bits);
+    const std::string mode_s = a.get("mode", "");
+    const std::string kv_raw_s = a.has("kv") ? a.get("kv") : "";
+    const std::string par_s = a.has("parallel") ? a.get("parallel") : a.get("gpu-mode", "");
+    const std::string dev_s = a.has("devices") ? a.get("devices") : (a.has("stages") ? a.get("stages") : a.get("device", ""));
+    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots,
+                                      kv_int8, kv_fp4, kv_xq_bits,
+                                      mode_s, kv_raw_s, par_s, dev_s);
   }
 #endif
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));

@@ -1166,6 +1166,9 @@ if(Python3_Interpreter_FOUND)
     if(VX_CUDA)
       list(APPEND _VX_MC_TEST_ARGS --cuda)
     endif()
+    if(CX_ENABLE_DENSE_MODELS)
+      list(APPEND _VX_MC_TEST_ARGS --dense)
+    endif()
     add_test(
       NAME vx-multicall-links
       COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multicall_links.py ${_VX_MC_TEST_ARGS}

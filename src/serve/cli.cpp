@@ -3458,7 +3458,13 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     } else if (sel.mode == kern::Mode::Exact) {
       kv_int8 = false;
     }
-    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), pr_dn, req_ctx, req_slots, kv_int8, kv_fp4, kv_xq_bits);
+    const std::string mode_s = a.get("mode", "");
+    const std::string kv_raw_s = a.has("kv") ? a.get("kv") : "";
+    const std::string par_s = a.get("parallel", "");
+    const std::string dev_s = a.has("stages") ? a.get("stages") : a.get("device", "");
+    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), pr_dn, req_ctx, req_slots,
+                                      kv_int8, kv_fp4, kv_xq_bits,
+                                      mode_s, kv_raw_s, par_s, dev_s);
   }
 #endif
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));
