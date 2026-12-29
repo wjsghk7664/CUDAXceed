@@ -1218,14 +1218,19 @@ int run_gpu_kcheck(int device) {
       (void)cudaMemcpy(hxq_fus.data(), dxq_fus, n_head * sizeof(kern::gpu::FitqAct128), cudaMemcpyDeviceToHost);
       float max_od = 0.0f, max_sd = 0.0f;
       int max_qd = 0;
-      for (int i = 0; i < q_dim; ++i) max_od = std::max(max_od, std::fabs(ho_ref[i] - ho_fus[i]));
+      bool all_fin = true;
+      for (int i = 0; i < q_dim; ++i) {
+        if (!std::isfinite(ho_ref[i]) || !std::isfinite(ho_fus[i])) all_fin = false;
+        max_od = std::max(max_od, std::fabs(ho_ref[i] - ho_fus[i]));
+      }
       for (int h = 0; h < n_head; ++h) {
+        if (!std::isfinite(hxq_ref[h].scale) || !std::isfinite(hxq_fus[h].scale)) all_fin = false;
         max_sd = std::max(max_sd, std::fabs(hxq_ref[h].scale - hxq_fus[h].scale) / std::max(hxq_ref[h].scale, 1e-8f));
         const auto* qr = reinterpret_cast<const int8_t*>(hxq_ref[h].qs);
         const auto* qf = reinterpret_cast<const int8_t*>(hxq_fus[h].qs);
         for (int j = 0; j < 128; ++j) max_qd = std::max(max_qd, std::abs(int(qr[j]) - int(qf[j])));
       }
-      const bool ok_fa = (se_fa == cudaSuccess) && (max_od < 1e-5f) && (max_sd < 1e-4f) && (max_qd <= 1);
+      const bool ok_fa = (se_fa == cudaSuccess) && all_fin && (max_od < 1e-5f) && (max_sd < 1e-4f) && (max_qd <= 1);
       if (!ok_fa) ++failures;
       std::printf(" [%s] XQ-v4.0 Fused FA+Rot128 M=1 (%s): max_out=%.1e, max_sc_rel=%.1e, max_q_diff=%d (cuda=%d)\n",
                   ok_fa ? "PASS" : "FAIL", kv_i8 ? "KV_INT8" : "KV_FP16", max_od, max_sd, max_qd, static_cast<int>(se_fa));
@@ -1268,16 +1273,19 @@ int run_gpu_kcheck(int device) {
       ref::GoldenCpuReference gold(rw, 128, kv_i8);
       const std::vector<int32_t> toks = {5, 17, 42, 99, 12, 3, 64, 128};
       double dec_kl = 0.0;
+      bool all_lg_fin = true;
       std::vector<float> lg_cpu(256), lg_gpu(256), lg_pf(256);
       for (int32_t tk : toks) {
         gold.forward_token(tk, lg_cpu.data());
         (void)eng.decode_one(tk, lg_gpu.data());
+        for (float v : lg_gpu) if (!std::isfinite(v)) all_lg_fin = false;
         dec_kl = std::max(dec_kl, kl_divergence_logits(lg_cpu.data(), lg_gpu.data(), 256));
       }
       eng.reset_kv();
       (void)eng.prefill(toks, lg_pf.data());
+      for (float v : lg_pf) if (!std::isfinite(v)) all_lg_fin = false;
       const double pf_kl = kl_divergence_logits(lg_cpu.data(), lg_pf.data(), 256);
-      const bool ok_144 = std::isfinite(dec_kl) && std::isfinite(pf_kl) && (dec_kl < 5e-4) && (pf_kl < 5e-4);
+      const bool ok_144 = all_lg_fin && std::isfinite(dec_kl) && std::isfinite(pf_kl) && (dec_kl < 5e-4) && (pf_kl < 5e-4);
       if (!ok_144) ++failures;
       std::printf(" [%s] XQ-v4.0 144-Group Mixed-VXQ Fused E2E (%s, QKV=T2/Wo=T3/GU=T2/Dn=T2.5): dec_KL=%.2e, pf_KL=%.2e\n",
                   ok_144 ? "PASS" : "FAIL", kv_i8 ? "KV_INT8" : "KV_FP16", dec_kl, pf_kl);

@@ -3897,7 +3897,7 @@ struct GgufEngineImpl {
                                  (packed_qkvg_d128 || packed_qkvg_gemma4) &&
                                  spec.rope_neox && !ls.needs_custom_rope_table() &&
                                  !rt.d_bq && !rt.d_bk && !rt.d_bv &&
-                                 (!ls.has_attn_gate || (is_trellis128_type(rt.attn_type) && (ls.q_dim() % 128 == 0)));
+                                 (!ls.has_attn_gate || (is_trellis128_type(rt.attn_type) && is_trellis128_type(rt.wo_type) && (ls.q_dim() % 128 == 0)));
         if (l == 0 && rt.attn_homog) {
           maybe_prefetch_vtq_strip0(rt.attn_type, rt.d_qkvg, rt.qkvg_rows, spec.n_embd,
                                     packed_qkvg ? rt.qkvg_rows : ls.q_dim(),
@@ -4470,7 +4470,7 @@ struct GgufEngineImpl {
                                    (!(is_prefill_chunk && rt.n_cpu > 0)) &&
                                    (!ls.has_post_ffn_norm) && (rt.d_layer_scalar == nullptr);
         if (rt.n_vram > 0) {
-          if (prof_now && rt.ffn_homog_gated) {
+          if (prof_now && rt.ffn_homog_gated && !rt.has_ffn_in_lora && !rt.has_ffn_dn_lora) {
             const bool is_fq = is_trellis128_type(rt.ffn_type);
             const bool is_vtq = is_vtq_type(rt.ffn_type);
             if (is_fq && !ffn_pre_rotated) {
@@ -4689,7 +4689,7 @@ struct GgufEngineImpl {
                                   (nxt_packed_d128 || nxt_packed_gemma4) &&
                                   spec.rope_neox && !nls.needs_custom_rope_table() &&
                                   !nxt.d_bq && !nxt.d_bk && !nxt.d_bv &&
-                                  (!nls.has_attn_gate || (is_trellis128_type(nxt.attn_type) && (nls.q_dim() % 128 == 0)));
+                                  (!nls.has_attn_gate || (is_trellis128_type(nxt.attn_type) && is_trellis128_type(nxt.wo_type) && (nls.q_dim() % 128 == 0)));
           maybe_prefetch_vtq_strip0(nxt.attn_type, nxt.d_qkvg, nxt.qkvg_rows, spec.n_embd,
                                     nxt_packed ? nxt.qkvg_rows : nls.q_dim(),
                                     nxt.qkvg_is_sp, is_prefill_chunk, M);

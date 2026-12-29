@@ -9376,7 +9376,8 @@ inline void dispatch_vxq2_linear_typed(
     const char* s = std::getenv("VX_VXQ_M1_DP4A");
     return (s && s[0]) ? std::atoi(s) : 1;
   }();
-  if (vxq_m1_dp4a != 0 && cc_maj >= 7 && d_xq != nullptr && M == 1 && (N & 7) == 0) {
+  if (vxq_m1_dp4a != 0 && cc_maj >= 7 && !(force_wmma_fp16 && allow_tc && d_x_rot_f16 != nullptr) &&
+      d_xq != nullptr && M == 1 && (N & 7) == 0) {
     const int m_tiles = N >> 3;
     if (N > 8192) {
       // Zero-barrier 4-warp/4-tile streaming dp4a GEMV (0 SMEM, 0 __syncthreads -> 96.8% HBM2 on V100 GateUp!)
