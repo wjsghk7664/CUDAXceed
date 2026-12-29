@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.1.0 Ecosystem.
+"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.1.1 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
   - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`):
@@ -7,7 +7,7 @@ Exports specialized repositories directly from the unified CUDAXceed source tree
   - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
     `adaxceed-dense`, `hopperxceed-dense`, `blackwellxceed-dense`):
       Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
-      closure + standalone `CMakeLists.txt` v1.1.0 + unified CI/Release workflows + `ptxas` zero-spill gate),
+      closure + standalone `CMakeLists.txt` v1.1.1 + unified CI/Release workflows + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
 Usage:
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 INCLUDE_DENSE_RE = re.compile(r'^(\s*#\s*include\s+")dense/([^"]+")', re.M)
 
@@ -270,6 +270,7 @@ DENSE_SHARED_SRC_FILES = [
     "arch/blackwell/bxq_xq_mxfp8_sm120.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
+    "arch/hopper/hopper_decode_sm90.cuh",
     "arch/hopper/hopper_fitq2_sm90.cuh",
     "arch/hopper/hopper_fp8_sm90.cuh",
     "arch/hopper/hopper_kernels.h",
@@ -1849,7 +1850,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.1.0 repos from CUDAXceed SSOT")
+    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.1.1 repos from CUDAXceed SSOT")
     ap.add_argument(
         "--target",
         required=True,

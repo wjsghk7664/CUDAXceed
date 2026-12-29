@@ -6,6 +6,62 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.1.1] - 2026-12-30 — Hopper `sm_90a` Cycle 11b & `2× H200` Full-VRAM Cycle 2, `DeepSeek-V4.1` True Multi-Slot Continuous Batching, `XQ v4.0` / `XQ-KV v2` & Community PRs (`#21`, `#24`)
+
+> Full 4-language release notes & benchmark tables:
+> **[RELEASE_NOTES_v1.1.1.md](docs/RELEASE_NOTES_v1.1.1.md)** ([한국어](docs/RELEASE_NOTES_v1.1.1.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.1.1.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.1.1.ja.md)) ·
+> **[BENCHMARKS.md](docs/BENCHMARKS.md)** ([한국어](docs/BENCHMARKS.ko.md) · [简体中文](docs/BENCHMARKS.zh-CN.md) · [日本語](docs/BENCHMARKS.ja.md))
+
+### English
+
+- **Hopper `sm_90a` Cycle 11b (`1× H100 80GB SXM5`) & `2× H200 141GB HBM3e NV18` 100% Full-VRAM Cycle 2**:
+  - Added native `MXFP8` WGMMA (`VX_HOPPER_MXFP8_WGMMA=1`, `0 B` spills): **`667.0 TFLOPS`** on `1× H100` / **`695.9–700.8 TFLOPS`** on `2× H200` (`4096×5120×5120`).
+  - Converged `1× H100` Cycle 11b (`CUPTI dropped=0`): `Muse-30B FITQ 2.0` 4K **`11,951.1 tok/s`** (`7.01×`) / `C=16` `908.65 / 1,036.84`; `Muse-30B NVFP4-SP` 4K **`12,235.0`** (`6.58×`) / `M=1` `127.74` / `C=16` `1,106.24 / 1,248.65`; `Qwen4-35B FITQ` 4K **`23,262.9`** / lossless `DFlash2` EN Struct **`826.59`** (`E[τ]=9.07`, QSA ITS deadlock fix + V2 Q8 GEMV/Q8S HC); `NemoChonk-95B` 16K **`13,254.0`** (`6.75×`) / `MTP` **`373.41`** / `C=16` **`1,252.93`**.
+  - Converged `2× H200` 100% HBM3e Cycle 2 (`CUPTI dropped=0`): `NemoChonk-422B MXFP4` (`VX_M5_HOPPER_DENSE_F16=1`, flag-free Auto-DP bypass) 16K **`6,235.8`** / `M=1` `115.33` / `MTP` `166.72` (KO Code `229.33`) / `C=16` RAW **`578.54`** steady / **`642.69`** overlap-dec (`3.81×` vs C1 auto-DP); `DeepSeek-V4.1-Flash VTQ-T3` (`lamport2=0ULP`, `P4B coop4`, auto `pf_super=16384`) 4K/16K/32K **`6,241.0 / 7,920.9 / 8,227.0`** (`+52.3–56.3%`, exact `next=223/685/4693`) / `M=1` **`130.00`** / lossless `DSpark` EN **`320.41`** & KO **`322.38`** (`E[τ]=6.35`).
+- **`DeepSeek-V4.1-Flash` (`ds41`) True Multi-Slot Continuous Batching (`M = B` Resident KV up to `16` Slots)**:
+  - Implemented strided `[S, ...]` resident per-slot CSA2 KV (`ds41_select_resident_kv_slots`, `VXDS_RESIDENT_KV_SLOTS`), single-pass `forward_decode_batch(M = B)` across 1-GPU / PP / `TP+EP-2` (`lamport2=0ULP`) / `TP+EP-4`, batched Hopper `sm_90a` CSA2 sparse attention (`108–110 regs`, `0 B` spill), default `8` serving slots (`--slots`/`--max-active` up to `16`), O(1) resident mapping with pinned LRU eviction, `dspark_kv_stale` guard, and Codex R1/R2 verified slot-0 prefill recovery isolation + `kv_global_reset_epoch_`.
+  - Controlled real-silicon A/B (`4× V100-SXM2`, PP-4, `37.4%` VRAM + CPU AVX2, `VX-DeepSeek-V4.1-Flash-1214-VTQ-T2`, `ctx=4096`, `T=0.0`): `C=1` `30.14` vs legacy serial `C=8` `29.09` (`0.97×`) vs new `M=B` `C=4` **`61.60`** (`2.04×`), `C=8` **`78.45`** (`2.60×` vs `C=1` / `2.70×` vs serial `C=8`), `C=16` **`80.40`** (`2.30×` vs `34.94`), LRU 8-on-4 **`52.80`** (`1.44×`), `DSpark` `C=1 (63.66) → C=4 (61.38) → C=1 (63.54, exact)`; `2× V100` `TP+EP-2` (`lamport2=0ULP`, `13.9%` VRAM) `C=1` `32.27` → `C=8` **`51.01 tok/s`** (`1.58×`). (`2× H200` `M=B` re-measurement pending.)
+- **`XQ v4.0` / `XQ-KV v2`, Community PRs (`#21`, `#24`) & CUDA 13 Probing**:
+  - Integrated `XQ v4.0` (`#25`), `XQ-KV v2` + `sm_75+` VXQ IMMA prefill + MoE AVX2 INT8 offload (`#26`), `@USSUERNAME` PR `#21` & `#24` (Volta `sm_70` FP16/`Q4_K`/`Q6_K`/`Q8_0` improvements with multi-arch guards), and automatic `nvcc --list-gpu-code` probing for CUDA 12.8/12.9 and CUDA 13.x.
+
+### 한국어
+
+- **Hopper `sm_90a` Cycle 11b (`1× H100 80GB SXM5`) 및 `2× H200 141GB HBM3e NV18` 100% 풀-VRAM Cycle 2**:
+  - 네이티브 `MXFP8` WGMMA (`VX_HOPPER_MXFP8_WGMMA=1`, `0 B` 스필): `1× H100` **`667.0 TFLOPS`** / `2× H200` **`695.9–700.8 TFLOPS`** (`4096×5120×5120`).
+  - `1× H100` Cycle 11b (`CUPTI dropped=0`): `Muse-30B FITQ 2.0` 4K **`11,951.1 tok/s`** (`7.01×`) / `C=16` `908.65 / 1,036.84`; `Muse-30B NVFP4-SP` 4K **`12,235.0`** (`6.58×`) / `M=1` `127.74` / `C=16` `1,106.24 / 1,248.65`; `Qwen4-35B FITQ` 4K **`23,262.9`** / 무손실 `DFlash2` EN Struct **`826.59`** (`E[τ]=9.07`, QSA ITS 데드락 수정 + V2 Q8 GEMV/Q8S HC); `NemoChonk-95B` 16K **`13,254.0`** (`6.75×`) / `MTP` **`373.41`** / `C=16` **`1,252.93`**.
+  - `2× H200` 100% HBM3e Cycle 2 (`CUPTI dropped=0`): `NemoChonk-422B MXFP4` (`VX_M5_HOPPER_DENSE_F16=1`, 무플래그 Auto-DP 우회) 16K **`6,235.8`** / `M=1` `115.33` / `MTP` `166.72` (KO Code `229.33`) / `C=16` RAW **`578.54`** steady / **`642.69`** overlap-dec (C1 자동-DP 대비 `3.81×`); `DeepSeek-V4.1-Flash VTQ-T3` (`lamport2=0ULP`, `P4B coop4`, 자동 `pf_super=16384`) 4K/16K/32K **`6,241.0 / 7,920.9 / 8,227.0`** (`+52.3–56.3%`, 정확 `next=223/685/4693`) / `M=1` **`130.00`** / 무손실 `DSpark` EN **`320.41`** & KO **`322.38`** (`E[τ]=6.35`).
+- **`DeepSeek-V4.1-Flash` (`ds41`) 진짜 멀티슬롯 연속 배칭 (`M = B` 상주 KV, 최대 `16`슬롯)**:
+  - 스트라이드 `[S, ...]` 슬롯별 상주 CSA2 KV (`ds41_select_resident_kv_slots`, `VXDS_RESIDENT_KV_SLOTS`), 1-GPU / PP / `TP+EP-2` (`lamport2=0ULP`) / `TP+EP-4` 단일 패스 `forward_decode_batch(M = B)`, Hopper `sm_90a` 배치 CSA2 sparse attention (`108–110 regs`, `0 B` 스필), 기본 `8`슬롯 (`--slots`/`--max-active` 최대 `16`), O(1) 상주 매핑 + 핀드 LRU 축출, `dspark_kv_stale` 가드 및 Codex R1/R2 검증 슬롯 0 복구 격리 + `kv_global_reset_epoch_`를 구현했습니다.
+  - 실물 GPU 통제 A/B (`4× V100-SXM2`, PP-4, VRAM `37.4%` + CPU AVX2, `VX-DeepSeek-V4.1-Flash-1214-VTQ-T2`, `ctx=4096`, `T=0.0`): `C=1` `30.14` vs 구형 직렬 `C=8` `29.09` (`0.97×`) vs 신규 `M=B` `C=4` **`61.60`** (`2.04×`), `C=8` **`78.45`** (`C=1` 대비 `2.60×` / 직렬 `C=8` 대비 `2.70×`), `C=16` **`80.40`** (`34.94` 대비 `2.30×`), LRU 8-on-4 **`52.80`** (`1.44×`), `DSpark` `C=1 (63.66) → C=4 (61.38) → C=1 (63.54, 완전 일치)`; `2× V100` `TP+EP-2` (`lamport2=0ULP`, VRAM `13.9%`) `C=1` `32.27` → `C=8` **`51.01 tok/s`** (`1.58×`). (`2× H200` `M=B` 재측정은 미실측.)
+- **`XQ v4.0` / `XQ-KV v2`, 커뮤니티 PR (`#21`, `#24`) 및 CUDA 13 프로브**:
+  - `XQ v4.0` (`#25`), `XQ-KV v2` + `sm_75+` VXQ IMMA 프리필 + MoE AVX2 INT8 오프로드 (`#26`), `@USSUERNAME` PR `#21`·`#24` (Volta `sm_70` FP16/`Q4_K`/`Q6_K`/`Q8_0` 개선 + 멀티아키텍처 가드), CUDA 12.8/12.9 및 CUDA 13.x용 `nvcc --list-gpu-code` 자동 프로브를 통합했습니다.
+
+### 简体中文
+
+- **Hopper `sm_90a` Cycle 11b（`1× H100 80GB SXM5`）与 `2× H200 141GB HBM3e NV18` 100% 全显存 Cycle 2**：
+  - 新增原生 `MXFP8` WGMMA（`VX_HOPPER_MXFP8_WGMMA=1`，`0 B` 溢出）：`1× H100` **`667.0 TFLOPS`** / `2× H200` **`695.9–700.8 TFLOPS`**（`4096×5120×5120`）。
+  - 完成 `1× H100` Cycle 11b（`CUPTI dropped=0`）：`Muse-30B FITQ 2.0` 4K **`11,951.1 tok/s`**（`7.01×`）/ `C=16` `908.65 / 1,036.84`；`Muse-30B NVFP4-SP` 4K **`12,235.0`**（`6.58×`）/ `M=1` `127.74` / `C=16` `1,106.24 / 1,248.65`；`Qwen4-35B FITQ` 4K **`23,262.9`** / 无损 `DFlash2` EN Struct **`826.59`**（`E[τ]=9.07`，QSA ITS 死锁修复 + V2 Q8 GEMV/Q8S HC）；`NemoChonk-95B` 16K **`13,254.0`**（`6.75×`）/ `MTP` **`373.41`** / `C=16` **`1,252.93`**。
+  - 完成 `2× H200` 100% HBM3e Cycle 2（`CUPTI dropped=0`）：`NemoChonk-422B MXFP4`（`VX_M5_HOPPER_DENSE_F16=1`，免参数 Auto-DP 旁路）16K **`6,235.8`** / `M=1` `115.33` / `MTP` `166.72`（KO Code `229.33`）/ `C=16` RAW **`578.54`** steady / **`642.69`** overlap-dec（较 C1 自动 DP 达 `3.81×`）；`DeepSeek-V4.1-Flash VTQ-T3`（`lamport2=0ULP`，`P4B coop4`，自动 `pf_super=16384`）4K/16K/32K **`6,241.0 / 7,920.9 / 8,227.0`**（`+52.3–56.3%`，严格 `next=223/685/4693`）/ `M=1` **`130.00`** / 无损 `DSpark` EN **`320.41`** 与 KO **`322.38`**（`E[τ]=6.35`）。
+- **`DeepSeek-V4.1-Flash`（`ds41`）真多槽连续批处理（`M = B` 常驻 KV，最高 `16` 槽）**：
+  - 实现按槽跨步 `[S, ...]` 常驻 CSA2 KV（`ds41_select_resident_kv_slots`、`VXDS_RESIDENT_KV_SLOTS`）、覆盖 1-GPU / PP / `TP+EP-2`（`lamport2=0ULP`）/ `TP+EP-4` 的单遍 `forward_decode_batch(M = B)`、Hopper `sm_90a` 批处理 CSA2 稀疏注意力（`108–110 regs`，`0 B` 溢出）、默认 `8` 服务槽（`--slots`/`--max-active` 最高 `16`）、O(1) 常驻映射与固定 LRU 驱逐、`dspark_kv_stale` 保护以及经 Codex R1/R2 验证的 0 号槽恢复隔离 + `kv_global_reset_epoch_`。
+  - 真机受控 A/B（`4× V100-SXM2`，PP-4，显存 `37.4%` + CPU AVX2，`VX-DeepSeek-V4.1-Flash-1214-VTQ-T2`，`ctx=4096`，`T=0.0`）：`C=1` `30.14` vs 旧串行 `C=8` `29.09`（`0.97×`）vs 新 `M=B` `C=4` **`61.60`**（`2.04×`）、`C=8` **`78.45`**（较 `C=1` `2.60×` / 较旧串行 `C=8` `2.70×`）、`C=16` **`80.40`**（较 `34.94` `2.30×`）、LRU 8-on-4 **`52.80`**（`1.44×`）、`DSpark` `C=1 (63.66) → C=4 (61.38) → C=1 (63.54，完全一致)`；`2× V100` `TP+EP-2`（`lamport2=0ULP`，显存 `13.9%`）`C=1` `32.27` → `C=8` **`51.01 tok/s`**（`1.58×`）。（`2× H200` 真 `M=B` 批处理复测待测。）
+- **`XQ v4.0` / `XQ-KV v2`、社区 PR（`#21`、`#24`）与 CUDA 13 探测**：
+  - 集成 `XQ v4.0`（`#25`）、`XQ-KV v2` + `sm_75+` VXQ IMMA 预填充 + MoE AVX2 INT8 卸载（`#26`）、`@USSUERNAME` PR `#21` 与 `#24`（Volta `sm_70` FP16/`Q4_K`/`Q6_K`/`Q8_0` 改进及多架构保护），以及面向 CUDA 12.8/12.9 与 CUDA 13.x 的 `nvcc --list-gpu-code` 自动探测。
+
+### 日本語
+
+- **Hopper `sm_90a` Cycle 11b（`1× H100 80GB SXM5`）および `2× H200 141GB HBM3e NV18` 100% フル VRAM Cycle 2**：
+  - ネイティブ `MXFP8` WGMMA（`VX_HOPPER_MXFP8_WGMMA=1`、`0 B` スピル）：`1× H100` **`667.0 TFLOPS`** / `2× H200` **`695.9–700.8 TFLOPS`**（`4096×5120×5120`）。
+  - `1× H100` Cycle 11b（`CUPTI dropped=0`）：`Muse-30B FITQ 2.0` 4K **`11,951.1 tok/s`**（`7.01×`）/ `C=16` `908.65 / 1,036.84`；`Muse-30B NVFP4-SP` 4K **`12,235.0`**（`6.58×`）/ `M=1` `127.74` / `C=16` `1,106.24 / 1,248.65`；`Qwen4-35B FITQ` 4K **`23,262.9`** / ロスレス `DFlash2` EN Struct **`826.59`**（`E[τ]=9.07`、QSA ITS デッドロック修正 + V2 Q8 GEMV/Q8S HC）；`NemoChonk-95B` 16K **`13,254.0`**（`6.75×`）/ `MTP` **`373.41`** / `C=16` **`1,252.93`**。
+  - `2× H200` 100% HBM3e Cycle 2（`CUPTI dropped=0`）：`NemoChonk-422B MXFP4`（`VX_M5_HOPPER_DENSE_F16=1`、フラグ不要 Auto-DP バイパス）16K **`6,235.8`** / `M=1` `115.33` / `MTP` `166.72`（KO Code `229.33`）/ `C=16` RAW **`578.54`** steady / **`642.69`** overlap-dec（C1 自動 DP 比 `3.81×`）；`DeepSeek-V4.1-Flash VTQ-T3`（`lamport2=0ULP`、`P4B coop4`、自動 `pf_super=16384`）4K/16K/32K **`6,241.0 / 7,920.9 / 8,227.0`**（`+52.3–56.3%`、厳密 `next=223/685/4693`）/ `M=1` **`130.00`** / ロスレス `DSpark` EN **`320.41`** & KO **`322.38`**（`E[τ]=6.35`）。
+- **`DeepSeek-V4.1-Flash`（`ds41`）真のマルチスロット連続バッチ処理（`M = B` 常駐 KV、最大 `16` スロット）**：
+  - ストライド `[S, ...]` スロット別常駐 CSA2 KV（`ds41_select_resident_kv_slots`、`VXDS_RESIDENT_KV_SLOTS`）、1-GPU / PP / `TP+EP-2`（`lamport2=0ULP`）/ `TP+EP-4` 単一パス `forward_decode_batch(M = B)`、Hopper `sm_90a` バッチ CSA2 スパースアテンション（`108–110 regs`、`0 B` スピル）、既定 `8` スロット（`--slots`/`--max-active` 最大 `16`）、O(1) 常駐割当 + ピン留め LRU 退避、`dspark_kv_stale` ガード、および Codex R1/R2 検証済みスロット 0 復旧分離 + `kv_global_reset_epoch_` を実装しました。
+  - 実機 GPU 統制 A/B（`4× V100-SXM2`、PP-4、VRAM `37.4%` + CPU AVX2、`VX-DeepSeek-V4.1-Flash-1214-VTQ-T2`、`ctx=4096`、`T=0.0`）：`C=1` `30.14` vs 旧直列 `C=8` `29.09`（`0.97×`）vs 新 `M=B` `C=4` **`61.60`**（`2.04×`）、`C=8` **`78.45`**（`C=1` 比 `2.60×` / 旧直列 `C=8` 比 `2.70×`）、`C=16` **`80.40`**（`34.94` 比 `2.30×`）、LRU 8-on-4 **`52.80`**（`1.44×`）、`DSpark` `C=1 (63.66) → C=4 (61.38) → C=1 (63.54、完全一致)`；`2× V100` `TP+EP-2`（`lamport2=0ULP`、VRAM `13.9%`）`C=1` `32.27` → `C=8` **`51.01 tok/s`**（`1.58×`）。（`2× H200` 真 `M=B` バッチ再測定は未計測。）
+- **`XQ v4.0` / `XQ-KV v2`、コミュニティ PR（`#21`・`#24`）および CUDA 13 プローブ**：
+  - `XQ v4.0`（`#25`）、`XQ-KV v2` + `sm_75+` VXQ IMMA プリフィル + MoE AVX2 INT8 オフロード（`#26`）、`@USSUERNAME` 氏 PR `#21`・`#24`（Volta `sm_70` FP16/`Q4_K`/`Q6_K`/`Q8_0` 改善 + マルチアーキテクチャガード）、CUDA 12.8/12.9・CUDA 13.x 対応 `nvcc --list-gpu-code` 自動プローブを統合しました。
+
+---
+
 ## [1.1.0] - 2026-12-27 — Native FITQ 2.0, Hopper `sm_90a` (12-Fork Ecosystem), Silicon Atlas Waves 1–4 & H100 Roofline Convergence
 
 > Full 4-language release notes & benchmark tables:

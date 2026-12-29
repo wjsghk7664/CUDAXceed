@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <format>
+#include <mutex>
 #include <numeric>
 #include <unordered_set>
 
@@ -77,6 +78,67 @@ uint64_t query_nvml_physical_free_vram(std::string_view pci_bus_id, int fallback
   (void)fallback_gpu_idx;
   return 0;
 #endif
+}
+
+struct ProbedSmEntry {
+  int device = -1;
+  std::string gpu_name;
+  int cc_major = 0;
+  int cc_minor = 0;
+  uint64_t vram_total_bytes = 0;
+  int sm_count = 0;
+};
+
+std::mutex& probed_sm_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::vector<ProbedSmEntry>& probed_sm_entries() {
+  static std::vector<ProbedSmEntry> entries;
+  return entries;
+}
+
+void record_probed_sm_count(int device, const std::string& gpu_name,
+                            int cc_major, int cc_minor, uint64_t vram_total_bytes,
+                            int sm_count) {
+  if (sm_count <= 0) return;
+  std::lock_guard<std::mutex> lk(probed_sm_mutex());
+  auto& vec = probed_sm_entries();
+  for (auto& e : vec) {
+    if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.gpu_name == gpu_name) {
+      e.vram_total_bytes = vram_total_bytes;
+      e.sm_count = sm_count;
+      return;
+    }
+  }
+  vec.push_back({device, gpu_name, cc_major, cc_minor, vram_total_bytes, sm_count});
+}
+
+int lookup_probed_sm_count(int device, const std::string& gpu_name,
+                           int cc_major, int cc_minor, uint64_t vram_total_bytes) {
+  std::lock_guard<std::mutex> lk(probed_sm_mutex());
+  const auto& vec = probed_sm_entries();
+  for (const auto& e : vec) {
+    if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.gpu_name == gpu_name) {
+      return e.sm_count;
+    }
+  }
+  for (const auto& e : vec) {
+    if (e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.vram_total_bytes == vram_total_bytes && e.gpu_name == gpu_name) {
+      return e.sm_count;
+    }
+  }
+  for (const auto& e : vec) {
+    if (e.device == device && e.cc_major == cc_major && e.cc_minor == cc_minor &&
+        e.vram_total_bytes == vram_total_bytes) {
+      return e.sm_count;
+    }
+  }
+  return 0;
 }
 
 }  // namespace
@@ -195,6 +257,8 @@ HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx) {
     env.is_unified = g.integrated || (g.cc_major == 12 && g.cc_minor == 1);
     env.vram_total_bytes = g.vram_total;
     env.vram_free_bytes = g.vram_free > 0 ? g.vram_free : static_cast<uint64_t>(g.vram_total * 0.94);
+    record_probed_sm_count(resolved_gpu_idx, env.gpu_name, env.cc_major, env.cc_minor,
+                           env.vram_total_bytes, g.sm_count);
     const uint64_t nvml_free = query_nvml_physical_free_vram(g.pci_bus_id, g.index);
     if (nvml_free > 0 && nvml_free < env.vram_free_bytes) {
       env.vram_free_bytes = nvml_free;
@@ -654,6 +718,19 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     devs[0].vram_total_bytes = hw.vram_total_bytes;
     devs[0].vram_free_bytes = hw.vram_free_bytes;
     devs[0].gddr_bw_gbs = std::max(10.0, hw.gddr_bw_gbs);
+    for (const auto& h : opts.device_hints) {
+      if (h.device == devs[0].device && h.sm_count > 0) {
+        devs[0].sm_count = h.sm_count;
+        break;
+      }
+    }
+    if (devs[0].sm_count <= 0 && !opts.device_hints.empty() && opts.device_hints[0].sm_count > 0) {
+      devs[0].sm_count = opts.device_hints[0].sm_count;
+    }
+    if (devs[0].sm_count <= 0) {
+      devs[0].sm_count = lookup_probed_sm_count(
+          devs[0].device, devs[0].name, devs[0].cc_major, devs[0].cc_minor, devs[0].vram_total_bytes);
+    }
     rank_routes.push_back(vx::arch::resolve_rank_route(
         vx::arch::ModelFamily::Dense, 0, devs[0].device, devs[0].cc_major, devs[0].cc_minor,
         devs[0].sm_count, 0, devs[0].vram_total_bytes, devs[0].gddr_bw_gbs, devs[0].name));

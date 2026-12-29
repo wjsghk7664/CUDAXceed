@@ -3015,6 +3015,21 @@ struct GgufEngineImpl {
 
   __half* pre_cast_f16_buf_for(uint32_t type, int M, int K) const {
     if (cfg.exact_fp32_fitq || !cfg.allow_imma || !is_raw_f16_act_type(type)) return nullptr;
+#if defined(CX_ARCH_PACK_HOPPER)
+    if (!cfg.force_wmma_fp16 && M >= 32 && (K & 127) == 0 && kern::gpu::current_device_cc() == 90) {
+      const size_t min_scratch_b =
+          (d_w_full_f16 != nullptr && w_full_f16_bytes > 0)
+              ? w_full_f16_bytes
+              : ((d_q != nullptr && d_gate_buf != nullptr)
+                     ? std::min(q_attn_slab_bytes, gate_up_slab_bytes)
+                     : size_t(0));
+      if (min_scratch_b > 0 &&
+          vx::arch::hopper::hopper_can_skip_f16_cast(
+              type, M, K, min_scratch_b, /*is_sp_known_false=*/false, compute_stream)) {
+        return nullptr;
+      }
+    }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
     const bool is_nvfp4_t = vx::quant::nvfp4::is_nvfp4(static_cast<int>(type));
     const bool is_mxfp8_t = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
@@ -3049,17 +3064,26 @@ struct GgufEngineImpl {
     if (needs_raw_f16) {
       act_f16 = nullptr;
       if (!cfg.exact_fp32_fitq && cfg.allow_imma) {
-        bool direct_ada_fp8 = false;
+        bool direct_fp8_from_f32 = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (!cfg.force_wmma_fp16 && M >= 32 && (K & 127) == 0 &&
+            scratch_ptr != nullptr && scratch_b > 0 &&
+            kern::gpu::current_device_cc() == 90 &&
+            vx::arch::hopper::hopper_can_skip_f16_cast(
+                type, M, K, scratch_b, /*is_sp_known_false=*/!fitq_sp, compute_stream)) {
+          direct_fp8_from_f32 = true;
+        }
+#endif
 #if defined(CX_ARCH_PACK_ADA)
-        if (!cfg.force_wmma_fp16 && (K & 127) == 0 &&
+        if (!direct_fp8_from_f32 && !cfg.force_wmma_fp16 && (K & 127) == 0 &&
             scratch_ptr != nullptr && scratch_b > 0 &&
             (is_nvfp4_t
                  ? vx::arch::ada::device_uses_ada_nvfp4_fp8_for_m(M, -1, compute_stream)
                  : (is_mxfp8_t && M >= 16 && vx::arch::ada::device_uses_ada_fp8_gemm(-1, compute_stream)))) {
-          direct_ada_fp8 = true;
+          direct_fp8_from_f32 = true;
         }
 #endif
-        if (!direct_ada_fp8) {
+        if (!direct_fp8_from_f32) {
           if (pre_cast_f16 != nullptr) {
             act_f16 = pre_cast_f16;
           } else {
@@ -4609,7 +4633,8 @@ struct GgufEngineImpl {
 #endif
           } else {
             ffn_pre_f16 = pre_cast_f16_buf_for(rt.ffn_type, M, spec.n_embd);
-            kern::gpu::k_postnorm_res_rmsnorm_f16<<<M, 256, 0, compute_stream>>>(
+            kern::gpu::launch_postnorm_res_rmsnorm_f16(
+                compute_stream, M,
                 d_x, spec.n_embd, d_proj_tmp, spec.n_embd, nullptr, 0,
                 rt.d_post_attn_norm, nullptr, rt.d_ffn_norm,
                 spec.n_embd, post_eps, spec.rms_eps, spec.norm_add_unit_offset,
@@ -5000,7 +5025,8 @@ struct GgufEngineImpl {
 #endif
             } else {
               __half* next_f16 = pre_cast_f16_buf_for(layers[l + 1].attn_type, M, spec.n_embd);
-              kern::gpu::k_postnorm_res_rmsnorm_f16<<<M, 256, 0, compute_stream>>>(
+              kern::gpu::launch_postnorm_res_rmsnorm_f16(
+                  compute_stream, M,
                   d_x, spec.n_embd, d_ffn_accum, spec.n_embd, cpu_sub2, cpu_lds2,
                   ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr, rt.d_layer_scalar,
                   layers[l + 1].d_attn_norm, spec.n_embd, post_eps, spec.rms_eps, spec.norm_add_unit_offset,
@@ -5013,7 +5039,8 @@ struct GgufEngineImpl {
           } else if (can_fuse_final_raw) {
             pt0();
             __half* fin_f16 = pre_cast_f16_buf_for(head_type, M, spec.n_embd);
-            kern::gpu::k_postnorm_res_rmsnorm_f16<<<M, 256, 0, compute_stream>>>(
+            kern::gpu::launch_postnorm_res_rmsnorm_f16(
+                compute_stream, M,
                 d_x, spec.n_embd, d_ffn_accum, spec.n_embd, cpu_sub2, cpu_lds2,
                 ls.has_post_ffn_norm ? rt.d_post_ffn_norm : nullptr, rt.d_layer_scalar,
                 d_output_norm, spec.n_embd, post_eps, spec.rms_eps, spec.norm_add_unit_offset,

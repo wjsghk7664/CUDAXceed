@@ -7,7 +7,7 @@
 Complete catalog of all **160** pre-quantized checkpoints hosted under [**`karwin7664`**](https://huggingface.co/karwin7664) (**160** live + **0** uploading), mapped directly to [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) across [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) and all **12** specialized architecture forks.
 
 > [!NOTE]
-> **Quantization Scope (`v1.1.0`)**: Dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, Block-128 A8, Dense/MoE/AVX2 via [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) is now shipped in **`v1.1.0`** alongside verified `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `NL3`/`NL4`, `Q8_0`, and standard GGUF checkpoints.
+> **Quantization Scope (`v1.1.0` + `XQ v4.0` + Hopper Cycle 11b / `2× H200` Cycle 2)**: Dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, Block-128 A8, Dense/MoE/AVX2 via [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)), **`XQ v4.0`** (`VXQ`/`ATXQ`/`TXQ` via [`wjsghk7664/XQ`](https://github.com/wjsghk7664/XQ)), and **Hopper `sm_90a`** native kernels (`HopperXceed` / `HopperXceed-Dense`: native **`MXFP8`** WGMMA `667.0 TFLOPS` on H100 / `695.9–700.8 TFLOPS` on H200, `FITQ 2.0` `wgmma.s8`, `NVFP4-SP`/`MXFP4` `W4A8-FP8`, `FITQ-128` 2-WG WGMMA, plus verified 1× H100 Large-MoE offload and `2× H200 141GB NV18` 100% HBM3e Full-VRAM `NemoChonk-Flash-422B MXFP4` & `DeepSeek-V4.1-Flash VTQ-T3`) are shipped and physically verified alongside `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `NL3`/`NL4`, `Q8_0`, and standard GGUF checkpoints.
 
 ---
 

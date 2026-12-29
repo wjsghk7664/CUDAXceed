@@ -16,8 +16,8 @@ CUDAXceed (the portable CUDA upstream base for per-architecture forks such as Vo
   - Measures hardware capabilities at startup and computes an explicit capacity and bandwidth plan.
   - Executes unified speculative verification windows without external runtime frameworks or fixed memory layouts.
 - **Hardware & Storage Coverage**:
-  - Spans single or multiple GPUs (measured on `sm_70` Volta, executed on `sm_120a` Blackwell), host NUMA/UMA RAM, and NVMe/SATA SSD storage.
-  - Compiled across 11 SASS targets from `sm_61` Pascal through `sm_100a`/`sm_120a`/`sm_121a` Blackwell.
+  - Spans single or multiple GPUs across all 6 native NVIDIA architectures (`sm_70` Volta, `sm_75` Turing, `sm_80/86` Ampere, `sm_89` Ada, `sm_90a` Hopper, `sm_100a/103a/120a/121a` Blackwell) plus `sm_61` Pascal portable compatibility, host NUMA/UMA RAM, and NVMe/SATA SSD storage.
+  - Supports **CUDA 12.8/12.9** (full `sm_61..sm_121a` target matrix including Volta `sm_70`) and **CUDA 13.x** (automatic `nvcc --list-gpu-code` pre-probe filtering to supported `sm_75..sm_121a` targets, plus runtime `dlopen` of `libcublas.so.12`/`.13` or `cublas64_12`/`_13.dll`).
 
 ---
 
@@ -170,6 +170,28 @@ flowchart TD
   - Scales default serving slots/contexts, prefill workspaces, expert staging buffers, and link scheduler concurrency (`g2_async`, `defer_after`, `pull_async`).
   - Covers `< 7 GB`/`< 13 GB` entry GPUs (incl. `CMP 170HX 8 GB` on PCIe x4/x1), 16–24 GB consumer/workstation, 32–80 GB datacenter cards, and multi-GPU servers.
 
+#### Hopper `sm_90a` Native Pack, Cycle 11b & `2× H200` Full-VRAM Cycle 2 Roofline Pipeline (`src/arch/hopper/`, `src/ds41/`, `src/mistral5/`)
+
+- **Native `MXFP8` WGMMA (`hopper_nvfp4_e4m3_sm90.cuh`, `hopper_kernels.cu`)**:
+  - Executes `GgmlType::MXFP8` (`33 B / 32 elems`: 1 B UE8M0 + 32 B E4M3FN) through exact exponent-shift Block-128 E4M3 stripping into `128×128` and `128×256` FP8 WGMMA tiles (`1-CTA` and `2×1` cluster TMA 2D + PDL, `0 B` spills).
+  - Verified in `vx gpu-kcheck --synthetic` (Test 17) and `vx dense kcheck` (`relL2 = 2.59e-02`, `max_err = 3.26e-01`, `0 failures`), delivering **`667.0 TFLOPS` (`0.32 ms`)** on `1× H100 80GB SXM5` (`667.3 TFLOPS` in `dense kcheck`) and **`695.9 / 700.8 TFLOPS` (`0.31 ms`)** across GPU 0 / GPU 1 on `2× H200 141GB SXM5` at `4096×5120×5120`. Controlled by `VX_HOPPER_MXFP8_WGMMA=1` (default ON) and optional `VX_HOPPER_SKIP_F16_CAST=0` (default OFF to reuse L2-resident FP16 activations).
+- **Dense `FITQ 2.0` & `NVFP4-SP` (`hopper_fitq2_sm90.cuh`, `hopper_fa3_d128_sm90.cuh`, `hopper_decode_sm90.cuh`)**:
+  - Pairs 132-CTA persistent scheduling (`VX_HOPPER_PERSISTENT`), `2×1` thread-block cluster TMA multicast (`VX_HOPPER_CLUSTER`), `D=128` FlashAttention-3 Ping-Pong + Split-KV (`VX_HOPPER_FA3`), `FITQ 2.0` `wgmma.s8` (`11,951.1 tok/s` 4K prefill), and `NVFP4-SP` `W4A8-FP8` WGMMA (`12,235.0 tok/s` 4K prefill, `1,248.65 tok/s` `C=16` pure decode) with 50 MiB L2 persistence (`VX_HOPPER_L2_PERSIST`).
+- **MoE `qwen4exp` & `mistral5` (`hopper_hc_q8s_sm90.cuh`, `hopper_m5_mxfp4_sm90.cuh`, `src/gpu/hopper_q8_gemv_sm90.cuh`, `src/mistral5/`, `src/serve/cli.cpp`)**:
+  - **Qwen4 MoE (`W3`)**: 2-WG FP16 QSA WGMMA (`br4`/`br8` ITS deadlock fix), 2-WG INT8 `FITQ-128` WGMMA, 2-kernel PDL zero-atomic HC3 (`VX_HOPPER_FITQ_HC3`), and Cycle 11b V2 coalesced 128-bit `L1::no_allocate.L2::256B` `Q8_0` GEMV + Hopper Q8S HC `R=1`/`R=2..16` INT8 IMMA (`VX_HOPPER_W3_Q8_V2=1`).
+  - **Mistral 5 (`W4` / `W5` 422B)**: 2-WG MXFP4 QGMMA prefill (`VX_HOPPER_M5_MOE_2WG`), pipelined GDP WY sweep (`VX_HOPPER_M5_GDP_WY8`/`VX_HOPPER_M5_GDP_WY_PIPE`), batched `C=16` MXFP4 MoE (`VX_HOPPER_M5_MOE_BATCH`), streaming `Q8_0` GEMV + fused Q8 norms (`VX_HOPPER_M5_Q8_GEMV`/`VX_HOPPER_M5_FUSE_Q8`), `R>=8`-scoped PDL (`VX_HOPPER_M5_PDL=1`, optional `VX_HOPPER_M5_M1_PDL=0`), optional SMEM-staged `R=1` MoE (`VX_HOPPER_M5_MOE_R1=0` default, `=1` opt-in), and Pack 5J Neuron-Major exact ReLU² ZeroSkip CPU-hybrid offload (`12× AVX-512 VNNI`) for single-GPU 422B runs.
+  - **Mistral 5 Hopper Pre-Dequantized FP16 Dense Shadow Pool & Graph-Safe Staging (`mistral5_engine.cu`, `mistral5_kernels.cu/.cuh`)**: When `VX_M5_HOPPER_DENSE_F16=1` (default ON on `cc == 90`, disabled in `--exact`/deterministic mode, guarded by `>= 6 GiB` free VRAM headroom), all dense `Q8_0` matrices (GDP, MQA/DSA, dense FFN, MoE gate/shared, MTP) are pre-dequantized once at load time into a contiguous per-rank FP16 pool (`RankCtx::d_dense_f16_pool`). Batched steps (`R >= 8`, covering `C=16` serve and prefill) execute FP16 Tensor Core GEMM through a fixed non-resizable `CublasCtx::x_f16_graph` activation staging buffer (zero `cudaMalloc` inside CUDA Graph capture), while `R <= 7` keeps compact `Q8_0` weights (zero `M=1` bandwidth regression).
+  - **Mistral 5 Native `TP+EP` Auto-DP Bypass (`src/serve/cli.cpp`)**: `resolve_replica_plan()` routes `mistral5` alongside `ds41` and `dense` so `--replicas auto` stays at `n_rep = 1` instead of splitting multi-GPU rigs into offloaded single-GPU DP replicas, enabling flag-free `100% HBM3e` `TP+EP-2` NVLink serving (`642.69 tok/s` `C=16` Struct overlap-dec on `2× H200`, `3.81×` vs. accidental 2-replica DP).
+- **DeepSeek-V4.1-Flash (`ds41`) Hopper Cycle 2 Pipeline (`src/arch/hopper/hopper_ds41_sm90.h/.cu`, `src/ds41/ds41_engine.h/.cu`, `src/ds41/ds41_kernels.cu`, `src/serve/ds41_backend.cpp`)**:
+  - **Double-Buffered SMEM VTQ WGMMA (`k_hop_ds41_vtq_moe_gu_wgmma_sm90` / `k_hop_ds41_vtq_moe_down_wgmma_sm90`)**: 2-WG INT8 WGMMA routed-expert Gate+Up+SwiGLU and Down kernels sharing double-buffered 128B-swizzled weights (`W[2][2][64×128]`, `32 KiB`) and shared activations (`X[2][BN×128]`, `0 B` spills), paired with 227 KiB opt-in SMEM `BM=64×BN=128` 2-WG FP16 RS WGMMA CSA2 indexer/sparse attention (`VX_HOPPER_DS41_WGMMA=1`, `VX_HOPPER_DS41_CSA2=1`). Opt-in TF32 mHC mix projection (`VX_HOPPER_DS41_MHC_TF32`) defaults to `0` so exact FP32 1-pass maintains `100%` `next=` token parity (`next=223 / 685 / 4693` across 4K/16K/32K).
+  - **`P4B` `coop4` Zero-Spill VTQ Small-M Kernel (`k_hop_ds41_vtq_small_gu_coop4_sm90` / `k_hop_ds41_vtq_small_down_coop4_sm90`)**: Accelerates `nt ∈ {1, 2}` small routed experts during multi-token `DSpark` verification (`B >= 2`) with 4× CTA parallelism and pipelined 128-bit streaming HBM3e loads (`ld.global.nc.L1::no_allocate.L2::256B.v4.u32`, `0 B` spills).
+  - **2-Rank 128-Bit Lamport Zero-Barrier NVLink AllReduce (`lamport2=0ULP`)**: Clean-room MIT 128-bit sentinel AllReduce (`k_lamport_allreduce_{f16,f32}_2_mhc_post`, fused with mHC post-residual) reusing the existing 2-rank `d_ll8_buf` allocation for bit-exact `0-ULP` CUDA-Graph-safe `TP+EP-2` decode (`VXDS_LAMPORT=1`).
+  - **H200 Auto `pf_super=16384` Super-Chunk Promotion (`ds41_engine.cu`)**: On Hopper `sm_90` with `>= 120 GiB` total VRAM and `>= 16 GiB` free VRAM (H200 `141 GB`), `pf_super` automatically promotes to `min(max_ctx, 16384)` (leaving H100 `80 GB` at `6144`, overridable via `VXDS_PF_SUPER_CHUNK`), amortizing all 384 routed VTQ experts across full 16K blocks (`7,920.9 tok/s` 16K / `8,227.0 tok/s` 32K on `2× H200`).
+  - **RAII Copy-on-Write GPU-VRAM KV Snapshot Slabs (`Ds41GpuKvSlab`)**: Per-slot prefix snapshots and pinned LRU eviction snapshot/restore slot KV caches directly in GPU VRAM (`cudaMemcpyAsync` D2D) using `std::shared_ptr<Ds41GpuKvSlab>` slabs (`>= 16 MiB` rounded capacity, `2 GiB` free-VRAM headroom guard, in-place reuse when `use_count() == 1`, preserved across restores via `clear_preserving_gpu_slabs()`), eliminating D2H/H2D host round-trips when evicting or restoring inactive slots.
+  - **True Multi-Slot Continuous Batching (`M = B` Decode with Resident Per-Slot KV, `kDs41MaxSlots = 16`)**: Strided `[S, ...]` resident per-slot CSA2 KV (`win_kv_cache`, `compress_kv`, `index_k`, and `r=2` carryover on L2/L8/L14) automatically sized by `ds41_select_resident_kv_slots()` (overridable via `VXDS_RESIDENT_KV_SLOTS`) so full-VRAM rigs hold all `16` slots without starving `GpuExpertPool` on offload GPUs. `Ds41Backend` defaults to `8` serving slots (honoring `--slots`/`--max-active`, with `vx chat` explicitly pinning `slots=1`), maintains O(1) zero-copy `ensure_slot_resident_locked` slot assignment with pinned LRU fallback, executes a single `M = B` batched decode pass (`forward_decode_batch`) across 1-GPU / PP / `TP+EP-2` (`lamport2=0ULP`) / `TP+EP-4` (`lamport4`) using per-slot batched RoPE, window-KV, compressor, scatter, indexer, and CSA2 sparse attention kernels (including Hopper `sm_90a` `k_hop_ds41_csa2_sparse_attn_d512_sm90`, `0 B` spills), and tracks `dspark_kv_stale` so slots that participated in `B >= 2` batched decode suppress stale DSpark drafts while subsequent fresh or clean single-slot requests on `hw_slot == 0` re-enable DSpark cleanly.
+- **CUDA 12.8/12.9 & CUDA 13.x Compatibility (`CMakeLists.txt`)**:
+  - Probes `nvcc --list-gpu-code` prior to `enable_language(CUDA)` so CUDA 13.x builds cleanly target `sm_75..sm_121a` (including `sm_90a` Hopper and Blackwell) without passing removed `sm_61`/`sm_70` flags, while CUDA 12.8/12.9 compiles all targets including Volta `sm_70`. Requires `CMake >= 3.26` for `*a` architecture-accelerated targets.
+
 #### Self-Selecting Kernel Registry (`src/kern/registry.h`)
 
 - **Declarative Kernel Entries (`vx::kern::Entry` in `vx::kern::Registry`)**:
@@ -211,8 +233,20 @@ CUDAXceed/
 │   └── vx_mtp_fetch.py                # Resumable Hugging Face BF16 MTP drafter tensor downloader (`vx fetch-mtp`)
 ├── third_party/                       # Vendored header/source dependencies (cpp-httplib, nlohmann/json, minja, llama GBNF)
 ├── src/
-│   ├── arch/                          # Architecture-specific kernel hook packs (`portable` default base)
+│   ├── arch/                          # Architecture-specific kernel hook packs (`portable` default base + 6 native packs)
 │   │   ├── arch_hooks.h               # Common architecture hook declarations
+│   │   ├── execution_tier.h           # Canonical Architecture × Model support tier SSOT (`vx arch-matrix`)
+│   │   ├── hopper/                    # Hopper sm_90a native pack (`HopperXceed` / `HopperXceed-Dense`, C11b + H200 C2)
+│   │   │   ├── hopper_policy.h        # WGMMA descriptors, 128B swizzle math, 50 MiB L2 & NVLink 4.0 policy
+│   │   │   ├── hopper_kernels.h/.cu   # Host launchers & synthetic Test 1–17 self-checks (MXFP8 667 H100 / 701 H200 TFLOPS)
+│   │   │   ├── hopper_ds41_sm90.h/.cu # DeepSeek-V4.1 double-buffered SMEM VTQ WGMMA, P4B coop4 small-M & 227 KiB CSA2
+│   │   │   ├── hopper_fp8_sm90.cuh    # FP8 E4M3 WGMMA, 228 KiB FA3/MLA, and MoE grouped FP8 kernels
+│   │   │   ├── hopper_fitq2_sm90.cuh  # FITQ 2.0 wgmma.s8 persistent + 2x1 cluster TMA multicast kernels
+│   │   │   ├── hopper_nvfp4_e4m3_sm90.cuh # NVFP4-SP / MXFP4 W4A8-FP8 & native MXFP8 128x128/128x256 WGMMA
+│   │   │   ├── hopper_fa3_d128_sm90.cuh   # Dense D=128 FA3 Ping-Pong + Split-KV prefill attention
+│   │   │   ├── hopper_hc_q8s_sm90.cuh # Q8S Hyper-Connections R=1 streaming FP32 & R=2..16 INT8 IMMA (`W3_Q8_V2`)
+│   │   │   ├── hopper_m5_mxfp4_sm90.cuh   # Mistral 5 2-WG MXFP4 QGMMA prefill & batched/R=1 MoE decode
+│   │   │   └── hopper_wgmma.cuh / hopper_tma.cuh / hopper_pdl.cuh / hopper_decode_sm90.cuh # PTX ISA 8.x primitives
 │   │   └── portable/                  # Portable multi-architecture default hook implementations
 │   │       ├── arch_pack.cmake        # Portable pack CMake wiring
 │   │       ├── arch_decode_hooks.cuh  # Default decode hook stubs
@@ -425,7 +459,9 @@ CUDAXceed(및 VoltaXceed 등 아키텍처별 포크의 포터블 CUDA 업스트�
 
 - **핵심 타깃 아키텍처**: **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`): 48개 레이어의 Gated Delta-Net + 양자화 희소 어텐션 + 레이어당 라우팅 전문가 512개 중 활성 10개 + 공유 전문가 1개, 그리고 1레이어 다중 토큰 예측(MTP) 드래프터.
 - **자가 보정 런타임**: 고정 메모리 배치 대신 기동 시 하드웨어를 실측하고 용량·대역폭 계획을 수립해 통합 투기 검증 창(Verification Window)을 실행합니다.
-- **하드웨어·저장장치 지원**: 단일·다중 GPU(`sm_70` Volta 실측, `sm_120a` Blackwell 실기 구동, `sm_61` Pascal~`sm_100a`/`sm_120a`/`sm_121a` Blackwell 11개 네이티브 SASS 타깃), 호스트 NUMA/UMA RAM, NVMe/SATA SSD 전반을 아우릅니다.
+- **하드웨어·저장장치 지원**:
+  - 6대 네이티브 NVIDIA 아키텍처(`sm_70` Volta, `sm_75` Turing, `sm_80/86` Ampere, `sm_89` Ada, `sm_90a` Hopper, `sm_100a/103a/120a/121a` Blackwell) 및 `sm_61` Pascal 포터블 호환의 단일·다중 GPU, 호스트 NUMA/UMA RAM, NVMe/SATA SSD 전반을 아우릅니다.
+  - **CUDA 12.8/12.9**(Volta `sm_70` 포함 `sm_61..sm_121a` 전체)와 **CUDA 13.x**(`nvcc --list-gpu-code` 사전 프로브로 `sm_75..sm_121a` 자동 필터링 및 `libcublas.so.12`/`.13`·`cublas64_12`/`_13.dll` 동적 로드)를 모두 지원합니다.
 
 ---
 
@@ -562,6 +598,19 @@ flowchart TD
   - 감지된 VRAM·PCIe 대역폭에 맞춰 기본 서빙 슬롯·문맥 길이, 프리필 작업 공간, 전문가 스테이징 버퍼, 링크 스케줄러 비동기 옵션(`g2_async`, `defer_after`, `pull_async`)을 조정합니다.
   - `< 7 GB` / `< 13 GB` 보급형 GPU(PCIe x4/x1 라이저의 `CMP 170HX 8 GB` 포함), 16 GB~24 GB 소비자/워크스테이션 카드, 32 GB~80 GB 데이터센터 카드, 다중 GPU 서버 전반에 적용됩니다.
 
+#### Hopper `sm_90a` 네이티브 팩 및 Cycle 11b 루프라인 파이프라인 (`src/arch/hopper/`)
+
+- **네이티브 `MXFP8` WGMMA (`hopper_nvfp4_e4m3_sm90.cuh`, `hopper_kernels.cu`)**:
+  - `GgmlType::MXFP8`(`33 B / 32 elems`: 1 B UE8M0 + 32 B E4M3FN)을 정확한 지수 시프트 기반 Block-128 E4M3 스트립으로 변환해 `128×128`·`128×256` FP8 WGMMA 타일(`1-CTA` 및 `2×1` 클러스터 TMA 2D + PDL, 스필 `0 B`)로 실행합니다.
+  - `vx gpu-kcheck --synthetic` (Test 17) 및 `vx dense kcheck` 검증 통과(`relL2 = 2.59e-02`, `max_err = 3.26e-01`, `0 failures`), 1× H100 80GB SXM5 `4096×5120×5120` 기준 종단 **`667.0 TFLOPS` (`0.32 ms`)** 실측. `VX_HOPPER_MXFP8_WGMMA=1`(기본 ON) 및 선택적 `VX_HOPPER_SKIP_F16_CAST=0`(기본 OFF, L2 상주 FP16 활성 재사용)으로 제어합니다.
+- **Dense `FITQ 2.0` 및 `NVFP4-SP` (`hopper_fitq2_sm90.cuh`, `hopper_fa3_d128_sm90.cuh`, `hopper_decode_sm90.cuh`)**:
+  - 132-CTA 지속 타일 스케줄러(`VX_HOPPER_PERSISTENT`), `2×1` 스레드 블록 클러스터 TMA 멀티캐스트(`VX_HOPPER_CLUSTER`), `D=128` FlashAttention-3 핑퐁 + Split-KV(`VX_HOPPER_FA3`), `FITQ 2.0` `wgmma.s8`(4K 프리필 `11,951.1 tok/s`), `NVFP4-SP` `W4A8-FP8` WGMMA(4K 프리필 `12,235.0 tok/s`, `C=16` 순수 디코드 `1,248.65 tok/s`)를 50 MiB L2 영속성(`VX_HOPPER_L2_PERSIST`)과 결합합니다.
+- **MoE `qwen4exp` 및 `mistral5` (`hopper_hc_q8s_sm90.cuh`, `hopper_m5_mxfp4_sm90.cuh`, `src/gpu/hopper_q8_gemv_sm90.cuh`)**:
+  - **Qwen4 MoE (`W3`)**: 2-WG FP16 QSA WGMMA(`br4`/`br8` ITS 데드락 수정 포함), 2-WG INT8 `FITQ-128` WGMMA, 2-커널 PDL 무원자 HC3(`VX_HOPPER_FITQ_HC3`), Cycle 11b V2 병합 128비트 `L1::no_allocate.L2::256B` `Q8_0` GEMV 및 Hopper Q8S HC `R=1`/`R=2..16` INT8 IMMA(`VX_HOPPER_W3_Q8_V2=1`).
+  - **Mistral 5 (`W4`)**: 2-WG MXFP4 QGMMA 프리필(`VX_HOPPER_M5_MOE_2WG`), 파이프라인 GDP WY 스윕(`VX_HOPPER_M5_GDP_WY8`/`VX_HOPPER_M5_GDP_WY_PIPE`), 배치 `C=16` MXFP4 MoE(`VX_HOPPER_M5_MOE_BATCH`), 스트리밍 `Q8_0` GEMV + 융합 Q8 정규화(`VX_HOPPER_M5_Q8_GEMV`/`VX_HOPPER_M5_FUSE_Q8`), `R>=8` 범위 PDL(`VX_HOPPER_M5_PDL=1`, 선택적 `VX_HOPPER_M5_M1_PDL=0`), 선택적 SMEM 스테이징 `R=1` MoE(`VX_HOPPER_M5_MOE_R1=0` 기본, `=1` 옵트인).
+- **CUDA 12.8/12.9 및 CUDA 13.x 호환성 (`CMakeLists.txt`)**:
+  - `enable_language(CUDA)` 호출 전 `nvcc --list-gpu-code`를 사전 프로브해 CUDA 13.x에서 제거된 `sm_61`/`sm_70`을 자동 제외하고 `sm_75..sm_121a`(`sm_90a` Hopper 및 Blackwell 포함)를 안전하게 빌드하며, CUDA 12.8/12.9에서는 Volta `sm_70` 포함 전 타깃을 컴파일합니다. `*a` 아키텍처 가속 타깃에는 `CMake >= 3.26`이 필요합니다.
+
 #### 자기 선택형 커널 등록부 (`src/kern/registry.h`)
 
 - **선언적 커널 항목 (`vx::kern::Entry` → `vx::kern::Registry`)**:
@@ -600,8 +649,19 @@ CUDAXceed/
 │   └── vx_mtp_fetch.py                # 이어받기를 지원하는 Hugging Face BF16 MTP 드래프터 텐서 다운로더 (`vx fetch-mtp`)
 ├── third_party/                       # 내장 서드파티 의존성 (cpp-httplib, nlohmann/json, minja, llama GBNF)
 ├── src/
-│   ├── arch/                          # 아키텍처별 커널 훅 팩 (`portable` 기본 베이스)
+│   ├── arch/                          # 아키텍처별 커널 훅 팩 (`portable` 기본 베이스 + 6대 네이티브 팩)
 │   │   ├── arch_hooks.h               # 공통 아키텍처 훅 선언부
+│   │   ├── execution_tier.h           # 표준 아키텍처 × 모델 지원 등급 SSOT (`vx arch-matrix`)
+│   │   ├── hopper/                    # Hopper sm_90a 네이티브 팩 (`HopperXceed` / `HopperXceed-Dense`, Cycle 11b)
+│   │   │   ├── hopper_policy.h        # WGMMA 서술자, 128B 스위즐 연산, 50 MiB L2 및 NVLink 4.0 정책
+│   │   │   ├── hopper_kernels.h/.cu   # 호스트 런처 및 합성 Test 1–17 자가 검증 (MXFP8 667 TFLOPS 포함)
+│   │   │   ├── hopper_fp8_sm90.cuh    # FP8 E4M3 WGMMA, 228 KiB FA3/MLA, MoE 그룹화 FP8 커널
+│   │   │   ├── hopper_fitq2_sm90.cuh  # FITQ 2.0 wgmma.s8 지속 스케줄러 + 2x1 클러스터 TMA 멀티캐스트 커널
+│   │   │   ├── hopper_nvfp4_e4m3_sm90.cuh # NVFP4-SP / MXFP4 W4A8-FP8 및 네이티브 MXFP8 128x128/128x256 WGMMA
+│   │   │   ├── hopper_fa3_d128_sm90.cuh   # Dense D=128 FA3 핑퐁 + Split-KV 프리필 어텐션
+│   │   │   ├── hopper_hc_q8s_sm90.cuh # Q8S 하이퍼-커넥션 R=1 스트리밍 FP32 및 R=2..16 INT8 IMMA (`W3_Q8_V2`)
+│   │   │   ├── hopper_m5_mxfp4_sm90.cuh   # Mistral 5 2-WG MXFP4 QGMMA 프리필 및 배치/R=1 MoE 디코드
+│   │   │   └── hopper_wgmma.cuh / hopper_tma.cuh / hopper_pdl.cuh / hopper_decode_sm90.cuh # PTX ISA 8.x 프리미티브
 │   │   └── portable/                  # 포터블 멀티-아키텍처 기본 훅 구현체
 │   │       ├── arch_pack.cmake        # 포터블 팩 CMake 연결
 │   │       ├── arch_decode_hooks.cuh  # 기본 디코드 훅 스텁

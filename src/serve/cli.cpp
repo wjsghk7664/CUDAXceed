@@ -1248,13 +1248,19 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
   const int n_cards = static_cast<int>(p.all_devs.size());
   const int max_stages = m.mb ? std::max(1, m.mb->hp.n_layer) : 48;
   const std::string rep_str = a.get("replicas", "1");
-  if (m.is_ds41 || m.is_dense) {
+  const bool is_m5_model = m.mb.has_value() && m.mb->hp.is_mistral5();
+  if (m.is_ds41 || m.is_dense || is_m5_model) {
     if (rep_str == "auto") {
       p.n_rep = 1;
       p.ram_ok = true;
     } else {
       const int rep_v = parse_strict_int(rep_str, "--replicas");
       if (rep_v < 1 || rep_v > 64) fail("--replicas {}: expected 'auto' or integer in [1, 64]", rep_str);
+      if (ra_single_session && rep_v > 1) {
+        fail("mistral5: --remote-aux / --pp-peer connects to a single-session worker and does not support --replicas {} "
+             "(use --replicas 1)",
+             rep_v);
+      }
       p.n_rep = rep_v;
     }
     return p;

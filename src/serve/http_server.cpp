@@ -1283,7 +1283,7 @@ struct HttpServer::Impl {
     svr.Get("/api/version", [](const httplib::Request&, httplib::Response& res) { reply(res, ollama_version()); });
     svr.Get("/version", [](const httplib::Request&, httplib::Response& res) {
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "1.1.0"
+#define VX_VERSION_STR "1.1.1"
 #endif
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"

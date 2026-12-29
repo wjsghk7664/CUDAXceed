@@ -4,7 +4,7 @@
   <a href="BENCHMARKS.md">English</a> &nbsp;|&nbsp; <a href="BENCHMARKS.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="BENCHMARKS.ja.md">日本語</a>
 </p>
 
-以下全部数值均原样提取自经过实测验证的 `CUDAXceed v1.0.0–v1.1.0` 物理硬件基准测试档案（**13 套物理硬件平台 / 14 份主汇总配置**，覆盖全部 **6 代原生特化 NVIDIA GPU 架构**：**Volta `sm_70`**、**Turing `sm_75`**、**Ampere `sm_80/86`**、**Ada `sm_89`**、**Hopper `sm_90a`** 与 **Blackwell `sm_120a`**）。不含任何估算值、外推值或第三方横向对比。
+以下全部数值均原样提取自经过实测验证的 `CUDAXceed v1.0.0–v1.1.0` 物理硬件基准测试档案（**14 套物理硬件平台 / 15 份主汇总配置**，覆盖全部 **6 代原生特化 NVIDIA GPU 架构**：**Volta `sm_70`**、**Turing `sm_75`**、**Ampere `sm_80/86`**、**Ada `sm_89`**、**Hopper `sm_90a`** 与 **Blackwell `sm_120a`**）。不含任何估算值、外推值或第三方横向对比。
 
 ---
 
@@ -14,7 +14,7 @@
 - **纯预填充（Pure Prefill）**：使用 `vx-prefill` 与 TTFT 分离独立实测 `4K / 8K / 16K / 32K` 上下文吞吐。
 - **解码与投机解码**：排除预热后取 Best-of-3（`--reps 4`，另有说明者取排除预热 Best-of-2），严格无损（`--no-relax`，验证 `E[τ]`），并同步标明量化格式、比特宽（`bpw`）、显存/内存分布、互联方式以及 `T=0.0` / `T=0.7` 与多用户连续批处理（`C=1/2/4/8/16`）成绩。
 - **物理屋顶线收敛证明**：旗舰单卡与多卡工作负载均经多轮 CUPTI（`dropped=0`）、`ptxas` 零寄存器溢出（`STL=0`）与 `<2%` 剩余屋顶线余量验证。
-- **量化格式范围（`v1.1.0`）**：专用 **`FITQ 2.0`**（`Container v2`、15-code 网格量化、Block-128 A8、Dense/MoE/AVX2）现已在 **`v1.1.0`** 正式交付并完成真机实测验证，与 `VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4` 及标准 GGUF 并行提供。
+- **量化格式范围（`v1.1.0` + `XQ v4.0` + Hopper Cycle 11b / `2× H200` Cycle 2）**：专用 **`FITQ 2.0`**（`Container v2`、15-code 网格量化、Block-128 A8、Dense/MoE/AVX2）、**`XQ v4.0`**（`VXQ`/`ATXQ`/`TXQ`）与原生 Hopper **`MXFP8`** WGMMA（H100 `667.0 TFLOPS` / H200 `695.9–700.8 TFLOPS`，`0 failures`）均已正式交付并完成真机实测验证，与 `VTQ 1.0`、`TuringQ TQ4`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4` 及标准 GGUF 并行提供。
 
 ---
 
@@ -22,10 +22,10 @@
 
 | 验证门禁 / 目标 | 平台与工具链 | 实测结果 |
 | :--- | :--- | :--- |
-| **Linux 7 架构 CUDA 与 H100 `sm_90a` 门禁（`v1.1.0`）** | GCC 13.3 + CUDA 12.9（`70;75;80;86;89;90a;120a`，`-DVX_WERROR=ON`） | **37/37 CTest**（H100 `47.02 s`），`vx dense kcheck` `0 failure(s)`，`vx gpu-kcheck --synthetic` Hopper `0 failure(s)`，`CUPTI dropped=0`，WGMMA `STL=0`，FITQ 2.0 `0 B` 溢出（`sm_70`/`sm_86` 共 `296` Dense + `119` MoE 内核） |
+| **Linux 7 架构 CUDA 与 Hopper `sm_90a` 门禁（`v1.1.0` + Cycle 11b / H200 Cycle 2）** | GCC 13.3 + CUDA 12.9（`70;75;80;86;89;90a;120a`，`-DVX_WERROR=ON`） | **37/37 CTest**（H100 `47.02 s`），`vx dense kcheck` `0 failure(s)`，H100 与 `2× H200` 双卡 `vx gpu-kcheck --synthetic` 均为 `0 failure(s)`（含 `hopper sm_90a ds41` `0 failure(s)` 及 Test 17 原生 **`MXFP8`** WGMMA H100 **`667.0 TFLOPS`** / H200 **`695.9–700.8 TFLOPS`**），`CUPTI dropped=0`，`SW/HW Thermal Slowdown = 0 us`，WGMMA `STL=0`，FITQ 2.0 `0 B` 溢出（`sm_70`/`sm_86` 共 `296` Dense + `119` MoE 内核） |
 | **Linux 6 架构 CUDA 基线（`v1.0.0`）** | GCC 13.3 + CUDA 12.9（`70;75;80;86;89;120a`，`-DVX_WERROR=ON`） | **247/247 目标**，0 错误，0 警告，**30/30 CTest**，`119,938` 个内核（超过 64 KiB 静态 SMEM：`0`） |
 | **Windows MSVC + CUDA 构建** | MSVC 19.44 `/W4 /WX` + CUDA 12.9（`sm_86`） | **236/236 目标**，0 错误，0 警告，**30/30 CTest** |
-| **GPU 合成内核自检** | 物理 Tesla V100（`sm_70`）、RTX 3060（`sm_86` WDDM）与 H100 SXM5（`sm_90a`） | **0 失败**（`vx gpu-kcheck --synthetic` 与 `vx dense kcheck`） |
+| **GPU 合成内核自检** | 物理 Tesla V100（`sm_70`）、RTX 3060（`sm_86` WDDM）、H100 SXM5 与 2× H200 SXM5（`sm_90a`） | **0 失败**（`vx gpu-kcheck --synthetic` 与 `vx dense kcheck`） |
 | **三通道真实场景 E2E QA** | Lane A Mock（Linux+Win `39/39`）· Lane B V100（`48/48` + `44/44`）· Lane C Win11 RTX 3060（`47/47`） | **178/178 通过，0 失败**（OpenAI、Anthropic、Responses、Ollama、视觉、DFlash2、工具调用、Router 模式） |
 | **Codex PR 审查门禁 v2.1** | `gpt-6.3-astra`（受控轮次，`-s read-only`） | **`P0=0 / P1=0`** · MIT 许可证与 `THIRD_PARTY_NOTICES.md` · 禁用许可证扫描 `0 命中` |
 
@@ -90,14 +90,16 @@
 | **`Muse-Glimmer-1.5-30B`** | Ada-NVFP4 (100% Full-VRAM) | 4K: `4,837.3` / 16K: `4,549.2` / 32K: `4,329.1` | mean `55.67` / max `55.76` (10p) | DFlash2 (Lossless): mean `404.29` / max `687.88`, E[τ] mean 9.54 / max 15.94 | C=16 agg `1,888.63` / pure `2,591.13` (E[τ]=15.94) | 4K PF `4,323.2→4,837.3` (1.12×); Spec `429.17→404.29` (0.94×) |
 | **`Gemma-4-31B-IT`** | NVFP4 (100% Full-VRAM) | 4K: `3,675.6` / 16K: `3,100.9` / 32K: `2,592.7` | — | DFlash2 (Lossless): mean `317.32` / max `563.67`, E[τ] mean 8.29 / max 14.17 | C=8 agg `908.50` / pure `1,106.28` (E[τ]=12.44) | 4K PF `3,277.9→3,675.6` (1.12×); Spec `297.76→317.32` (1.07×) |
 
-### Hopper (`sm_90a`) — 1x NVIDIA H100 80GB HBM3 SXM5 (132 SM，实测 HBM3 ~2,905–2,972 GB/s，`CUPTI dropped=0`，`STL=0`)
+### Hopper (`sm_90a`) — 1x NVIDIA H100 80GB HBM3 SXM5 (132 SM，实测 HBM3 ~2,910–2,974 GB/s，`CUPTI dropped=0`，`STL=0`，`SW/HW Thermal Slowdown = 0 us`)
 
-| 模型 | 量化格式与内存分布 | 纯预填充（`tok/s`） | 无损 RAW 解码（`T=0.0`，`tok/s`） | 无损投机解码（`T=0.0` / `T=0.7`，`tok/s` 与 `E[τ]`） | 多用户服务（`T=0.0`，`tok/s`） | C0 → Cycle 5 终版 |
+| 模型 | 量化格式与内存分布 | 纯预填充（`tok/s`） | 无损 RAW 解码（`T=0.0`，`tok/s`） | 无损投机解码（`T=0.0` / `T=0.7`，`tok/s` 与 `E[τ]`） | 多用户服务（`T=0.0`，`tok/s`） | C0 → Cycle 11b 终版 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Muse-Glimmer-1.5-30B-FITQ2-16G-32k`** *（W1）* | **FITQ 2.0**（`3.61 bpw`，`11.69 GiB`，100% HBM3，INT8 KV） | 4K: **`9,883.1`** / 16K: **`8,960.1`** / 32K: **`8,095.9`** | `M=1` Struct: **`125.71`** | — | 纯 AR `C=1`：`101.65`/`106.15` · `C=4`：`222.76`/`231.63` · `C=8`：`394.13`/`424.69` · `C=16`：**`677.23`** 总计 / **`764.40`** 纯解 | 4K/16K/32K PF **`5.80× / 5.35× / 4.94×`**（C0 `1,704.5/1,673.9/1,639.9`）；`C=16` **`4.91×`**；RAW `121.47→125.71` |
-| **`AX-Muse-Glimmer-1.5-30B-NVFP4`** *（W2）* | **NVFP4-SP**（`W4A8-FP8` WGMMA，`4.50 bpw`，`14.60 GiB`，100% HBM3，INT8 KV） | 4K: **`10,067.4`** / 16K: **`8,938.4`** / 32K: **`8,074.0`** | `M=1` Struct: **`84.76`** | — | 纯 AR `C=1`：`76.93`/`78.48` · `C=4`：`247.56`/`256.78` · `C=8`：`471.54`/`500.80`（`13.62×`）· `C=16`：**`789.15`** 总计 / **`870.93`** 纯解 | 4K/16K/32K PF **`5.41× / 4.91× / 4.55×`**（C0 `1,859.5`）；RAW `22.00→84.76`（**`3.85×`**）；`C=16` **`3.20× / 2.93×`** |
-| **`VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`** *（W3）* | **FITQ-128** `3.4 bpw`（100% HBM3 `10,240` 专家 `13.27 GB`，`f16` KV）+ `DFlash2-B16` | 4K: **`21,598.8`** / 16K: **`19,169.8`** / 32K: **`18,093.4`** | EN Struct **`229.50`** / Code **`228.34`** / Prose **`229.53`** | `DFlash2-B16`（无损）EN `T=0.0`：Struct **`671.62`**（`E[τ]=9.07`）、Code **`569.80`**（`7.94`）、Prose **`258.93`**（`2.23`）；EN `T=0.7`：Code **`640.66`**（`9.77`）；KO `T=0.0`：Struct **`630.33`**（`8.47`）、Code **`601.29`**（`7.94`） | — | 4K/16K/32K PF **`+20.0% / +16.9% / +17.3%`**（C0 `17,998.1/16,400.4/15,422.8`）；`CUPTI dropped=0` |
-| **`BX-NemoChonk-Nano-95B-Uncensored-MXFP4`** *（W4）* | **MXFP4**（`W4A8-FP8` WGMMA，100% HBM3 `47.92 GiB` 专家，`f16` KV） | 4K: **`9,933.2`** / 16K: **`9,812.0`** *（4/4 确定性 `next=23683`）* | `T=0.0` Struct: **`200.64`** *（最小 TTFT `61 ms`）* | — | — | 4K/16K PF **`5.03× / 5.00×`**（C0 `1,975.9/1,963.9`）；RAW `200.48→200.64`；`CUPTI dropped=0` |
+| **`Muse-Glimmer-1.5-30B-FITQ2-16G-32k`** *（W1）* | **FITQ 2.0**（`3.61 bpw`，`11.69 GiB`，100% HBM3，INT8 KV） | 4K: **`11,951.1`** / 16K: **`10,899.1`** / 32K: **`9,839.0`** | `M=1` Struct: **`133.58`** | — | 纯 AR `C=1`：`124.43`/`128.91` · `C=4`：`270.87`/`281.69` · `C=8`：`500.46`/`537.36` · `C=16`：**`908.65`** 总计 / **`1,036.84`** 纯解 | 4K/16K/32K PF **`7.01× / 6.51× / 6.00×`**（C0 `1,704.5/1,673.9/1,639.9`）；`C=16` 较 C0 **`6.59×`**（较 C5 `677.23/764.40` `+34.2% / +35.6%`）；RAW `121.47→133.58` |
+| **`AX-Muse-Glimmer-1.5-30B-NVFP4`** *（W2）* | **NVFP4-SP**（`W4A8-FP8` WGMMA，`4.50 bpw`，`14.60 GiB`，100% HBM3，INT8 KV） | 4K: **`12,235.0`** / 16K: **`10,956.6`** / 32K: **`9,896.4`** | `M=1` Struct: **`127.74`** | — | 纯 AR `C=1`：`119.72`/`123.44` · `C=4`：`354.40`/`373.08` · `C=8`：`665.84`/`717.64` · `C=16`：**`1,106.24`** 总计 / **`1,248.65`** 纯解 | 4K/16K/32K PF **`6.58× / 6.01× / 5.57×`**（C0 `1,859.5/1,821.9/1,775.4`）；RAW `22.00→127.74`（较 C0 **`5.81×`**，较 C5 `84.76` **`+50.7%`**）；`C=16` 较 C5（`789.15/870.93`）**`+40.2% / +43.4%`** |
+| **`VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`** *（W3）* | **FITQ-128** `3.4 bpw`（100% HBM3 `10,240` 专家 `13.25 GB`，`f16` KV）+ `DFlash2-B16` | 4K: **`23,263.0`** / 16K: **`22,159.8`** / 32K: **`21,673.6`** *（`br4`/`br8` QSA ITS 死锁已修复，`0 failures`）* | EN Struct: **`288.34`** | `DFlash2-B16`（无损，`--no-relax`）C11b `T=0.0`：EN Struct **`826.55`**（`E[τ]=8.47`）、EN Code **`760.91`**（`8.47`）、EN JSON-Guided **`529.51`**（`4.98`）、KO Struct **`817.51`**（`8.47`）*（C10：EN `T=0.7` Struct `763.79` / Code `673.92`，KO `T=0.0` Code `697.03` / 自由 JSON `528.37`）* | `C=16` Struct：**`933.01`** steady / **`1,123.32`** overlap-dec | 4K/16K/32K PF **`+29.3% / +35.1% / +40.5%`**（C0 `17,998.1/16,400.4/15,422.8`）；RAW 较 C5（`229.50`）**`+25.6%`**；`CUPTI dropped=0` |
+| **`BX-NemoChonk-Nano-95B-Uncensored-MXFP4`** *（W4）* | **MXFP4**（`W4A8-FP8` WGMMA，100% HBM3 `47.92 GB` 专家，`f16` KV） | 4K: **`12,682.7`** / 16K: **`13,254.2`** / 32K: **`12,777.2`** | `T=0.0` Struct: **`203.62`** *（最小 TTFT `30 ms`；开启 `VX_HOPPER_M5_MOE_R1=1` 达 `213.30`）* | Native MTP（`depth=3`，`T=0.0`）：Code **`373.43`**（`E[τ]=3.10`，最小 TTFT `40 ms`）、Struct **`292.12`**（`E[τ]=2.65`，最小 TTFT `30 ms`） | `C=16` Struct：**`897.27`** steady / **`998.10`** overlap-dec · Code：**`826.04`** steady / **`933.11`** overlap-dec | 4K/16K PF **`6.42× / 6.75×`**（C0 `1,975.9/1,963.9`）；`C=16` CUPTI `1,485.4 ms → 937.53 ms`（`dropped=0`） |
+| **`NemoChonk-Flash-422B-Pruned-MXFP4`** *（W5 · 大型 MoE 卸载）* | **MXFP4**（`32.3–34.4%` HBM3 `[58.15–61.83/179.95 GB]` + 锁页内存 `119.4–130.8 GB`，`12× AVX-512 VNNI` + Pack 5J NM ZeroSkip，`f16` KV） | 4K: **`1,179.7`** / 16K: **`2,332.9`** / 32K: **`2,815.6`** *（C2 `super_chunk=32768`，严格 `next=1095/2085/1135`）* | `T=0.0` Struct: **`33.52`** *（最小 TTFT `949 ms`）* | Native MTP（`depth=3`，`31.9%` HBM3）：C2 `T=0.0` EN Struct **`61.09`**（`E[τ]=2.67`）、KO Code **`62.74`**（`3.43`）、EN Code `48.89`（`1.95`）；C1b 全 7 项 `T=0.0` EN Code **`56.37`**（`2.62`）、Prose `51.90`（`1.95`）、自由 JSON `50.20`（`2.07`）、JSON-G `43.92`（`3.22`）、KO Struct `60.01`（`2.82`）；`T=0.7` EN Code `43.75`（`1.87`）/ Struct `42.06`（`2.25`） | `C=16` RAW `T=0.0`：Struct **`103.01`** steady / **`151.97`** overlap-dec（`noimma` `105.55/157.26`）· Code **`69.57`** steady / **`100.12`** overlap-dec *（C1b `70.77/102.93`）* | 4K/16K/32K PF 较 C0（`785.9/1,132.3/1,225.7`）**`1.50× / 2.06× / 2.30×`**；RAW 较 C0（`23.40`）**`1.43×`**；`CUPTI dropped=0` |
+| **`VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3`** *（W6 · 大型 MoE 卸载）* | **VTQ-T3**（`32.1–35.1%` HBM3 槽位 `[4,924–5,395/15,360]`，S3-FIFO HBM3 命中率 DSpark **`70.7%`** / RAW **`76.9%`** / `C=8` **`84.1%`** + `202.8 GB` 锁页内存 Engram-FP8 + `6.06 GB` 显存 DSpark） | 4K: **`1,049.3`** / 16K: **`1,486.5`** / 32K: **`1,547.4`** *（C1b 默认 `pf_super=16384`，`next=223/340/223`；`mmap=1` 16K **`1,681.3`** / 32K **`1,664.6`**）* | `T=0.0` Struct: **`38.25`**（`484 ms`）/ Code: **`23.52`**（`1,015 ms`） | `DSpark`（无损，自动冷专家窃取开启）：C1b `T=0.0` EN Struct **`44.46`**（`E[τ]=6.35`）、Code **`28.86`**（`4.70`）、Prose **`30.56`**（`2.51`）、自由 JSON **`28.61`**（`4.88`）、JSON-G **`31.63`**（`5.52`）、KO Struct **`49.08`**（`6.35`）、KO Code **`34.58`**（`6.05`）；C0 `T=0.7` EN Struct `36.31`（`5.40`）/ Code `24.03`（`3.79`） | `C=8` RAW `T=0.0`：Struct **`50.31`** steady / **`56.27`** overlap-dec（`2,504 ms`）· Code **`24.00`** steady / **`26.46`** overlap-dec（`5,126 ms`） | `DSpark` Struct **`+18.8%`**、Code **`+15.8%`**、KO Code **`+16.6%`**（较 C0 `37.43/24.92/29.65`）；`CUPTI dropped=0` |
 
 ### Blackwell (`sm_120a`) — 1x RTX 5060 Ti 16GB (180W, 386.6 GB/s GDDR7, PCIe 5.0 x8)
 
@@ -120,7 +122,7 @@
 
 ---
 
-## 4. 多 GPU 物理实测基准测试（5 套平台）
+## 4. 多 GPU 物理实测基准测试（6 套平台）
 
 ### Volta (`sm_70`) — 6x Tesla V100 SXM2 16GB (96 GiB HBM2, NV2 4-GPU + 2 PCIe, Dual EPYC 7452 1 TiB RAM)
 
@@ -155,6 +157,15 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`DeepSeek-V4.1-Flash-1214`** | VTQ-T3 + Engram-FP8 (~402 GiB 100% In-Memory, swap=0) | 4K: `903.9` / 16K: `1,152.6` / 32K: `1,207.2` | mean `50.33` / max `59.52` (10p) | DSpark (Lossless): mean `70.59` / max `96.99`, E[τ] mean 5.36 / max 6.74 | — | 4K PF `477.2→903.9` (1.89×); RAW `20.80→50.33` (2.42×); Spec `19.96→70.59` (3.54×) |
 | **`NemoChonk-Flash-422B-Pruned`** | VTQ-mixed 140.69 GiB (~21% VRAM / ~79% RAM, swap=0) | 4K: `980.2` / 16K: `1,006.1` / 32K: `1,086.2` | mean `22.41` / max `26.36` (10p) | Native MTP (Lossless): mean `25.61` / max `42.73`, E[τ] mean 2.92 / max 3.85 | C=16 MTP steady `180.49` / overlap `204.47`; C=16 RAW steady `230.58` / overlap `244.02` | 4K PF `364.3→980.2` (2.69×); RAW `21.04→22.41` (1.07×); Spec `21.74→25.61` (1.18×) |
+
+### Hopper (`sm_90a`) — 2x NVIDIA H200 141GB HBM3e SXM5 NV18 (可用 HBM3e 279.6 GiB，单卡实测 4,028–4,033 GB/s，700W/GPU，NvLinkP2P，双路 Xeon 8570 112 核，2,164 GB 内存，100% 全显存 Cycle 2)
+
+| 模型 | 量化格式与内存分布 | 纯预填充（`tok/s`） | 无损 RAW 解码（`T=0.0`，`tok/s`） | 无损投机解码（`T=0.0` / `T=0.7`，`tok/s` 与 `E[τ]`） | 多用户服务（`T=0.0`，`tok/s`） | Cycle 1 → Cycle 2 收敛 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`NemoChonk-Flash-422B-Pruned-MXFP4`** *（W5 · 全显存 Cycle 2）* | **MXFP4**（`TP+EP-2` NV18，**100.0% HBM3e** `[179.95/179.95 GB]` / 含 MTP `185.94 GB`，`graph=on`，`ll8=nvlink`，`VX_M5_HOPPER_DENSE_F16=1`，`f16` KV） | 4K: **`6,023.7`** / 16K: **`6,235.8`** / 32K: **`6,103.9`** *（严格 `next=1095/1009/27602`，`super_chunk=8192`）* | EN Struct: **`115.33`**（`最小 TTFT 45 ms`）/ EN Code: **`114.98`**（`66 ms`） | Native MTP（`depth=3`，`T=0.0`）：C2 EN Struct **`166.72`**（`E[τ]=2.70`，`45 ms`）、EN Code **`147.64`**（`2.44`，`66 ms`）*（C1 全 7 项：KO Code `229.33` `E[τ]=4.62`、KO Struct `186.04`、EN Struct `178.89`、JSON-G `162.04`、`T=0.7` Code `138.72`）* | **免参数 Auto-DP 旁路 `C=16` RAW**：Struct **`578.54`** steady / **`642.69`** overlap-dec（`最小 TTFT 411 ms`）· Code **`479.58`** steady / **`538.09`** overlap-dec（`546 ms`） | PF 较 C1（`5,770.4/5,970.4/5,853.1`）**`+4.3–4.4%`**；`C=16` Struct 较 C1 TP+EP（`431.88/486.81`，`629 ms`）**`+34.0% / +32.0%`** 且 TTFT `-34.7%`（较 C1 自动 DP `168.75` 达 **`3.81×`**）；`CUPTI dropped=0` |
+| **`VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3`** *（W6 · 全显存 Cycle 2）* | **VTQ-T3**（`TP+EP-2` NV18，**100.0% HBM3e** `15,360/15,360` 专家，冷专家 `0` / H2D `0.00 GiB`，`lamport2=0ULP`，`pf_super=16384`，`PINNED_RAM` Engram-FP8 + `VRAM` DSpark） | 4K: **`6,241.0`** / 16K: **`7,920.9`** / 32K: **`8,227.0`** *（默认 `VX_HOPPER_DS41_MHC_TF32=0`，严格 `next=223/685/4693`）* | EN Struct: **`130.00`**（`38 ms`）/ EN Code: **`129.24`**（`68 ms`）*（`lamport2=0ULP`）* | `DSpark`（无损，`P4B coop4` + `lamport2=0ULP`）：`T=0.0` EN Struct **`320.41`**（`E[τ]=6.35`）、Code **`228.55`**（`5.52`）、Prose **`180.13`**（`3.10`）、自由 JSON **`260.56`**（`5.52`）、JSON-G **`276.59`**（`5.77`）、KO Struct **`322.38`**（`6.35`）、KO Code **`305.03`**（`6.51`）；`T=0.7` EN Struct **`295.26`**（`6.35`）、Code **`276.85`**（`6.05`） | `C=8` RAW `T=0.0` *（批处理实现前的串行单槽 `Ds41GpuKvSlab` 交换）*：Struct **`80.14`** steady / **`81.10`** overlap-dec（`187 ms`）· Code **`77.68`** steady / **`79.15`** overlap-dec（`309 ms`） | 4K/16K/32K PF 较 C1（`4,013.5/5,066.6/5,402.5`）**`+55.5% / +56.3% / +52.3%`**；`DSpark` Prose **`+22.0%`**、KO Code **`+18.5%`**、EN Struct **`+15.1%`**、`T=0.7` Code **`+14.4%`**；`CUPTI dropped=0` |
+
+> **DeepSeek-V4.1（`ds41`）真正多槽连续批处理（`M = B` 显存常驻 KV，最高 `16` 槽）— 真机受控 A/B 验证（`VX-DeepSeek-V4.1-Flash-1214-VTQ-T2`，`ctx=4096`，`T=0.0`，`PINNED_RAM` Engram-FP8）**：上方 `2× H200` Cycle 2 的 `C=8` 数据（`80.14 tok/s`）测于 `forward_decode_batch`（`M = B`）落地之前的串行单槽 KV 交换路径；`2× H200` 上启用真 `M = B` 批处理后的复测尚未测量。在 `4× Tesla V100-SXM2 16GB`（`sm_70`，PP-4，显存常驻 `37.4%` + CPU AVX2 卸载）上的受控 A/B 实测结果为：`C=1` **`30.14 tok/s`**，旧串行 `C=8`（`VXDS_RESIDENT_KV_SLOTS=1`）**`29.09 tok/s`**（`0.97×`），新真 `M = B` 批处理 `C=4` **`61.60 tok/s`**（`2.04×`），`C=8` **`78.45 tok/s`**（**较 `C=1` 达 `2.60×` / 较旧串行 `C=8` 达 `2.70×`**），`C=16`（`kv_slots=16`）**`80.40 tok/s`**（较 `34.94` `C=1` 达 `2.30×`），固定 LRU 驱逐（`8` 槽共享 `4` 常驻槽）**`52.80 tok/s`**（较 `36.60` 达 `1.44×`），`DSpark` `C=1`（`63.66`）→ `C=4` 批处理（`61.38`）→ `C=1`（`63.54`，完全一致恢复）；在 `2× V100` `TP+EP-2`（`lamport2=0ULP`，显存常驻 `13.9%`）上亦验证了 `C=1` `32.27` → `C=8` 批处理 **`51.01 tok/s`**（`1.58×`）。
 
 ### Blackwell (`sm_120a`) — 2x RTX 5090 64GB (575W/GPU, PCIe 5.0 x8, Core Ultra 9 285K, 187 GiB RAM)
 
@@ -195,18 +206,56 @@
 | Serve C=16 MTP Structured (steady) | **`1,194.81`** | `950.86` | **`+25.7%`** |
 | Serve C=16 MTP Structured (overlap decode) | **`1,282.02`** | `1,103.21` | **`+16.2%`** |
 
-### 5.4 Hopper `sm_90a`（1× H100 80GB SXM5）：`VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw` 无损 `DFlash2-B16` EN/KO（`T=0.0` vs `T=0.7`）
+### 5.4 Hopper `sm_90a`（1× H100 80GB 与 2× H200 141GB SXM5 NV18）：Cycle 11b `DFlash2-B16`、原生 `MXFP8` WGMMA 与 `2× H200` 全显存 Cycle 2
 
-在全 HBM3 `VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`（`13.27 GB` 专家，`f16` KV，`CUPTI dropped=0`）上排除预热取 Best-of-2 实测：
+#### 5.4.1 `VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw` 无损 `DFlash2-B16` EN/KO（Cycle 11b & Cycle 10）
 
-| 提示词集与领域 | `T=0.0` 吞吐量（`tok/s`） | `T=0.0` `E[τ]` | `T=0.7` 吞吐量（`tok/s`） | `T=0.7` `E[τ]` |
-| :--- | ---: | ---: | ---: | ---: |
-| `sparkDash` EN — Structured（`structured_c1.json`） | **`671.62`** | `9.07` | **`631.97`** | `9.07` |
-| `sparkDash` EN — Code（`code_c1.json`） | **`569.80`** | `7.94` | **`640.66`** | `9.77` |
-| `sparkDash` EN — Prose（`prose_c1.json`） | **`258.93`** | `2.23` | **`233.24`** | `2.19` |
-| `sparkDash-KO` KO — Structured（`structured_c1.json`） | **`630.33`** | `8.47` | **`590.91`** | `8.47` |
-| `sparkDash-KO` KO — Code（`code_c1.json`） | **`601.29`** | `7.94` | **`535.10`** | `7.26` |
-| `sparkDash-KO` KO — Prose（`prose_c1.json`） | **`249.13`** | `2.19` | **`188.33`** | `1.83` |
+在全 HBM3 `VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`（`10,240` 专家 `13.25 GB`，`f16` KV，严格无损 `--no-relax`，`CUPTI dropped=0`，`SW/HW Thermal Slowdown = 0 us`）上排除预热取 Best-of-2 实测：
+
+| 提示词集与领域 | 轮次 | 温度 | 吞吐量（`tok/s`） | `E[τ]` | 最小 TTFT |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| `sparkDash` EN — Structured（`structured_c1.json`） | **Cycle 11b** | `T=0.0` | **`826.55`** | `8.47` | `41 ms` |
+| `sparkDash` EN — Code（`code_c1.json`） | **Cycle 11b** | `T=0.0` | **`760.91`** | `8.47` | `67 ms` |
+| `sparkDash` EN — Grammar-Guided JSON（`json_guided_c1.json`） | **Cycle 11b** | `T=0.0` | **`529.51`** | `4.98` | `61 ms` |
+| `sparkDash-KO` KO — Structured（`structured_c1.json`） | **Cycle 11b** | `T=0.0` | **`817.51`** | `8.47` | `55 ms` |
+| `sparkDash` EN — Structured（`structured_c1.json`） | Cycle 10 | `T=0.7` | **`763.79`** | `8.47` | `43 ms` |
+| `sparkDash` EN — Code（`code_c1.json`） | Cycle 10 | `T=0.7` | **`673.92`** | `7.94` | `69 ms` |
+| `sparkDash` EN — Free JSON（`json_c1.json`） | Cycle 10 | `T=0.0` | **`394.99`** | `3.53` | `62 ms` |
+| `sparkDash` EN — Prose（`prose_c1.json`） | Cycle 10 | `T=0.0` | **`347.51`** | `2.29` | `46 ms` |
+| `sparkDash-KO` KO — Code（`code_c1.json`） | Cycle 10 | `T=0.0` | **`697.03`** | `7.94` | `91 ms` |
+| `sparkDash-KO` KO — Free JSON（`json_c1.json`） | Cycle 10 | `T=0.0` | **`528.37`** | `5.52` | `91 ms` |
+
+#### 5.4.2 原生 Hopper `MXFP8` WGMMA（`sm_90a`，Test 17 `gpu-kcheck` 与 `dense kcheck`）
+
+在 `1× NVIDIA H100 80GB HBM3 SXM5` 与 `2× NVIDIA H200 141GB HBM3e SXM5` 上完成验证（`STL=0`，`vx gpu-kcheck --synthetic` 与 `vx dense kcheck` 均为 `0 failure(s)`）：
+
+| 硬件与内核分块 | 数值精度（`relL2` / `max_err`） | 端到端吞吐（`4096×5120×5120`） |
+| :--- | :--- | :--- |
+| **`1× H100 80GB SXM5` — `MXFP8` 原生 `128×128` 与 `128×256` FP8 WGMMA**（`1-CTA` 及 `2×1 Cluster`，`256×512×512`） | `relL2 = 2.59e-02`，`max_err = 3.26e-01`（`0 failures`） | **`667.0 TFLOPS`（`0.32 ms`）** *（`gpu-kcheck`；`dense kcheck` 为 `667.3 TFLOPS`）* |
+| **`2× H200 141GB SXM5` — `MXFP8` 原生 `128×128` 与 `128×256` FP8 WGMMA**（`GPU 0 / GPU 1`，`c2_kcheck`） | `relL2 = 2.59e-02`，`max_err = 3.26e-01`（`0 failures`） | **`695.9 TFLOPS`（GPU 0）/ `700.8 TFLOPS`（GPU 1）（`0.31 ms`）** |
+
+#### 5.4.3 `2× H200 141GB SXM5 NV18` 全显存 Cycle 2：`DeepSeek-V4.1-Flash`（`DSpark`）与 `NemoChonk-Flash-422B`（`C=16` 免参数 Auto-DP 旁路）
+
+**`VX-DeepSeek-V4.1-Flash-1214-Uncensored-VTQ-T3`（`100.0% HBM3e`，`15,360/15,360` 专家，`lamport2=0ULP`，`P4B coop4`，排除预热取 Best-of-2，`CUPTI dropped=0`）**：
+
+| 提示词集与领域（`DSpark` 无损） | 温度 | Cycle 1（`tok/s`） | Cycle 2（`tok/s`） | `E[τ]`（C2） | 最小 TTFT（C2） | Cycle 1 → Cycle 2 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `sparkDash` EN — Structured（`structured_c1.json`） | `T=0.0` | `278.27` | **`320.41`** | `6.35` | `37 ms` | **`+15.1%`** |
+| `sparkDash` EN — Code（`code_c1.json`） | `T=0.0` | `255.84` | **`228.55`** | `5.52` | `69 ms` | `-10.7%` *（`E[τ] 5.64→5.52`）* |
+| `sparkDash` EN — Prose（`prose_c1.json`） | `T=0.0` | `147.66` | **`180.13`** | `3.10` | `42 ms` | **`+22.0%`** |
+| `sparkDash` EN — Free JSON（`json_c1.json`） | `T=0.0` | `239.65` | **`260.56`** | `5.52` | `65 ms` | **`+8.7%`** |
+| `sparkDash` EN — Grammar-Guided JSON（`json_guided_c1.json`） | `T=0.0` | — | **`276.59`** | `5.77` | `65 ms` | `100%` HBM3e |
+| `sparkDash-KO` KO — Structured（`structured_c1.json`） | `T=0.0` | `280.73` | **`322.38`** | `6.35` | `56 ms` | **`+14.8%`** |
+| `sparkDash-KO` KO — Code（`code_c1.json`） | `T=0.0` | `257.50` | **`305.03`** | `6.51` | `66 ms` | **`+18.5%`** |
+| `sparkDash` EN — Structured（`structured_c1.json`） | `T=0.7` | `276.32` | **`295.26`** | `6.35` | `41 ms` | **`+6.9%`** |
+| `sparkDash` EN — Code（`code_c1.json`） | `T=0.7` | `241.91` | **`276.85`** | `6.05` | `73 ms` | **`+14.4%`** |
+
+**`NemoChonk-Flash-422B-Pruned-MXFP4`（`2× H200 NV18`，`C=16` RAW `T=0.0`，免参数 Auto-DP 旁路 + `VX_M5_HOPPER_DENSE_F16=1`，`CUPTI dropped=0`）**：
+
+| 工作负载（`sparkDash` `C=16` RAW） | C1 自动 DP（双卡卸载） | C1 显式 `TP+EP-2` | **C2 免参数 `TP+EP-2` + Dense FP16** | C2 较 C1 `TP+EP-2` | C2 较 C1 自动 DP |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| EN Structured（`steady / overlap-dec`，`最小 TTFT`） | `159.86 / 168.75`（`1,530 ms`） | `431.88 / 486.81`（`629 ms`） | **`578.54 / 642.69`**（**`411 ms`**） | **`+34.0% / +32.0%`**（TTFT `-34.7%`） | **`3.62× / 3.81×`** |
+| EN Code（`steady / overlap-dec`，`最小 TTFT`） | `96.35 / 103.80`（`2,232 ms`） | `376.67 / 427.73`（`767 ms`） | **`479.58 / 538.09`**（**`546 ms`**） | **`+27.3% / +25.8%`**（TTFT `-28.8%`） | **`4.98× / 5.18×`** |
 
 ### 5.5 Volta `sm_70`（Tesla V100）：`FITQ 2.0`（`Muse-Glimmer-1.5-30B`）物理屋顶线进展
 
@@ -450,4 +499,4 @@
 | **`Qwen3-14B V4_B2 HEAL-1`（`2.250 bpw`，`4.611 GiB`）** | **`XQ-KV2`**（`5.95×`↓） | — | — | — | **`20 / 20`（`100.0%`）** |
 
 > [!NOTE]
-> 以上全部数据均原样记录自 13 套物理平台 / 14 份汇总档案（含 `v1.1.0` H100 80GB SXM5 Cycle 5 终版、V100 FITQ 2.0 屋顶线及经验证的 XQ v2.2 / v3.0 / v4.0 / XQ-KV v2 / 176B MoE / `Qwen3-14B` 真机硅片日志）的 CUDAXceed 独立实测结果。
+> 以上全部数据均原样记录自 14 套物理平台 / 15 份汇总档案（含 `v1.1.0` H100 80GB SXM5 Cycle 11b + 大型 MoE W5–W6 卸载、`2× H200 141GB SXM5 NV18` 全显存 Cycle 2 + 原生 `MXFP8` WGMMA `667.0–700.8 TFLOPS`、V100 FITQ 2.0 屋顶线及经验证的 XQ v2.2 / v3.0 / v4.0 / XQ-KV v2 / 176B MoE / `Qwen3-14B` 真机硅片日志）的 CUDAXceed 独立实测结果。

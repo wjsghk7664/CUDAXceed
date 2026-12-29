@@ -7,7 +7,7 @@
 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開されている全 **160** 件の事前量子化チェックポイント（公開済み **160** 件 + アップロード中 **0** 件）の完全カタログです。すべてのエンジン互換性は [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) に基づき [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **12** 特化アーキテクチャフォークに対応付けられています。
 
 > [!NOTE]
-> **量子化フォーマット範囲（`v1.1.0`）**：専用 **`FITQ 2.0`**（`Container v2`、15-code トレリス、Block-128 A8、Dense/MoE/AVX2、[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)）が **`v1.1.0`** で正式搭載され、検証済みの `VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、標準 GGUF チェックポイントと併せて提供されています。
+> **量子化フォーマット範囲（`v1.1.0` + `XQ v4.0` + Hopper Cycle 11b / `2× H200` Cycle 2）**：専用 **`FITQ 2.0`**（`Container v2`、15-code トレリス、Block-128 A8、Dense/MoE/AVX2、[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)）、**`XQ v4.0`**（`VXQ`/`ATXQ`/`TXQ`、[`wjsghk7664/XQ`](https://github.com/wjsghk7664/XQ)）、および **Hopper `sm_90a`** ネイティブカーネル（`HopperXceed` / `HopperXceed-Dense`：ネイティブ **`MXFP8`** WGMMA H100 `667.0 TFLOPS` / H200 `695.9–700.8 TFLOPS`、`FITQ 2.0` `wgmma.s8`、`NVFP4-SP`/`MXFP4` `W4A8-FP8`、`FITQ-128` 2-WG WGMMA、ならびに実機検証済みの 1× H100 大規模 MoE オフロードおよび `2× H200 141GB NV18` 100% HBM3e フル VRAM `NemoChonk-Flash-422B MXFP4`・`DeepSeek-V4.1-Flash VTQ-T3`）が正式搭載・実機検証され、`VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、標準 GGUF チェックポイントと併せて提供されています。
 
 ---
 
