@@ -390,6 +390,10 @@ struct AutoContextAndPoolResult {
 HardwareEnvelope envelope_from_probe(const vx::probe::Result& pr, int gpu_idx = 0);
 uint64_t query_physical_free_vram_bytes(int gpu_idx = 0, std::string_view pci_bus_id = {});
 HardwareEnvelope make_preset_card(std::string_view card_slug);
+void validate_xq_kv_options(const model::DenseModelSpec& model,
+                            const PlanOptions& opts,
+                            bool is_tp = false,
+                            std::string_view context_label = "dense_planner");
 SplitPlan build_split_plan(const model::DenseModelSpec& model, const HardwareEnvelope& hw, const PlanOptions& opts);
 AutoContextRecommendation recommend_auto_context_length(
     const model::DenseModelSpec& model,

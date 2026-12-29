@@ -983,6 +983,30 @@ static __global__ void __launch_bounds__(128, 2) k_flash_prefill_xq_kv2_wmma(
 #endif
 }
 
+inline bool xq_kv2_wmma_supported(int bits) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+  static int8_t wmma_cap_per_dev[64] = {};
+  if (dev < 64 && wmma_cap_per_dev[dev] != 0) return wmma_cap_per_dev[dev] > 0;
+  int maj = 0, minr = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    return false;
+  }
+  bool ok = (maj * 10 + minr) >= 70;
+  if (ok) {
+    cudaFuncAttributes fa{};
+    const cudaError_t err =
+        (bits == 2) ? cudaFuncGetAttributes(&fa, k_flash_prefill_xq_kv2_wmma<2>)
+        : (bits == 3) ? cudaFuncGetAttributes(&fa, k_flash_prefill_xq_kv2_wmma<3>)
+                      : cudaFuncGetAttributes(&fa, k_flash_prefill_xq_kv2_wmma<4>);
+    ok = (err == cudaSuccess) && (fa.binaryVersion >= 70) &&
+         (fa.ptxVersion == 0 || fa.ptxVersion >= 70);
+  }
+  if (dev < 64) wmma_cap_per_dev[dev] = ok ? 1 : -1;
+  return ok;
+}
+
 inline void launch_flash_attention_xq_kv2(
     cudaStream_t stream, int bits,
     const float* d_q,
@@ -1009,7 +1033,8 @@ inline void launch_flash_attention_xq_kv2(
       (!force_scalar) && (!disable_wmma_env) &&
       (d_seqs == nullptr) && (d_tree_mask == nullptr) && (d_kv_slots == nullptr) &&
       (d_prefix_len_ptr == nullptr) && (d_vision_block_id == nullptr) &&
-      (M >= 16) && (n_head_kv > 0) && ((n_head % n_head_kv) == 0);
+      (M >= 16) && (n_head_kv > 0) && ((n_head % n_head_kv) == 0) &&
+      xq_kv2_wmma_supported(bits);
   if (wmma_prefill_ok) {
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;

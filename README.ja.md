@@ -170,12 +170,17 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# Dense 直接 CLI：Continuous Batching、2/3/4-bit XQ-KV v2（`xq2|xq3|xq4`）または FP4-KV、ビジョン VLM、マルチ GPU
+# Dense 直接 CLI：Continuous Batching、4-bit FP4-KV、ビジョン VLM、マルチ GPU（FITQ）
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+
+# ネイティブ 2/3/4-bit XQ-KV v2（`xq2|xq3|xq4`、GGUF `head_dim=128`、単一 GPU / PP）
+./build-cuda/vx dense serve \
+  --model ./models/qwen3_8b_vxq.gguf --max-slots 16 --ctx 4096 \
+  --kv-mode xq3 --host 127.0.0.1 --port 8080
 ```
 
 **V100 と Q4_K。** 単一の SM70 GPU にモデル全体と DFlash が収まり、すべてのレイヤー線形投影が Q4_K である場合、FP16 KV の自動検証モードはアクティブスロット間で 8 行を共有配分します。アクティブスロットが 5 個以上のステップではドラフトをスキップします。

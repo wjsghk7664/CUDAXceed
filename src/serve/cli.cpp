@@ -3431,14 +3431,18 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
     const int req_slots = a.has("slots") ? a.geti("slots", 1) : a.geti("requests", 1);
     bool kv_fp4 = false;
     bool kv_int8 = true;
+    int kv_xq_bits = 0;
     if (a.has("kv")) {
       const std::string kv_s = a.get("kv");
       if (kv_s == "q4" || kv_s == "k8v4") { kv_fp4 = true; kv_int8 = false; }
       else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") { kv_fp4 = false; kv_int8 = false; }
+      else if (kv_s == "xq2" || kv_s == "xq-kv2" || kv_s == "xq_kv2") { kv_xq_bits = 2; kv_int8 = false; }
+      else if (kv_s == "xq3" || kv_s == "xq-kv3" || kv_s == "xq_kv3") { kv_xq_bits = 3; kv_int8 = false; }
+      else if (kv_s == "xq4" || kv_s == "xq-kv4" || kv_s == "xq_kv4") { kv_xq_bits = 4; kv_int8 = false; }
     } else if (sel.mode == kern::Mode::Exact) {
       kv_int8 = false;
     }
-    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), pr_dn, req_ctx, req_slots, kv_int8, kv_fp4);
+    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), pr_dn, req_ctx, req_slots, kv_int8, kv_fp4, kv_xq_bits);
   }
 #endif
   m.mf.emplace(gguf::ModelFiles::open(utf8_path(a.pos[0])));

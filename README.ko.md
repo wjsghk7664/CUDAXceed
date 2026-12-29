@@ -170,12 +170,17 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# Dense 전용 직접 CLI: Continuous Batching, 2/3/4-bit XQ-KV v2(`xq2|xq3|xq4`) 또는 FP4-KV, 비전 VLM, 멀티-GPU
+# Dense 전용 직접 CLI: Continuous Batching, 4-bit FP4-KV, 비전 VLM, 멀티-GPU (FITQ)
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+
+# 네이티브 2/3/4-bit XQ-KV v2(`xq2|xq3|xq4`, GGUF `head_dim=128`, 단일 GPU / PP)
+./build-cuda/vx dense serve \
+  --model ./models/qwen3_8b_vxq.gguf --max-slots 16 --ctx 4096 \
+  --kv-mode xq3 --host 127.0.0.1 --port 8080
 ```
 
 **V100과 Q4_K** 모델 전체와 DFlash가 SM70 GPU 한 장에 들어가고 모든 레이어의 선형 가중치가 Q4_K이면 FP16 KV 자동 모드는 활성 슬롯에 검증용 8행을 나눠 배정합니다. 활성 슬롯이 5개 이상인 단계에서는 드래프트를 건너뜁니다.

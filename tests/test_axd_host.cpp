@@ -5612,6 +5612,97 @@ void test_xq_v22_cpu_avx2_and_dflash_state() {
   std::printf(" [PASS] XQ v2.2 CPU AVX2 (VXQ/ATXQ/TXQ bit-exact M=1..16), CpuFfnPool, Planner & DFlash State\n");
 }
 
+static void test_xq_kv2_planner_and_cli_validation() {
+  auto hw_a100 = axd::plan::make_preset_card("a100-80g");
+
+  // 1. gemma4-12b has head_dim 256/512 -> both build_split_plan and recommend_auto_context_length MUST reject XQ-KV!
+  {
+    const auto gemma4 = axd::model::make_preset_spec("gemma4-12b");
+    axd::plan::PlanOptions po;
+    po.max_context = 4096;
+    po.kv_fp8_or_q8 = false;
+    po.kv_xq_bits = 3;
+    bool rejected_plan = false;
+    try { (void)axd::plan::build_split_plan(gemma4, hw_a100, po); }
+    catch (const std::exception&) { rejected_plan = true; }
+    AXD_EXPECT(rejected_plan, "dense_planner rejects XQ-KV on head_dim != 128 model (gemma4-12b)");
+
+    bool rejected_auto = false;
+    try { (void)axd::plan::recommend_auto_context_length(gemma4, hw_a100, po); }
+    catch (const std::exception&) { rejected_auto = true; }
+    AXD_EXPECT(rejected_auto, "recommend_auto_context_length rejects XQ-KV on head_dim != 128 model");
+  }
+
+  // 2. FITQ container model & TP=2 on head_dim=128 GGUF MUST be rejected; valid single/PP GGUF MUST succeed!
+  {
+    auto qwen_gguf = axd::model::make_preset_spec("qwen3-32b");
+    axd::plan::PlanOptions po_ok;
+    po_ok.max_context = 4096;
+    po_ok.kv_fp8_or_q8 = false;
+    po_ok.kv_xq_bits = 0;
+    const auto sp_f16 = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_ok);
+    po_ok.kv_xq_bits = 4;
+    const auto sp_xq4 = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_ok);
+    po_ok.kv_xq_bits = 3;
+    const auto sp_xq3 = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_ok);
+    po_ok.kv_xq_bits = 2;
+    const auto sp_xq2 = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_ok);
+    AXD_EXPECT(sp_xq2.kv_cache_vram_bytes < sp_xq3.kv_cache_vram_bytes &&
+                   sp_xq3.kv_cache_vram_bytes < sp_xq4.kv_cache_vram_bytes &&
+                   sp_xq4.kv_cache_vram_bytes < sp_f16.kv_cache_vram_bytes,
+               "XQ-KV2 < XQ-KV3 < XQ-KV4 < FP16 KV VRAM sizing on head_dim=128 GGUF");
+
+    // TP=2 rejected
+    axd::plan::PlanOptions po_tp = po_ok;
+    po_tp.kv_xq_bits = 3;
+    po_tp.devices = {0, 1};
+    po_tp.tp_world = 2;
+    po_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
+    bool rejected_tp = false;
+    try { (void)axd::plan::build_split_plan(qwen_gguf, hw_a100, po_tp); }
+    catch (const std::exception&) { rejected_tp = true; }
+    AXD_EXPECT(rejected_tp, "dense_planner rejects XQ-KV on TP=2");
+
+    // PP=2 accepted on head_dim=128 GGUF
+    axd::plan::PlanOptions po_pp = po_ok;
+    po_pp.kv_xq_bits = 3;
+    po_pp.devices = {0, 1};
+    po_pp.parallel_pref = axd::plan::ParallelPref::Pipeline;
+    const auto sp_pp = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_pp);
+    AXD_EXPECT(sp_pp.tp_world == 1, "dense_planner allows XQ-KV on PP=2 head_dim=128 GGUF");
+
+    // FITQ container rejected
+    auto qwen_fitq = qwen_gguf;
+    qwen_fitq.is_fitq1_container = true;
+    bool rejected_fitq = false;
+    try { (void)axd::plan::build_split_plan(qwen_fitq, hw_a100, po_ok); }
+    catch (const std::exception&) { rejected_fitq = true; }
+    AXD_EXPECT(rejected_fitq, "dense_planner rejects XQ-KV on FITQ container model");
+
+    // Invalid bit-width rejected
+    axd::plan::PlanOptions po_bad = po_ok;
+    po_bad.kv_xq_bits = 5;
+    bool rejected_bad = false;
+    try { (void)axd::plan::build_split_plan(qwen_gguf, hw_a100, po_bad); }
+    catch (const std::exception&) { rejected_bad = true; }
+    AXD_EXPECT(rejected_bad, "dense_planner rejects invalid kv_xq_bits=5");
+  }
+
+  // 3. CLI delegation accepts --kv-xq3 both before and after model path for serve/chat
+  {
+    const char* argv_before[] = {"vx", "serve", "--kv-xq3", "demo.gguf", "--port", "8080"};
+    const char* argv_after[] = {"vx", "serve", "demo.gguf", "--kv-xq3", "--port", "8080"};
+    std::vector<std::string> da1, da2;
+    std::string m1, m2, e1, e2;
+    const int rc1 = axd::cli::plan_dense_delegation("serve", 6, const_cast<char**>(argv_before), da1, m1, e1);
+    const int rc2 = axd::cli::plan_dense_delegation("serve", 6, const_cast<char**>(argv_after), da2, m2, e2);
+    AXD_EXPECT(rc1 > 0 && rc2 > 0 && m1 == "demo.gguf" && m2 == "demo.gguf",
+               "plan_dense_delegation preserves model path regardless of --kv-xq3 flag order");
+  }
+
+  std::printf(" [PASS] XQ-KV v2 Planner Validation (head_dim/FITQ/TP/PP/auto-ctx) & CLI Flag Order\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("Running AmpereXceed-Dense Host Unit Tests...\n");
@@ -5641,6 +5732,7 @@ int main() {
     test_v101_codex_r3_lane2_fixes();
     test_v101_codex_r3_lane1_fixes();
     test_xq_v22_cpu_avx2_and_dflash_state();
+    test_xq_kv2_planner_and_cli_validation();
     test_fitq2_dense_avx2_and_discovery();
 #if defined(AXD_HAVE_CUDA)
     test_specinfer_multibranch_unbiasedness();

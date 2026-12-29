@@ -235,6 +235,27 @@ def main() -> int:
         run_check(bin_dir / "vx-tier", ["--help"], 0, "vx-tier")
         run_check(bin_dir / "vx-prefill", ["--help"], 0, "vx-prefill")
 
+    # Regression (P1-4): unified `vx run` must delegate Dense models regardless of --kv-xq{2,3,4} arg order.
+    for flag in ("--kv-xq2", "--kv-xq3", "--kv-xq4"):
+        for cli_args in (
+            ["run", flag, "hf:dummy/repo", "--xq-order-probe-unknown"],
+            ["run", "hf:dummy/repo", flag, "--xq-order-probe-unknown"],
+        ):
+            proc = subprocess.run(
+                [str(vx_bin), *cli_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            combined = proc.stdout + proc.stderr
+            if proc.returncode == 0 or "vx dense run" not in combined:
+                raise AssertionError(
+                    f"vx {' '.join(cli_args)} did not delegate to Dense CLI (rc={proc.returncode}):\n{combined}"
+                )
+
     run_install_sh_regression()
     print(f"test_multicall_links: PASS (cuda={args.cuda})")
     return 0

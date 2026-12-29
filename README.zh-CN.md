@@ -170,12 +170,17 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# 直接调用 Dense CLI：连续批处理、2/3/4-bit XQ-KV v2（`xq2|xq3|xq4`）或 FP4-KV、多模态视觉与多 GPU
+# 直接调用 Dense CLI：连续批处理、4-bit FP4-KV、多模态视觉与多 GPU（FITQ）
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+
+# 原生 2/3/4-bit XQ-KV v2（`xq2|xq3|xq4`，GGUF `head_dim=128`，单卡 / PP）
+./build-cuda/vx dense serve \
+  --model ./models/qwen3_8b_vxq.gguf --max-slots 16 --ctx 4096 \
+  --kv-mode xq3 --host 127.0.0.1 --port 8080
 ```
 
 **V100 与 Q4_K。** 当单张 SM70 GPU 装下完整模型和 DFlash 且所有层线性投影均使用 Q4_K 时，FP16 KV 自动验证模式会在活跃槽位之间共享 8 行验证预算；活跃槽位超过 4 个的步骤会跳过草稿生成。

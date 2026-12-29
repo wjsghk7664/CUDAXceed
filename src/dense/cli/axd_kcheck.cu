@@ -1464,6 +1464,8 @@ int run_gpu_kcheck(int device) {
       (void)cudaMemcpy(got_kc.data(), d_kc, got_kc.size(), cudaMemcpyDeviceToHost);
       (void)cudaMemcpy(got_vc.data(), d_vc, got_vc.size(), cudaMemcpyDeviceToHost);
       // Also test Tensor-Core WMMA XQ-KV v2 FlashPrefill (`k_flash_prefill_xq_kv2_wmma`) vs CPU golden reference!
+      // Clear `d_out` first so an unwritten buffer (e.g. unsupported arch) can never pass via stale scalar data.
+      (void)cudaMemset(d_out, 0, ref_out.size() * sizeof(float));
       kern::gpu::launch_flash_attention_xq_kv2(
           nullptr, bits, d_q, d_kc, d_kq, d_vc, d_vu, d_muk, d_muv,
           nullptr, nullptr, kM, 0, kNh, kNhkv, attn_scale, 0.0f,
@@ -1527,12 +1529,14 @@ int run_gpu_kcheck(int device) {
         cfg.kv_xq_bits = bits;
         engine::HybridDenseEngine eng(rw, plan::build_split_plan(rw.spec, hw, po), cfg);
 
-        // Single-slot prefill + 4x decode_one (triggers CUDA Graph decode capture on step 2!)
-        std::vector<float> lg_ar(256);
+        // Single-slot prefill + 4x decode_one (triggers CUDA Graph decode capture on step 2!) + post-commit probe
+        constexpr int32_t kPostCommitTok = 53;
+        std::vector<float> lg_ar(256), lg_ar_next(256);
         (void)eng.prefill_slot(0, p0, nullptr);
         for (int32_t tk : dec_toks) (void)eng.decode_one(tk, lg_ar.data());
+        (void)eng.decode_one(kPostCommitTok, lg_ar_next.data());
 
-        // Tree verify + commit_tree_path parity vs sequential decode_one
+        // Tree verify + commit_tree_path parity vs sequential decode_one (incl. post-commit KV copy verification!)
         eng.reset_slot_kv(0);
         (void)eng.prefill_slot(0, p0, nullptr);
         engine::TreeWindow tw;
@@ -1542,8 +1546,12 @@ int run_gpu_kcheck(int device) {
         std::vector<float> lg_tree(dec_toks.size() * 256);
         eng.evaluate_tree(tw, am_tree.data(), lg_tree.data(), nullptr);
         eng.commit_tree_path(std::vector<int32_t>{0, 1, 2, 3});
+        std::vector<float> lg_tree_next(256);
+        (void)eng.decode_one(kPostCommitTok, lg_tree_next.data());
         const double tree_kl = kl_divergence_logits(
             lg_ar.data(), lg_tree.data() + (dec_toks.size() - 1) * 256, 256);
+        const double post_commit_kl = kl_divergence_logits(lg_ar_next.data(), lg_tree_next.data(), 256);
+        const bool reuse_disabled = !eng.can_reuse_kv_prefix(4);
 
         // C=2 multi-slot batch isolation (prefill_batch + evaluate_batch + commit_batch_paths with distinct prompts/means!)
         eng.reset_slot_kv(0);
@@ -1570,10 +1578,11 @@ int run_gpu_kcheck(int device) {
         for (float v : lg_ar) if (!std::isfinite(v)) fin = false;
         for (float v : lg_s0_batch) if (!std::isfinite(v)) fin = false;
         const bool ok_e2e = fin && (eng.kv_xq_bits() == bits) && eng.supports_batched_prefill() && (bp_nfin == 2) &&
-                            (tree_kl < 1e-4) && (batch_kl < 1e-4) && (vs_f16_kl < 0.25);
+                            reuse_disabled && (tree_kl < 1e-4) && (post_commit_kl < 1e-4) &&
+                            (batch_kl < 1e-4) && (vs_f16_kl < 0.25);
         if (!ok_e2e) ++failures;
-        std::printf(" [%s] XQ-KV v2 (%d-bit) 2L E2E (Tree+Commit+BatchedPrefill+C=2): tree_KL=%.2e, c2_iso_KL=%.2e, vs_FP16_KL=%.2e\n",
-                    ok_e2e ? "PASS" : "FAIL", bits, tree_kl, batch_kl, vs_f16_kl);
+        std::printf(" [%s] XQ-KV v2 (%d-bit) 2L E2E (Tree+Commit+PostCommit+BatchedPrefill+C=2): tree_KL=%.2e, post_KL=%.2e, c2_iso_KL=%.2e, vs_FP16_KL=%.2e\n",
+                    ok_e2e ? "PASS" : "FAIL", bits, tree_kl, post_commit_kl, batch_kl, vs_f16_kl);
         std::fflush(stdout);
       }
     }

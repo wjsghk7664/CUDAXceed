@@ -2805,6 +2805,7 @@ int main(int argc, char** argv) {
     static const std::set<std::string_view> kRunBoolFlags = {
         "no-drafter", "no-vision", "no-relax", "exact-fp32", "paged-kv", "pp",
         "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw",
+        "kv-xq2", "kv-xq3", "kv-xq4",
         "chat", "no-chat", "allow-remote-images", "unlock-concurrency", "max-slots-unlock",
         "batch", "check-invariance", "timing", "verify", "reproducible", "raw", "think",
         "no-think", "ple-map", "drop-file-cache", "allow-hdd", "help"};

@@ -170,12 +170,17 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ./build-cuda/vx serve ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf --host 127.0.0.1 --port 8080
 
-# Direct Dense CLI: Continuous Batching, 2/3/4-bit XQ-KV v2 (`xq2|xq3|xq4`) or FP4-KV, Vision VLM, and Multi-GPU
+# Direct Dense CLI: Continuous Batching, 4-bit FP4-KV, Vision VLM, and Multi-GPU (FITQ)
 ./build-cuda/vx dense serve \
   --model ./models/muse_glimmer_fitq/model.fitq \
   --drafter ./models/muse_glimmer_dflash2.gguf \
   --mmproj ./models/muse_vision.gguf --max-slots 16 --paged-kv-tokens 16384 \
-  --kv-mode xq3 --no-relax --host 127.0.0.1 --port 8080
+  --kv-mode fp4 --no-relax --host 127.0.0.1 --port 8080
+
+# Native 2/3/4-bit XQ-KV v2 (`xq2|xq3|xq4`, GGUF `head_dim=128`, single-GPU / PP)
+./build-cuda/vx dense serve \
+  --model ./models/qwen3_8b_vxq.gguf --max-slots 16 --ctx 4096 \
+  --kv-mode xq3 --host 127.0.0.1 --port 8080
 ```
 
 **V100 and Q4_K.** When a single SM70 GPU holds the full model and DFlash and all layer projections use Q4_K, automatic FP16 KV verification shares eight rows across active slots. Steps with more than four active slots skip drafting.

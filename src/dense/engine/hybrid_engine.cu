@@ -5115,9 +5115,6 @@ struct GgufEngineImpl {
           // Run 1st call eagerly so all lazy static allocations / cudaFuncSetAttribute complete BEFORE capture!
           entry->seen = 1;
           emit_gpu_forward();
-    if (init_mu_this_step) {
-      slot_mu_frozen[static_cast<size_t>(active_prefill_slot)] = 1u;
-    }
           return;
         } else {
           // Capture on 2nd call for this shape (RAII guard guarantees end-capture on exception unwind):
@@ -5127,9 +5124,6 @@ struct GgufEngineImpl {
             vx::gpu::ScopedStreamCapture cap(compute_stream);
             if (cap.active) {
               emit_gpu_forward();
-    if (init_mu_this_step) {
-      slot_mu_frozen[static_cast<size_t>(active_prefill_slot)] = 1u;
-    }
               const cudaError_t cap_end = cap.end(&graph);
               if (cap_end == cudaSuccess && graph != nullptr) {
                 cudaGraphExec_t exec = nullptr;
@@ -5977,6 +5971,23 @@ class GgufEngineBackend final : public EngineBackend {
            !impl_->kv_fp4 && !impl_->has_long_rope;
   }
 
+  void reset_slot_mu(int slot_id) {
+    if (impl_->kv_xq_bits <= 0) return;
+    impl_->slot_mu_frozen[static_cast<size_t>(slot_id)] = 0u;
+    AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
+    for (int l = impl_->stage.l_begin; l < impl_->stage.l_end; ++l) {
+      const size_t nh = static_cast<size_t>(impl_->spec.layers[static_cast<size_t>(l)].n_head_kv);
+      const size_t off = static_cast<size_t>(slot_id) * nh * 128ull;
+      const size_t nb = nh * 128ull * sizeof(float);
+      if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k) {
+        AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k + off, 0, nb, impl_->compute_stream));
+      }
+      if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_v) {
+        AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_v + off, 0, nb, impl_->compute_stream));
+      }
+    }
+  }
+
   void reset_slot_kv(int slot_id) override {
     validate_slot(slot_id);
     if (impl_->use_paged_kv) {
@@ -5985,21 +5996,7 @@ class GgufEngineBackend final : public EngineBackend {
     }
     impl_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
     impl_->slot_max_seq[static_cast<size_t>(slot_id)] = 0;
-    if (impl_->kv_xq_bits > 0) {
-      impl_->slot_mu_frozen[static_cast<size_t>(slot_id)] = 0u;
-      AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
-      for (int l = impl_->stage.l_begin; l < impl_->stage.l_end; ++l) {
-        const size_t nh = static_cast<size_t>(impl_->spec.layers[static_cast<size_t>(l)].n_head_kv);
-        const size_t off = static_cast<size_t>(slot_id) * nh * 128ull;
-        const size_t nb = nh * 128ull * sizeof(float);
-        if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k) {
-          AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k + off, 0, nb, impl_->compute_stream));
-        }
-        if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_v) {
-          AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_v + off, 0, nb, impl_->compute_stream));
-        }
-      }
-    }
+    reset_slot_mu(slot_id);
     if (impl_->has_engram_adapter) {
       impl_->slot_tok_history[static_cast<size_t>(slot_id)].clear();
     }
@@ -6014,21 +6011,7 @@ class GgufEngineBackend final : public EngineBackend {
     validate_slot(slot_id);
     int& sl = impl_->slot_seq_len[static_cast<size_t>(slot_id)];
     sl = std::clamp(new_seq_len, 0, sl);
-    if (sl == 0 && impl_->kv_xq_bits > 0) {
-      impl_->slot_mu_frozen[static_cast<size_t>(slot_id)] = 0u;
-      AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
-      for (int l = impl_->stage.l_begin; l < impl_->stage.l_end; ++l) {
-        const size_t nh = static_cast<size_t>(impl_->spec.layers[static_cast<size_t>(l)].n_head_kv);
-        const size_t off = static_cast<size_t>(slot_id) * nh * 128ull;
-        const size_t nb = nh * 128ull * sizeof(float);
-        if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k) {
-          AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_k + off, 0, nb, impl_->compute_stream));
-        }
-        if (impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_v) {
-          AXD_CU_CK(cudaMemsetAsync(impl_->layers[static_cast<size_t>(l)].d_xq_kv_mu_v + off, 0, nb, impl_->compute_stream));
-        }
-      }
-    }
+    if (sl == 0) reset_slot_mu(slot_id);
     if (impl_->has_engram_adapter) {
       auto& hist = impl_->slot_tok_history[static_cast<size_t>(slot_id)];
       if (hist.size() > static_cast<size_t>(sl)) hist.resize(static_cast<size_t>(sl));
@@ -6041,6 +6024,7 @@ class GgufEngineBackend final : public EngineBackend {
 
   bool can_reuse_slot_kv_prefix(int slot_id, int prefix_len) const override {
     validate_slot(slot_id);
+    if (impl_->kv_xq_bits > 0) return false;
     const int sl = impl_->slot_seq_len[static_cast<size_t>(slot_id)];
     const int msl = impl_->slot_max_seq[static_cast<size_t>(slot_id)];
     if (prefix_len <= 0 || prefix_len > sl || prefix_len >= impl_->cfg.max_context) {
