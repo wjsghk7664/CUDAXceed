@@ -1208,6 +1208,18 @@ inline constexpr bool is_trellis128_type(uint32_t t) {
          vx::ggml_is_xq_v22(t);
 }
 
+inline int tp_ffn_unit(uint32_t gate_type, uint32_t down_type) {
+  auto unit_of = [](uint32_t t) -> int {
+    const auto ti = vx::ggml_type_info(t);
+    return is_trellis128_type(t)
+               ? 128
+               : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(t))
+                      ? 64
+                      : std::max(32, ti ? static_cast<int>(ti->block_elems) : 32));
+  };
+  return std::max(unit_of(gate_type), unit_of(down_type));
+}
+
 inline void copy_col_slice_tp2(uint32_t type, const uint8_t* src, size_t src_rb, size_t src_col_off,
                                uint8_t* dst, size_t dst_rb, int nrows) {
   if (vx::ggml_is_txq(type)) {
@@ -2380,15 +2392,7 @@ struct GgufTpState {
         vx::fail("Tp2Impl: layer {} q_local={} must be multiple of {} for {} Wo sharding (TP={})",
                  l, q_local, wo_be, vx::ggml_type_name(lw.wo.type), world);
       }
-      auto tp_ffn_unit_of = [&](uint32_t t) -> int {
-        const auto ti = vx::ggml_type_info(t);
-        return is_trellis128_type(t)
-                   ? 128
-                   : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(t))
-                          ? 64
-                          : std::max(32, ti ? static_cast<int>(ti->block_elems) : 32));
-      };
-      const int ffn_unit = std::max(tp_ffn_unit_of(lw.ffn_gate.type), tp_ffn_unit_of(lw.ffn_down.type));
+      const int ffn_unit = tp_ffn_unit(lw.ffn_gate.type, lw.ffn_down.type);
       if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
         vx::fail("Tp2Impl: layer {} n_ff={} must be >= {} and divisible by {} for TP={}",
                  l, ls.n_ff, world * ffn_unit, ffn_unit, world);
@@ -2817,15 +2821,7 @@ struct GgufTpState {
 
         const uint32_t ft = lw.ffn_gate.type;
         const uint32_t dnt = lw.ffn_down.type;
-        auto unit_of = [](uint32_t t) -> int {
-          const auto ti = vx::ggml_type_info(t);
-          return is_trellis128_type(t)
-                     ? 128
-                     : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(t))
-                            ? 64
-                            : std::max(32, ti ? static_cast<int>(ti->block_elems) : 32));
-        };
-        const int ffn_unit = std::max(unit_of(ft), unit_of(dnt));
+        const int ffn_unit = tp_ffn_unit(ft, dnt);
         const int tot_blks = ls.n_ff / ffn_unit;
         const int fb0 = (r * tot_blks) / world;
         const int fb1 = ((r + 1) * tot_blks) / world;
@@ -2968,15 +2964,7 @@ struct GgufTpState {
         rt.gate_scale2 = lw.ffn_gate.scale2;
         rt.up_scale2 = lw.ffn_up.scale2;
         rt.down_scale2 = lw.ffn_down.scale2;
-        auto ffn_unit_of = [](uint32_t t) -> int {
-          const auto ti = vx::ggml_type_info(t);
-          return is_trellis128_type(t)
-                     ? 128
-                     : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(t))
-                            ? 64
-                            : std::max(32, ti ? static_cast<int>(ti->block_elems) : 32));
-        };
-        const int ffn_unit = std::max(ffn_unit_of(rt.ffn_type), ffn_unit_of(rt.ffn_down_type));
+        const int ffn_unit = tp_ffn_unit(rt.ffn_type, rt.ffn_down_type);
         const int tot_blks = ls.n_ff / ffn_unit;
         const int fb0 = (r * tot_blks) / world;
         const int fb1 = ((r + 1) * tot_blks) / world;
@@ -3674,11 +3662,12 @@ struct GgufTpState {
     void* scratch_ptr = nullptr;
     size_t scratch_b = 0;
     resolve_unpack_scratch(r, in_ffn_phase, scratch_ptr, scratch_b);
+    const bool pass_rot_f16 = rs.use_wmma_fp16 && is_trellis128_type(type);
     kern::gpu::launch_dense_linear_segs_cuda(
         rs.compute_stream, type, d_w, rb, N, K,
         d_in, ld, rs.d_xq, rs.d_x_rot, rs.d_x_sum, M, out_segs,
         accumulate, cfg.exact_fp32_fitq, cfg.allow_imma,
-        rs.use_wmma_fp16 ? rs.d_x_rot_f16 : nullptr,
+        pass_rot_f16 ? rs.d_x_rot_f16 : nullptr,
         cfg.force_wmma_fp16, scratch_ptr, scratch_b, fitq_sp,
         false, false, true, false, false, false,
         kv_fmt == kKvFmtFp16 || (kv_int8 && axd::spec::dflash2::volta_q4k_mmq(true)));
@@ -4844,8 +4833,8 @@ struct GgufTpState {
             kern::gpu::launch_xq_kv2_quantize_write(
                 rs.compute_stream, kv_xq_bits,
                 rs.d_kv_f16_k_tmp, rs.d_kv_f16_v_tmp,
-                is_batch_decode ? rt.d_xq_kv_mu_k : layer_mu_k,
-                is_batch_decode ? rt.d_xq_kv_mu_v : layer_mu_v,
+                (is_batch_decode || use_paged_layer) ? rt.d_xq_kv_mu_k : layer_mu_k,
+                (is_batch_decode || use_paged_layer) ? rt.d_xq_kv_mu_v : layer_mu_v,
                 M, rt.n_head_kv_local, ls.is_sliding, ring_or_cap,
                 eff_d_positions, d_layer_slots,
                 static_cast<uint8_t*>(is_batch_decode ? rt.d_k_cache : layer_k_cache),
@@ -5096,7 +5085,7 @@ struct GgufTpState {
             const bool nxt_packed = is_prefill_chunk && (M >= 32) && (rs.d_w_full_f16 != nullptr) &&
                                     (rs.d_gate_buf != nullptr) && (nxt.qkvg_rows_local <= 2 * rs.max_ff_local) &&
                                     !nxt.has_attn_lora() &&
-                                    (!nls.has_attn_gate || (is_trellis128_type(nxt.attn_type) && (nxt.q_local % 128 == 0)));
+                                    (!nls.has_attn_gate || (is_trellis128_type(nxt.wo_type) && (nxt.q_local % 128 == 0)));
             maybe_prefetch_vtq_strip0(r, nxt.attn_type, nxt.d_qkvg, nxt.qkvg_rows_local, spec.n_embd,
                                       nxt_packed ? nxt.qkvg_rows_local : nxt.q_local,
                                       nxt.qkvg_is_sp, is_prefill_chunk, M);
@@ -5617,6 +5606,18 @@ class GgufTpEngineBackend final : public EngineBackend {
     });
   }
 
+  void commit_slot_kv_tokens(int slot_id, int start_pos,
+                             std::span<const int32_t> toks,
+                             std::span<const uint64_t> mm_tags = {}) {
+    if (st_->kv_xq_bits > 0) {
+      // XQ-KV v2 stores per-request mean-centered keys/values; never seal or deduplicate physical pages
+      // across requests with different mean vectors `mu_k / mu_v`.
+      st_->kv_pool.advance_seq_len_unhashed(slot_id, start_pos + static_cast<int>(toks.size()));
+    } else {
+      st_->kv_pool.commit_tokens(slot_id, start_pos, toks, mm_tags);
+    }
+  }
+
   void reset_slot_kv(int slot_id) override {
     st_->validate_slot_id(slot_id, "reset_slot_kv");
     st_->slot_seq_len[static_cast<size_t>(slot_id)] = 0;
@@ -6043,7 +6044,7 @@ class GgufTpEngineBackend final : public EngineBackend {
                         /*h_batch_slot_ids=*/nullptr,
                         /*kv_slot_id=*/slot_id,
                         /*force_capture_taps=*/want_slot_taps);
-      st_->kv_pool.commit_tokens(slot_id, chunk_start_pos, prompt_tokens.subspan(off, static_cast<size_t>(chunk)), {});
+      commit_slot_kv_tokens(slot_id, chunk_start_pos, prompt_tokens.subspan(off, static_cast<size_t>(chunk)), {});
       if (st_->kv_xq_bits > 0) st_->slot_mu_frozen[static_cast<size_t>(slot_id)] = 1u;
       st_->page_table_dirty = true;
       cur_seq += chunk;
@@ -6117,7 +6118,7 @@ class GgufTpEngineBackend final : public EngineBackend {
 
     int32_t next_tok = 0;
     st_->merge_sharded_argmax(1, &next_tok);
-    st_->kv_pool.commit_tokens(0, cur_seq, std::span<const int32_t>(&token_id, 1));
+    commit_slot_kv_tokens(0, cur_seq, std::span<const int32_t>(&token_id, 1));
     if (st_->kv_xq_bits > 0) st_->slot_mu_frozen[0] = 1u;
     st_->page_table_dirty = true;
     cur_seq += 1;
@@ -6250,7 +6251,7 @@ class GgufTpEngineBackend final : public EngineBackend {
       }
     });
 
-    st_->kv_pool.commit_tokens(0, cur_seq, std::span<const int32_t>(accepted_toks, static_cast<size_t>(K)));
+    commit_slot_kv_tokens(0, cur_seq, std::span<const int32_t>(accepted_toks, static_cast<size_t>(K)));
     if (st_->has_engram_adapter) {
       auto& hist = st_->slot_tok_history[0];
       if (hist.size() > static_cast<size_t>(cur_seq)) hist.resize(static_cast<size_t>(cur_seq));
@@ -6363,7 +6364,7 @@ class GgufTpEngineBackend final : public EngineBackend {
             acc_toks[static_cast<size_t>(k)] = win->tokens[static_cast<size_t>(node)];
           }
         }
-        st_->kv_pool.commit_tokens(c.slot_id, base_pos, acc_toks);
+        commit_slot_kv_tokens(c.slot_id, base_pos, acc_toks);
         if (st_->has_engram_adapter) {
           auto& hist = st_->slot_tok_history[static_cast<size_t>(c.slot_id)];
           if (hist.size() > static_cast<size_t>(base_pos)) hist.resize(static_cast<size_t>(base_pos));
@@ -6893,15 +6894,7 @@ bool can_use_gguf_tp(const ref::RawDenseWeights& weights,
                     " not divisible by " + std::to_string(wo_be) + " for " +
                     std::string(vx::ggml_type_name(wot)) + " Wo sharding");
     }
-    auto ffn_unit_of = [](uint32_t t) -> int {
-      const auto ti = vx::ggml_type_info(t);
-      return is_trellis128_type(t)
-                 ? 128
-                 : (vx::quant::nvfp4::is_nvfp4(static_cast<int>(t))
-                        ? 64
-                        : std::max(32, ti ? static_cast<int>(ti->block_elems) : 32));
-    };
-    const int ffn_unit = std::max(ffn_unit_of(ft), ffn_unit_of(dnt));
+    const int ffn_unit = tp_ffn_unit(ft, dnt);
     if (ls.n_ff < world * ffn_unit || (ls.n_ff % ffn_unit) != 0) {
       return reject("layer " + std::to_string(l) + " n_ff=" + std::to_string(ls.n_ff) +
                     " not divisible by " + std::to_string(ffn_unit) + " (min " +

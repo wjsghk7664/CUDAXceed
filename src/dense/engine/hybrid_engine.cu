@@ -6144,6 +6144,7 @@ class GgufEngineBackend final : public EngineBackend {
   void commit_slot_prefix_tokens(int slot_id, std::span<const int32_t> tokens, bool cacheable) override {
     validate_slot(slot_id);
     if (!impl_->use_paged_kv) return;
+    if (impl_->kv_xq_bits > 0) cacheable = false;
     impl_->paged_glob.commit_tokens(slot_id, tokens, cacheable);
     if (impl_->has_swa_layers) {
       impl_->paged_swa.commit_tokens(slot_id, tokens, cacheable);

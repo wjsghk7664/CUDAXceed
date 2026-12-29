@@ -2243,7 +2243,6 @@ static __global__ void __launch_bounds__(256, 2) k_flash_attention_xq_kv2_gqa4_s
   const float* muk = mu_k ? (mu_k + static_cast<size_t>(hkv) * 128) : nullptr;
   const float* muv = mu_v ? (mu_v + static_cast<size_t>(hkv) * 128) : nullptr;
 
-  if (tid < 4) s_qmu[tid] = 0.0f;
   if (warp < g_cnt) {
     const int h = h0 + warp;
     const float* q_src = q + (static_cast<size_t>(m) * n_head + h) * 128;
@@ -2261,14 +2260,16 @@ static __global__ void __launch_bounds__(256, 2) k_flash_attention_xq_kv2_gqa4_s
     if (need_qmu) {
 #pragma unroll
       for (int s = 16; s > 0; s >>= 1) q_mu0 += __shfl_xor_sync(0xFFFFFFFFu, q_mu0, s);
-      if (lane == 0) s_qmu[warp] = q_mu0;
     }
+    if (lane == 0) s_qmu[warp] = q_mu0;
     xq_kv2_rot128_fwd_warp(qr, lane);
     s_qr4[warp][lane] = make_float4(qr[0], qr[1], qr[2], qr[3]);
 #pragma unroll
     for (int w = 0; w < 4; ++w) sq[w] = qr[w] * xq::kv::qjl_rademacher(w * 32 + lane);
     xq_kv2_fwht128_warp(sq, lane);
     s_sq4[warp][lane] = make_float4(sq[0], sq[1], sq[2], sq[3]);
+  } else if (warp < 4 && lane == 0) {
+    s_qmu[warp] = 0.0f;
   }
   __syncthreads();
 

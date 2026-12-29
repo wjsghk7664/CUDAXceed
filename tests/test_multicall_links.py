@@ -297,6 +297,7 @@ def run_unified_plan_xq_regression(vx_bin: Path) -> None:
             (["plan", "--kv", "xq2", str(gguf_path), "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV2 KV Cache"),
             (["plan", str(gguf_path), "--kv-mode", "xq4", "--ctx", "1024", "--no-gpu", "--no-mem", "--no-link"], "XQ-KV4 KV Cache"),
             (["dense", "plan", str(gguf_path), "--card", "v100-16g,v100-16g", "--parallel", "tp", "--kv-mode", "xq3", "--ctx", "1024"], "XQ-KV3 KV Cache"),
+            (["dense", "plan", "--preset", "qwen3-32b", "--card", "a100-80g,a100-80g", "--parallel", "tp", "--kv-mode", "xq3", "--ctx", "auto"], "XQ-KV3 KV Cache"),
         ):
             proc = subprocess.run(
                 [str(vx_bin), *cli_args],

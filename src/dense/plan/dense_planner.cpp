@@ -461,6 +461,16 @@ void validate_xq_kv_options(const model::DenseModelSpec& m,
   }
 }
 
+uint64_t effective_head_and_norms_bytes(const model::DenseModelSpec& m,
+                                        int active_tp,
+                                        bool tp_keep_full_head_on_rank0) {
+  const uint64_t eff_head =
+      (active_tp > 1 && !tp_keep_full_head_on_rank0)
+          ? ((m.bytes_head + static_cast<uint64_t>(active_tp) - 1ull) / static_cast<uint64_t>(active_tp))
+          : m.bytes_head;
+  return eff_head + m.bytes_norms;
+}
+
 SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelope& hw, const PlanOptions& opts) {
   validate_xq_kv_options(m, opts, /*is_tp=*/false, "dense_planner");
   SplitPlan p;
@@ -821,11 +831,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   }
 
   // Per-stage independent VRAM budgets (eliminates lumped-pool silent OOM on smaller heterogeneous GPUs!).
-  const uint64_t eff_head_bytes =
-      (active_tp > 1 && !opts.tp_keep_full_head_on_rank0)
-          ? ((m.bytes_head + static_cast<uint64_t>(active_tp) - 1ull) / static_cast<uint64_t>(active_tp))
-          : m.bytes_head;
-  const uint64_t head_and_norms = eff_head_bytes + m.bytes_norms;
+  const uint64_t head_and_norms =
+      effective_head_and_norms_bytes(m, active_tp, opts.tp_keep_full_head_on_rank0);
   auto layer_attn_eff = [&](int l) -> uint64_t {
     return (active_tp > 1) ? ((m.layer_attn_bytes[l] + static_cast<uint64_t>(active_tp) - 1ull) / static_cast<uint64_t>(active_tp))
                            : m.layer_attn_bytes[l];
@@ -1551,7 +1558,8 @@ AutoContextRecommendation recommend_auto_context_length(
 
   auto mandatory_vram_ok = [&](const SplitPlan& sp) -> bool {
     if (sp.attn_layers_in_vram != model.n_layer) return false;
-    const uint64_t required_head_and_norms = model.bytes_head + model.bytes_norms;
+    const uint64_t required_head_and_norms =
+        effective_head_and_norms_bytes(model, sp.tp_world, sp.opts.tp_keep_full_head_on_rank0);
     if (sp.pinned_head_vram_bytes < required_head_and_norms) return false;
     return per_gpu_vram_ok(sp);
   };

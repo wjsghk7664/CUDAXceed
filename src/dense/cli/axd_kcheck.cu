@@ -1329,8 +1329,8 @@ int run_gpu_kcheck(int device) {
     // ---- Test 7: XQ-KV v2 (2/3/4-bit) GPU==CPU Bit-Exact Kernel Parity ----
     for (const int bits : {4, 3, 2}) {
       constexpr int kM = 40;
-      constexpr int kNh = 4;
-      constexpr int kNhkv = 2;
+      constexpr int kNh = 12;
+      constexpr int kNhkv = 6;
       const int code_b = kern::gpu::xq_kv2_code_bytes_128(bits);
       std::mt19937 krng(20261229u + static_cast<unsigned>(bits) * 97u);
       std::normal_distribution<float> kn(0.0f, 1.0f);
@@ -1572,6 +1572,59 @@ int run_gpu_kcheck(int device) {
           d_sp_buf, split_sc_b, nullptr, nullptr, nullptr, nullptr, false, false, /*force_splits=*/4);
       const cudaError_t cerr_spsc = cudaDeviceSynchronize();
       (void)cudaMemcpy(got_split_sc.data(), d_out, tail_elems * sizeof(float), cudaMemcpyDeviceToHost);
+      // Verify Paged Multi-Slot (slot 1 of 2): quantize_write with un-offset base mu_k/v + single_slot_id=1
+      // matches single-slot CPU golden when slot 0 holds distinct non-zero means (guards against double slot offset!).
+      bool ok_slot1 = true;
+      if (bits == 3) {
+        constexpr int kBtStride = 4;  // 4 pages x 16 = 64 >= kM=40
+        constexpr int kNumBlocks = 8; // blocks 0..3 for slot 0, blocks 4..7 for slot 1
+        constexpr int kPoolToks = kNumBlocks * 16;
+        const int32_t h_bt[2 * kBtStride] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t* d_bt = nullptr;
+        float *d_muk2 = nullptr, *d_muv2 = nullptr;
+        uint8_t *d_kc2 = nullptr, *d_vc2 = nullptr;
+        uint32_t* d_kq2 = nullptr;
+        uint16_t* d_vu2 = nullptr;
+        const size_t mu_slot_elems = static_cast<size_t>(kNhkv) * 128ull;
+        std::vector<float> h_mu_poison(mu_slot_elems, 123.0f);
+        (void)cudaMalloc(&d_bt, sizeof(h_bt));
+        (void)cudaMalloc(&d_muk2, 2ull * mu_slot_elems * sizeof(float));
+        (void)cudaMalloc(&d_muv2, 2ull * mu_slot_elems * sizeof(float));
+        (void)cudaMalloc(&d_kc2, static_cast<size_t>(kPoolToks) * kNhkv * code_b);
+        (void)cudaMalloc(&d_vc2, static_cast<size_t>(kPoolToks) * kNhkv * code_b);
+        (void)cudaMalloc(&d_kq2, static_cast<size_t>(kPoolToks) * kNhkv * 5ull * sizeof(uint32_t));
+        (void)cudaMalloc(&d_vu2, static_cast<size_t>(kPoolToks) * kNhkv * sizeof(uint16_t));
+        (void)cudaMemcpy(d_bt, h_bt, sizeof(h_bt), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_muk2, h_mu_poison.data(), mu_slot_elems * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(d_muv2, h_mu_poison.data(), mu_slot_elems * sizeof(float), cudaMemcpyHostToDevice);
+        (void)cudaMemset(d_kc2, 0, static_cast<size_t>(kPoolToks) * kNhkv * code_b);
+        (void)cudaMemset(d_vc2, 0, static_cast<size_t>(kPoolToks) * kNhkv * code_b);
+        (void)cudaMemset(d_kq2, 0, static_cast<size_t>(kPoolToks) * kNhkv * 5ull * sizeof(uint32_t));
+        (void)cudaMemset(d_vu2, 0, static_cast<size_t>(kPoolToks) * kNhkv * sizeof(uint16_t));
+        kern::gpu::k_xq_kv2_compute_head_means<<<kNhkv, 128>>>(
+            d_k16, d_v16, kM, kNhkv, d_muk2 + mu_slot_elems, d_muv2 + mu_slot_elems);
+        kern::gpu::launch_xq_kv2_quantize_write(
+            nullptr, bits, d_k16, d_v16, d_muk2, d_muv2,
+            kM, kNhkv, false, kPoolToks, d_pos, nullptr,
+            d_kc2, d_kq2, d_vc2, d_vu2,
+            nullptr, nullptr, 0, /*use_paged=*/true, 128,
+            d_bt, kBtStride, nullptr, /*single_slot_id=*/1);
+        (void)cudaMemset(d_out, 0, ref_out.size() * sizeof(float));
+        kern::gpu::launch_flash_attention_xq_kv2(
+            nullptr, bits, d_q, d_kc2, d_kq2, d_vc2, d_vu2,
+            d_muk2 + mu_slot_elems, d_muv2 + mu_slot_elems,
+            nullptr, nullptr, kM, 0, kNh, kNhkv, attn_scale, kTestSoftcap,
+            false, 0, kPoolToks, d_pos, nullptr, nullptr, d_out,
+            d_bt + kBtStride, 1, nullptr, nullptr, 0, /*force_scalar=*/false,
+            128, d_sc_buf, full_sc_b, nullptr, /*single_slot_id=*/0);
+        const cudaError_t cerr_s1 = cudaDeviceSynchronize();
+        std::vector<float> got_s1(ref_out.size(), 0.0f);
+        (void)cudaMemcpy(got_s1.data(), d_out, got_s1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const VecMatchStats ms_s1 = eval_vec_match(ref_sc, got_s1);
+        ok_slot1 = (cerr_s1 == cudaSuccess) && vec_match_ok(ms_s1, 0.9999, 1e-2);
+        (void)cudaFree(d_bt); (void)cudaFree(d_muk2); (void)cudaFree(d_muv2);
+        (void)cudaFree(d_kc2); (void)cudaFree(d_vc2); (void)cudaFree(d_kq2); (void)cudaFree(d_vu2);
+      }
       (void)cudaFree(d_sp_buf);
       (void)cudaFree(d_sc_buf);
 
@@ -1589,7 +1642,7 @@ int run_gpu_kcheck(int device) {
       size_t byte_diffs = 0;
       for (size_t i = 0; i < ref_kc.size(); ++i) if (ref_kc[i] != got_kc[i]) ++byte_diffs;
       for (size_t i = 0; i < ref_vc.size(); ++i) if (ref_vc[i] != got_vc[i]) ++byte_diffs;
-      const bool ok_kv = (cerr == cudaSuccess) && (cerr_w == cudaSuccess) && (cerr_sc == cudaSuccess) &&
+      const bool ok_kv = ok_slot1 && (cerr == cudaSuccess) && (cerr_w == cudaSuccess) && (cerr_sc == cudaSuccess) &&
                          (cerr_df == cudaSuccess) && (cerr_dc == cudaSuccess) &&
                          (cerr_sp == cudaSuccess) && (cerr_spsc == cudaSuccess) &&
                          vec_match_ok(ms, 0.99999, 1e-3) && vec_match_ok(msw, 0.9999, 1e-2) &&
@@ -1885,10 +1938,12 @@ int run_gpu_kcheck(int device) {
         (void)eng1.decode_one(53, lg_s1_next.data());
 
         plan::PlanOptions po2 = po1;
+        po2.max_slots = 2;
         po2.devices = {dev0, dev1};
         po2.tp_world = 2;
         po2.parallel_pref = plan::ParallelPref::TensorParallel;
         engine::EngineConfig cfg2 = cfg1;
+        cfg2.max_slots = 2;
         cfg2.devices = {dev0, dev1};
         engine::HybridDenseEngine eng2(rw, plan::build_split_plan(rw.spec, hw, po2), cfg2);
         std::vector<float> lg_tp(256), lg_tp_next(256);
@@ -1909,13 +1964,77 @@ int run_gpu_kcheck(int device) {
         std::vector<float> lg_tp_tree_next(256);
         (void)eng2.decode_one(53, lg_tp_tree_next.data());
 
+        // Regression (R1 P0-1): TP=2 prefill_slot(1) with max_slots=2 must match single-GPU prefill(p1) without OOB mu!
+        eng1.reset_kv();
+        std::vector<float> lg_s1_p1(256), lg_tp_s1(256);
+        (void)eng1.prefill(p1, lg_s1_p1.data());
+        eng2.reset_slot_kv(0);
+        eng2.reset_slot_kv(1);
+        (void)eng2.prefill_slot(0, p0, nullptr);
+        (void)eng2.prefill_slot(1, p1, lg_tp_s1.data());
+
+        // Regression (R1 P1-2): Sequential 32-tok requests sharing identical 16-tok prefix but distinct 16-tok suffix
+        // must NOT deduplicate physical KV pages across different per-request mean vectors!
+        std::vector<int32_t> req_a(32), req_b(32);
+        for (int i = 0; i < 16; ++i) {
+          req_a[static_cast<size_t>(i)] = 10 + i;
+          req_b[static_cast<size_t>(i)] = 10 + i;
+        }
+        for (int i = 0; i < 16; ++i) {
+          req_a[static_cast<size_t>(16 + i)] = 60 + i * 3;
+          req_b[static_cast<size_t>(16 + i)] = 150 + i * 5;
+        }
+        eng1.reset_kv();
+        std::vector<float> lg_s1_seqb(256), lg_tp_seqb(256);
+        (void)eng1.prefill(req_b, nullptr);
+        (void)eng1.decode_one(77, lg_s1_seqb.data());
+        eng2.reset_slot_kv(0);
+        (void)eng2.prefill_slot(0, req_a, nullptr);
+        eng2.reset_slot_kv(0);
+        (void)eng2.prefill_slot(0, req_b, nullptr);
+        (void)eng2.decode_one(77, lg_tp_seqb.data());
+
+        // Regression (R1 P1-5): Mixed-type TP (ffn_gate/up=VXQ_T2, ffn_down=GGML_NVFP4) on fast WMMA path
+        // must NOT feed stale rotated FP16 buffer into NVFP4 decode!
+        auto rw_mix = rw;
+        auto rw_nvfp4 = ref::make_synthetic_muse_glimmer_fitq(
+            /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+            static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4), /*swa=*/16, true);
+        for (int l = 0; l < 2; ++l) {
+          rw_mix.layers[static_cast<size_t>(l)].ffn_down = rw_nvfp4.layers[static_cast<size_t>(l)].ffn_down;
+        }
+        plan::PlanOptions po_m1 = po1;
+        po_m1.kv_xq_bits = 0;
+        engine::EngineConfig cfg_m1 = cfg1;
+        cfg_m1.exact_fp32_fitq = false;
+        cfg_m1.kv_xq_bits = 0;
+        cfg_m1.kv_int8_override = 0;
+        engine::HybridDenseEngine eng_m1(rw_mix, plan::build_split_plan(rw_mix.spec, hw, po_m1), cfg_m1);
+        plan::PlanOptions po_m2 = po_m1;
+        po_m2.devices = {dev0, dev1};
+        po_m2.tp_world = 2;
+        po_m2.parallel_pref = plan::ParallelPref::TensorParallel;
+        engine::EngineConfig cfg_m2 = cfg_m1;
+        cfg_m2.devices = {dev0, dev1};
+        engine::HybridDenseEngine eng_m2(rw_mix, plan::build_split_plan(rw_mix.spec, hw, po_m2), cfg_m2);
+        std::vector<float> lg_m1(256), lg_m2(256);
+        (void)eng_m1.prefill(p0, nullptr);
+        (void)eng_m1.decode_one(21, lg_m1.data());
+        (void)eng_m2.prefill(p0, nullptr);
+        (void)eng_m2.decode_one(21, lg_m2.data());
+
         const double tp_ar_kl = kl_divergence_logits(lg_s1.data(), lg_tp.data(), 256);
         const double tp_post_kl = kl_divergence_logits(lg_s1_next.data(), lg_tp_next.data(), 256);
         const double tp_tree_kl = kl_divergence_logits(lg_tp_next.data(), lg_tp_tree_next.data(), 256);
-        const bool ok_tp = (eng2.kv_xq_bits() == 3) && (tp_ar_kl < 1e-4) && (tp_post_kl < 1e-4) && (tp_tree_kl < 1e-4);
+        const double tp_slot1_kl = kl_divergence_logits(lg_s1_p1.data(), lg_tp_s1.data(), 256);
+        const double tp_seqb_kl = kl_divergence_logits(lg_s1_seqb.data(), lg_tp_seqb.data(), 256);
+        const double tp_mix_nvfp4_kl = kl_divergence_logits(lg_m1.data(), lg_m2.data(), 256);
+        const bool ok_tp = (eng2.kv_xq_bits() == 3) && (tp_ar_kl < 1e-4) && (tp_post_kl < 1e-4) &&
+                           (tp_tree_kl < 1e-4) && (tp_slot1_kl < 1e-4) && (tp_seqb_kl < 1e-4) &&
+                           (tp_mix_nvfp4_kl < 1e-3);
         if (!ok_tp) ++failures;
-        std::printf(" [%s] XQ-KV v2 (3-bit) TP=2 Multi-GPU E2E vs Single-GPU: ar_KL=%.2e, post_KL=%.2e, tree_commit_KL=%.2e\n",
-                    ok_tp ? "PASS" : "FAIL", tp_ar_kl, tp_post_kl, tp_tree_kl);
+        std::printf(" [%s] XQ-KV v2 (3-bit) TP=2 Multi-GPU E2E vs Single-GPU: ar_KL=%.2e, post_KL=%.2e, tree_KL=%.2e, slot1_KL=%.2e, seqAB_KL=%.2e, mixNVFP4_KL=%.2e\n",
+                    ok_tp ? "PASS" : "FAIL", tp_ar_kl, tp_post_kl, tp_tree_kl, tp_slot1_kl, tp_seqb_kl, tp_mix_nvfp4_kl);
         std::fflush(stdout);
       }
     }

@@ -5659,15 +5659,19 @@ static void test_xq_kv2_planner_and_cli_validation() {
                    sp_xq4.kv_cache_vram_bytes < sp_f16.kv_cache_vram_bytes,
                "XQ-KV2 < XQ-KV3 < XQ-KV4 < FP16 KV VRAM sizing on head_dim=128 GGUF");
 
-    // TP=2 accepted on head_dim=128 GGUF
+    // TP=2 accepted on head_dim=128 GGUF (both fixed --ctx and --ctx auto with sharded LM head!)
     axd::plan::PlanOptions po_tp = po_ok;
     po_tp.kv_xq_bits = 3;
     po_tp.devices = {0, 1};
     po_tp.tp_world = 2;
+    po_tp.tp_keep_full_head_on_rank0 = false;
     po_tp.parallel_pref = axd::plan::ParallelPref::TensorParallel;
     const auto sp_tp = axd::plan::build_split_plan(qwen_gguf, hw_a100, po_tp);
     AXD_EXPECT(sp_tp.tp_world == 2 && sp_tp.kv_cache_vram_bytes < sp_f16.kv_cache_vram_bytes / 4,
                "dense_planner allows XQ-KV on TP=2 head_dim=128 GGUF with sharded KV sizing");
+    const auto rec_tp_auto = axd::plan::recommend_auto_context_length(qwen_gguf, hw_a100, po_tp);
+    AXD_EXPECT(rec_tp_auto.recommended_context >= 4096,
+               "recommend_auto_context_length succeeds on TP=2 XQ-KV3 with sharded LM head");
 
     // PP=2 accepted on head_dim=128 GGUF
     axd::plan::PlanOptions po_pp = po_ok;
