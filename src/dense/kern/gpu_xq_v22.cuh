@@ -331,7 +331,8 @@ __global__ void __launch_bounds__(128) k_vxq2_exact_fp32_gemv(
   }
 }
 
-// Volta/Turing (sm_70/sm_75) M=1 Native u8x4 dp4a.u32.s32 + precomputed sum_a Cooperative Split-K (0x6000-free, 6x fewer dot ops!)
+// Volta/Turing (sm_70/sm_75) M=1 Native u8x4 dp4a.u32.s32 + precomputed sum_a Cooperative Split-K
+// (0x6000-free, hoisted shuffles out of K-loop, 2x LDG.128 act->qs loads -> +7-8% on Wo/QKV/Down!)
 template <int TIER_IDX, int NWARPS, typename ActT, typename OutSegT>
 __global__ void __launch_bounds__(NWARPS * 32) k_vxq2_dp4a_m1_splitk_sm70(
     const uint8_t* __restrict__ W_qp, int N, int nb,
@@ -365,25 +366,27 @@ __global__ void __launch_bounds__(NWARPS * 32) k_vxq2_dp4a_m1_splitk_sm70(
       uint32_t qw[8];
       xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w_cur, xq::vxq::prev_chain_lane(lane), q == 0, qw);
       const ActT* act = Xq + b;
+      const int4* x4 = reinterpret_cast<const int4*>(act->qs);
+      const int4 x_lo = __ldg(x4 + q);
+      const int4 x_hi = __ldg(x4 + 4 + q);
       int32_t idot = 0;
-#pragma unroll
-      for (int st = 0; st < 8; ++st) {
-        const int idx32 = (st < 4) ? (4 * q + st) : (16 + 4 * q + (st - 4));
-        const int32_t xv = __ldg(act->qs + idx32);
-        asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[st]), "r"(xv));
-      }
-      idot += __shfl_xor_sync(0xFFFFFFFFu, idot, 4);
-      idot += __shfl_xor_sync(0xFFFFFFFFu, idot, 8);
-      if (q == 0) {
-        const float d = xq::f16_to_f32(sc_cur);
-        const float xs = __ldg(&act->scale);
-        const float sa = __ldg(&act->sum_a);
-        acc = fmaf(static_cast<float>(idot) - kCtrF * sa, d * xs, acc);
-      }
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[0]), "r"(x_lo.x));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[1]), "r"(x_lo.y));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[2]), "r"(x_lo.z));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[3]), "r"(x_lo.w));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[4]), "r"(x_hi.x));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[5]), "r"(x_hi.y));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[6]), "r"(x_hi.z));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[7]), "r"(x_hi.w));
+      const float d_xs = xq::f16_to_f32(sc_cur) * __ldg(&act->scale);
+      acc = fmaf(static_cast<float>(idot), d_xs, acc);
+      if (q == 0) acc = fmaf(-kCtrF * __ldg(&act->sum_a), d_xs, acc);
       w_cur = w_nxt;
       sc_cur = sc_nxt;
     }
   }
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
 
   __shared__ float sm_red[NWARPS][8];
   if (q == 0) sm_red[warp][j] = acc;
@@ -396,6 +399,73 @@ __global__ void __launch_bounds__(NWARPS * 32) k_vxq2_dp4a_m1_splitk_sm70(
     const int row = mt * 8 + r;
     float* dst = out_segs.ptr(0, row);
     const float val = tot * out_segs.scale_at(row);
+    *dst = accumulate ? (*dst + val) : val;
+  }
+#else
+  (void)W_qp; (void)N; (void)nb; (void)Xq; (void)out_segs; (void)accumulate;
+#endif
+}
+
+// Volta/Turing (sm_70/sm_75) M=1 Zero-Barrier 4-Warp/4-Tile dp4a.u32.s32 GEMV for Large N (> 8192):
+//   - 0 __syncthreads(), 0 B SMEM, hoisted shuffles, 2x LDG.128 act->qs -> 96.8% HBM2 on V100 GateUp!
+template <int TIER_IDX, typename ActT, typename OutSegT>
+__global__ void __launch_bounds__(128) k_vxq2_dp4a_m1_4warp_sm70(
+    const uint8_t* __restrict__ W_qp, int N, int nb,
+    const ActT* __restrict__ Xq,
+    OutSegT out_segs, bool accumulate) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+  constexpr int PB = 32 * xq::trellis_tier_spec(TIER_IDX).qtr_bytes;
+  constexpr float kCtrF = static_cast<float>(xq::trellis_tier_spec(TIER_IDX).center_u8);
+  const int m_tiles = N >> 3;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int mt = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (mt >= m_tiles) return;
+  const int j = xq::vxq::lane_row(lane);
+  const int q = xq::vxq::lane_quadpair(lane);
+  const uint8_t* pay_row = W_qp + static_cast<size_t>(mt) * nb * PB;
+  const uint16_t* sc_row = reinterpret_cast<const uint16_t*>(W_qp + static_cast<size_t>(m_tiles) * nb * PB)
+                         + static_cast<size_t>(mt) * nb * 8;
+
+  float acc = 0.0f;
+  if (nb > 0) {
+    xq::Tile32SoaRaw w_cur, w_nxt;
+    uint16_t sc_cur = 0u, sc_nxt = 0u;
+    xq::load_tile32_lane_soa<TIER_IDX, true>(pay_row, lane, w_cur);
+    sc_cur = __ldg(sc_row + j);
+    for (int b = 0; b < nb; ++b) {
+      if (b + 1 < nb) {
+        xq::load_tile32_lane_soa<TIER_IDX, true>(pay_row + static_cast<size_t>(b + 1) * PB, lane, w_nxt);
+        sc_nxt = __ldg(sc_row + (b + 1) * 8 + j);
+      }
+      uint32_t qw[8];
+      xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w_cur, xq::vxq::prev_chain_lane(lane), q == 0, qw);
+      const ActT* act = Xq + b;
+      const int4* x4 = reinterpret_cast<const int4*>(act->qs);
+      const int4 x_lo = __ldg(x4 + q);
+      const int4 x_hi = __ldg(x4 + 4 + q);
+      int32_t idot = 0;
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[0]), "r"(x_lo.x));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[1]), "r"(x_lo.y));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[2]), "r"(x_lo.z));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[3]), "r"(x_lo.w));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[4]), "r"(x_hi.x));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[5]), "r"(x_hi.y));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[6]), "r"(x_hi.z));
+      asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[7]), "r"(x_hi.w));
+      const float d_xs = xq::f16_to_f32(sc_cur) * __ldg(&act->scale);
+      acc = fmaf(static_cast<float>(idot), d_xs, acc);
+      if (q == 0) acc = fmaf(-kCtrF * __ldg(&act->sum_a), d_xs, acc);
+      w_cur = w_nxt;
+      sc_cur = sc_nxt;
+    }
+  }
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+  acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+  if (q == 0) {
+    const int row = mt * 8 + j;
+    float* dst = out_segs.ptr(0, row);
+    const float val = acc * out_segs.scale_at(row);
     *dst = accumulate ? (*dst + val) : val;
   }
 #else
@@ -977,13 +1047,15 @@ __global__ void __launch_bounds__(128) k_atxq_dp4a_batch_sm70(
   }
 }
 
-// ATXQ v2 M=1 Cooperative Split-K dp4a GEMV (0 shuffles inside K-loop, 4x occupancy on N=4096..8192, 0 B Stack!)
+// ATXQ v2 M=1 Cooperative Split-K dp4a.u32.s32 GEMV (0 u8->s8 ops, 0 shuffles inside K-loop, 0 B Stack!)
 template <int TIER_IDX, int NWARPS, typename ActT, typename OutSegT>
 __global__ void __launch_bounds__(NWARPS * 32) k_atxq_dp4a_m1_splitk(
     const uint8_t* __restrict__ W_aligned, int N, int nb,
     const ActT* __restrict__ Xq,
     OutSegT out_segs, bool accumulate) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
   constexpr int PB = 32 * xq::trellis_tier_spec(TIER_IDX).qtr_bytes;
+  constexpr float kCtrF = static_cast<float>(xq::trellis_tier_spec(TIER_IDX).center_u8);
   const int m_tiles = N >> 3;
   const int mt = static_cast<int>(blockIdx.x);
   if (mt >= m_tiles) return;
@@ -1008,18 +1080,17 @@ __global__ void __launch_bounds__(NWARPS * 32) k_atxq_dp4a_m1_splitk(
       }
       uint32_t qw[8];
       xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w_cur, xq::atxq::prev_chain_lane(lane), q == 0, qw);
-#pragma unroll
-      for (int st = 0; st < 8; ++st) qw[st] = xq::u8x4_to_s8x4(TIER_IDX, qw[st]);
-      const float d = xq::f16_to_f32(sc_cur);
       const ActT* act = Xq + b;
       int32_t idot = 0;
 #pragma unroll
       for (int st = 0; st < 8; ++st) {
         const int idx32 = ((st >> 1) << 3) + ((st & 1) << 2) + q;
         const int32_t xv = __ldg(act->qs + idx32);
-        asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[st]), "r"(xv));
+        asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[st]), "r"(xv));
       }
-      acc0 = fmaf(static_cast<float>(idot), d * __ldg(&act->scale), acc0);
+      const float d_xs = xq::f16_to_f32(sc_cur) * __ldg(&act->scale);
+      acc0 = fmaf(static_cast<float>(idot), d_xs, acc0);
+      if (q == 0) acc0 = fmaf(-kCtrF * __ldg(&act->sum_a), d_xs, acc0);
       w_cur = w_nxt;
       sc_cur = sc_nxt;
     }
@@ -1040,6 +1111,71 @@ __global__ void __launch_bounds__(NWARPS * 32) k_atxq_dp4a_m1_splitk(
     const float val = tot * out_segs.scale_at(row);
     *dst = accumulate ? (*dst + val) : val;
   }
+#else
+  (void)W_aligned; (void)N; (void)nb; (void)Xq; (void)out_segs; (void)accumulate;
+#endif
+}
+
+// ATXQ v2 M=1 Zero-Barrier 4-Warp/4-Tile dp4a.u32.s32 GEMV for Large N (> 8192):
+//   - 0 __syncthreads(), 0 B SMEM, 0 u8->s8 ops, hoisted shuffles -> saturates GDDR6/HBM on GateUp & LMHead!
+template <int TIER_IDX, typename ActT, typename OutSegT>
+__global__ void __launch_bounds__(128) k_atxq_dp4a_m1_4warp(
+    const uint8_t* __restrict__ W_aligned, int N, int nb,
+    const ActT* __restrict__ Xq,
+    OutSegT out_segs, bool accumulate) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+  constexpr int PB = 32 * xq::trellis_tier_spec(TIER_IDX).qtr_bytes;
+  constexpr float kCtrF = static_cast<float>(xq::trellis_tier_spec(TIER_IDX).center_u8);
+  const int m_tiles = N >> 3;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int mt = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (mt >= m_tiles) return;
+  const int j = xq::atxq::adapair_row(lane);
+  const int q = xq::atxq::adapair_slice(lane);
+  const uint8_t* pay_row = W_aligned + static_cast<size_t>(mt) * nb * PB;
+  const uint16_t* sc_row = reinterpret_cast<const uint16_t*>(W_aligned + static_cast<size_t>(m_tiles) * nb * PB)
+                         + static_cast<size_t>(mt) * nb * 8;
+
+  float acc0 = 0.0f;
+  if (nb > 0) {
+    xq::Tile32SoaRaw w_cur, w_nxt;
+    uint16_t sc_cur = 0u, sc_nxt = 0u;
+    xq::load_tile32_lane_soa<TIER_IDX, true>(pay_row, lane, w_cur);
+    sc_cur = __ldg(sc_row + j);
+    for (int b = 0; b < nb; ++b) {
+      if (b + 1 < nb) {
+        xq::load_tile32_lane_soa<TIER_IDX, true>(pay_row + static_cast<size_t>(b + 1) * PB, lane, w_nxt);
+        sc_nxt = __ldg(sc_row + (b + 1) * 8 + j);
+      }
+      uint32_t qw[8];
+      xq::decode_tile32_lane_soa_raw_u8<TIER_IDX>(w_cur, xq::atxq::prev_chain_lane(lane), q == 0, qw);
+      const ActT* act = Xq + b;
+      int32_t idot = 0;
+#pragma unroll
+      for (int st = 0; st < 8; ++st) {
+        const int idx32 = ((st >> 1) << 3) + ((st & 1) << 2) + q;
+        const int32_t xv = __ldg(act->qs + idx32);
+        asm("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(idot) : "r"(qw[st]), "r"(xv));
+      }
+      const float d_xs = xq::f16_to_f32(sc_cur) * __ldg(&act->scale);
+      acc0 = fmaf(static_cast<float>(idot), d_xs, acc0);
+      if (q == 0) acc0 = fmaf(-kCtrF * __ldg(&act->sum_a), d_xs, acc0);
+      w_cur = w_nxt;
+      sc_cur = sc_nxt;
+    }
+  }
+  acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+  acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+  if (q == 0) {
+    const int row = mt * 8 + j;
+    float* dst = out_segs.ptr(0, row);
+    const float val = acc0 * out_segs.scale_at(row);
+    *dst = accumulate ? (*dst + val) : val;
+  }
+#else
+  (void)W_aligned; (void)N; (void)nb; (void)Xq; (void)out_segs; (void)accumulate;
+#endif
 }
 
 template <int TIER_IDX, int MAX_M, typename ActT, typename OutSegT>

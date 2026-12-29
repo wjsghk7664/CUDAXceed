@@ -1401,10 +1401,11 @@ struct GgufEngineImpl {
       rt.rb_wv = (!ls.k_eq_v && lw.wv.ptr()) ? lw.wv.row_bytes() : 0;
       rt.rb_wgate = (ls.has_attn_gate && lw.wgate.ptr()) ? lw.wgate.row_bytes() : 0;
       rt.rb_wo_in = lw.wo.row_bytes();
+      // Decouple `wo_type` from `attn_homog`: `d_wo` is uploaded & dispatched independently, unlocking
+      // 144-group engine-fused mixed precision (`{QKV}`, `{Wo}`, `{Gate+Up}`, `{Down}`) with 0 extra launches!
       rt.attn_homog = (rt.wq_type == rt.wk_type) &&
                       (ls.k_eq_v || rt.wv_type == rt.wq_type) &&
-                      (!ls.has_attn_gate || rt.wgate_type == rt.wq_type) &&
-                      (rt.wo_type == rt.wq_type);
+                      (!ls.has_attn_gate || rt.wgate_type == rt.wq_type);
       rt.wq_scale2 = lw.wq.scale2;
       rt.wk_scale2 = lw.wk.scale2;
       rt.wv_scale2 = (!ls.k_eq_v && lw.wv.ptr()) ? lw.wv.scale2 : 1.0f;
@@ -1549,9 +1550,10 @@ struct GgufEngineImpl {
           (is_trellis128_type(rt.ffn_down_type) && !vx::ggml_is_xq_v22(rt.ffn_down_type))) {
         any_non_xq_trellis = true;
       }
+      // Decouple `ffn_down_type` from `ffn_homog_gated` on fully VRAM-resident layers (144-group engine-fused mixed precision!).
       rt.ffn_homog_gated = ls.has_ffn_gate &&
                            (rt.ffn_gate_type == rt.ffn_up_type) &&
-                           (rt.ffn_up_type == rt.ffn_down_type) &&
+                           ((rt.ffn_up_type == rt.ffn_down_type) || (lp.dma_neurons() == 0 && lp.cpu_neurons() == 0)) &&
                            !ls.has_ffn_bias;
       rt.n_vram = lp.vram_neurons();
       rt.n_dma = lp.dma_neurons();
@@ -2849,8 +2851,8 @@ struct GgufEngineImpl {
   }
 
   void quant_fitq_act(const float* d_in, int ld, int M, int K, bool force_need_xq = false, bool vtq_r64 = false,
-                      kern::gpu::FitqAct128* d_xq_out = nullptr) {
-    const bool f16_rot = need_wmma_f16_rot(M);
+                      kern::gpu::FitqAct128* d_xq_out = nullptr, uint32_t wtype = 0u) {
+    const bool f16_rot = need_wmma_f16_rot(M, wtype);
     const bool skip_i8_act = (!force_need_xq && skip_int8_xq_for_sp()) ||
                              (!vtq_r64 && !any_xq_v22 && f16_rot && (M >= 64) && ((spec.n_embd & 15) == 0) &&
                               ((max_q_dim & 15) == 0) && ((max_kv_dim & 15) == 0) &&
@@ -3118,14 +3120,16 @@ struct GgufEngineImpl {
       apply_lora_target(rt, model::LoraTarget::FfnUp, d_x_norm, spec.n_embd, M, d_up_buf, rt.n_vram, 0, 0, 0, rt.n_vram);
     }
 
-    maybe_prefetch_vtq_strip0(rt.ffn_type, rt.d_down_vram, spec.n_embd, rt.n_vram,
+    const bool is_fq_down = is_trellis128_type(rt.ffn_down_type);
+    const bool is_vtq_down = is_vtq_type(rt.ffn_down_type);
+    maybe_prefetch_vtq_strip0(rt.ffn_down_type, rt.d_down_vram, spec.n_embd, rt.n_vram,
                               spec.n_embd, rt.down_vram_is_sp, is_prefill_chunk, M);
 
     __half* h_f16 = nullptr;
     bool pre_quant_ada_fp8 = false;
-    if (is_fq && (rt.n_vram % 128 == 0)) {
+    if (is_fq_down && (rt.n_vram % 128 == 0)) {
 #if defined(CX_ARCH_PACK_ADA)
-      if (is_vtq && rt.down_vram_is_sp && allow_adapair_mode && !rt.has_ffn_dn_lora &&
+      if (is_vtq_down && rt.down_vram_is_sp && allow_adapair_mode && !rt.has_ffn_dn_lora &&
           !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 && ((spec.n_embd & 7) == 0)) {
         void* sp = nullptr;
         size_t sb = 0;
@@ -3146,13 +3150,13 @@ struct GgufEngineImpl {
             rt.has_ffn_dn_lora ? d_h_buf : nullptr, need_xq ? d_xq : nullptr,
             opt_x_rot_fp32(),
             opt_x_sum_fp32(),
-            need_wmma_f16_rot(M, rt.ffn_type) ? d_x_rot_f16 : nullptr,
-            is_vtq, allow_adapair_mode);
+            need_wmma_f16_rot(M, rt.ffn_down_type) ? d_x_rot_f16 : nullptr,
+            is_vtq_down, allow_adapair_mode);
       }
     } else {
 #if defined(CX_ARCH_PACK_ADA)
-      if (!is_fq && !rt.has_ffn_dn_lora && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
-          vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type)) && ((rt.n_vram & 127) == 0)) {
+      if (!is_fq_down && !rt.has_ffn_dn_lora && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
+          vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_down_type)) && ((rt.n_vram & 127) == 0)) {
         void* sp = nullptr;
         size_t sb = 0;
         resolve_unpack_scratch(/*in_ffn_phase=*/true, sp, sb);
@@ -3167,17 +3171,17 @@ struct GgufEngineImpl {
 #endif
       if (!pre_quant_ada_fp8) {
         const int tot = M * rt.n_vram;
-        h_f16 = (!is_fq) ? pre_cast_f16_buf_for(rt.ffn_type, M, rt.n_vram) : nullptr;
-        const bool need_h_f32 = is_fq || (h_f16 == nullptr) || rt.has_ffn_dn_lora ||
+        h_f16 = (!is_fq_down) ? pre_cast_f16_buf_for(rt.ffn_down_type, M, rt.n_vram) : nullptr;
+        const bool need_h_f32 = is_fq_down || (h_f16 == nullptr) || rt.has_ffn_dn_lora ||
                                 cfg.exact_fp32_fitq || !cfg.allow_imma || ((rt.n_vram & 63) != 0);
         kern::gpu::launch_glu_activate(
             compute_stream, d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU,
             need_h_f32 ? d_h_buf : nullptr, h_f16);
-        if (is_fq) quant_fitq_act(d_h_buf, rt.n_vram, M, rt.n_vram, /*force_need_xq=*/false, is_vtq);
+        if (is_fq_down) quant_fitq_act(d_h_buf, rt.n_vram, M, rt.n_vram, /*force_need_xq=*/false, is_vtq_down, nullptr, rt.ffn_down_type);
       }
     }
     float* dn_dst = d_down_out_override ? d_down_out_override : d_ffn_accum;
-    linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
+    linear_gpu(rt.ffn_down_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                d_h_buf, rt.n_vram, M, dn_dst, spec.n_embd, down_accumulate, true, rt.down_vram_is_sp,
                nullptr, rt.down_scale2, h_f16, pre_quant_ada_fp8, rt.d_down_vram_row_scales);
     if (rt.has_ffn_dn_lora) {
@@ -4054,6 +4058,14 @@ struct GgufEngineImpl {
         const bool can_fuse_comb_wo = (!kv_fp4) && wo_fq && !rt.has_o_lora &&
                                       (ls.head_dim == 128 || ls.head_dim == 256 || ls.head_dim == 512) &&
                                       ((ls.q_dim() % 128) == 0);
+        static const int fuse_fa_rot_m1_env = []() {
+          const char* s = std::getenv("VX_FUSE_FA_ROT_M1");
+          return (s && s[0]) ? std::atoi(s) : 1;
+        }();
+        const bool can_fuse_fa_rot_m1 = (fuse_fa_rot_m1_env != 0) && (!kv_fp4) && (M == 1) && (batch_args == nullptr) &&
+                                        (!stable_q4k_batch) && (eff_d_vision_block_id == nullptr) &&
+                                        (ls.head_dim == 128) && (!ls.has_attn_gate) && wo_fq && ((ls.q_dim() % 128) == 0);
+        bool fa_rot_fused = false;
         kern::gpu::FlashSpecDeferCombine defer_comb{};
         if (kv_fp4) {
           pt0();
@@ -4150,7 +4162,22 @@ struct GgufEngineImpl {
             const bool split_ok = (decode_split_S > 1) && !is_prefill_chunk && !ls.is_sliding &&
                                   (M > 0 && M <= kMaxSpecWindow) && ls.head_dim == 128 &&
                                   d_split_val != nullptr && d_split_meta != nullptr;
-            if (split_ok && kern::gpu::launch_flash_decode_split(
+            if (can_fuse_fa_rot_m1 && !split_ok) {
+              const bool need_xq = !skip_int8_xq_for_sp();
+              kern::gpu::launch_flash_attention_d128_rot128_m1<true>(
+                  compute_stream, d_q, layer_k_cache, layer_v_cache,
+                  prefix_before, ls.n_head, ls.n_head_kv,
+                  ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                  eff_d_positions, d_attn_slots, eff_d_tree_mask,
+                  (rt.has_o_lora || cfg.exact_fp32_fitq) ? d_attn_out : nullptr,
+                  layer_k_scale, layer_v_scale, eff_d_prefix_ptr, d_layer_bt_single,
+                  need_xq ? d_xq : nullptr,
+                  opt_x_rot_fp32(),
+                  opt_x_sum_fp32(),
+                  need_wmma_f16_rot(1, rt.wo_type) ? d_x_rot_f16 : nullptr,
+                  wo_vtq, allow_adapair_mode);
+              fa_rot_fused = true;
+            } else if (split_ok && kern::gpu::launch_flash_decode_split(
                                 compute_stream, d_q, layer_k_cache, layer_v_cache,
                                 M, prefix_before, ls.n_head, ls.n_head_kv, ls.head_dim,
                                 ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
@@ -4198,6 +4225,21 @@ struct GgufEngineImpl {
                 d_attn_out, nullptr, nullptr,
                 can_fuse_comb_wo ? &defer_comb : nullptr,
                 d_layer_bt_batch, bt_stride_batch);
+          } else if (can_fuse_fa_rot_m1) {
+            const bool need_xq = !skip_int8_xq_for_sp();
+            kern::gpu::launch_flash_attention_d128_rot128_m1<false>(
+                compute_stream, d_q, layer_k_cache, layer_v_cache,
+                prefix_before, ls.n_head, ls.n_head_kv,
+                ls.attn_scale, ls.attn_softcap, ls.is_sliding, ls.sliding_window, ring_or_cap,
+                eff_d_positions, d_attn_slots, eff_d_tree_mask,
+                (rt.has_o_lora || cfg.exact_fp32_fitq) ? d_attn_out : nullptr,
+                nullptr, nullptr, eff_d_prefix_ptr, d_layer_bt_single,
+                need_xq ? d_xq : nullptr,
+                opt_x_rot_fp32(),
+                opt_x_sum_fp32(),
+                need_wmma_f16_rot(1, rt.wo_type) ? d_x_rot_f16 : nullptr,
+                wo_vtq, allow_adapair_mode);
+            fa_rot_fused = true;
           } else {
             kern::gpu::launch_flash_attention<false>(
                 compute_stream, d_q, layer_k_cache, layer_v_cache,
@@ -4256,11 +4298,11 @@ struct GgufEngineImpl {
               wo_pre_f16 = (!wo_fq) ? pre_cast_f16_buf_for(rt.wo_type, M, ls.q_dim()) : nullptr;
               kern::gpu::launch_sigmoid_gate_mul_inplace(
                   compute_stream, d_attn_out, d_attn_gate, gtot, wo_pre_f16);
-              if (wo_fq) quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, wo_vtq);
+              if (wo_fq) quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, wo_vtq, nullptr, rt.wo_type);
             }
           }
-        } else if (wo_fq) {
-          quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, wo_vtq);
+        } else if (wo_fq && !fa_rot_fused) {
+          quant_fitq_act(d_attn_out, ls.q_dim(), M, ls.q_dim(), /*force_need_xq=*/false, wo_vtq, nullptr, rt.wo_type);
         }
         pt1(6);  // AttnGate+Rot
 
@@ -4443,14 +4485,16 @@ struct GgufEngineImpl {
             linear_gpu_segs(rt.ffn_type, rt.d_gate_up_vram, rt.rb_gu, 2 * rt.n_vram, spec.n_embd,
                             d_x_norm, spec.n_embd, M, gu_segs, false, true, rt.gu_vram_is_sp, ffn_xq_dst, ffn_pre_f16, ffn_pre_ada_fp8);
             pt1(10);  // Gate+Up Linear
-            maybe_prefetch_vtq_strip0(rt.ffn_type, rt.d_down_vram, spec.n_embd, rt.n_vram,
+            const bool is_fq_down = is_trellis128_type(rt.ffn_down_type);
+            const bool is_vtq_down = is_vtq_type(rt.ffn_down_type);
+            maybe_prefetch_vtq_strip0(rt.ffn_down_type, rt.d_down_vram, spec.n_embd, rt.n_vram,
                                       spec.n_embd, rt.down_vram_is_sp, is_prefill_chunk, M);
             pt0();
             __half* h_f16 = nullptr;
             bool pre_quant_ada_fp8 = false;
-            if (is_fq && (rt.n_vram % 128 == 0)) {
+            if (is_fq_down && (rt.n_vram % 128 == 0)) {
 #if defined(CX_ARCH_PACK_ADA)
-              if (is_vtq && rt.down_vram_is_sp && allow_adapair_mode && !rt.has_ffn_dn_lora &&
+              if (is_vtq_down && rt.down_vram_is_sp && allow_adapair_mode && !rt.has_ffn_dn_lora &&
                   !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 && ((spec.n_embd & 7) == 0)) {
                 void* sp = nullptr;
                 size_t sb = 0;
@@ -4471,13 +4515,13 @@ struct GgufEngineImpl {
                     nullptr, need_xq ? d_xq : nullptr,
                     opt_x_rot_fp32(),
                     opt_x_sum_fp32(),
-                    need_wmma_f16_rot(M, rt.ffn_type) ? d_x_rot_f16 : nullptr,
-                    is_vtq, allow_adapair_mode);
+                    need_wmma_f16_rot(M, rt.ffn_down_type) ? d_x_rot_f16 : nullptr,
+                    is_vtq_down, allow_adapair_mode);
               }
             } else {
 #if defined(CX_ARCH_PACK_ADA)
-              if (!is_fq && !rt.has_ffn_dn_lora && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
-                  vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_type)) && ((rt.n_vram & 127) == 0)) {
+              if (!is_fq_down && !rt.has_ffn_dn_lora && !cfg.exact_fp32_fitq && cfg.allow_imma && !cfg.force_wmma_fp16 &&
+                  vx::quant::nvfp4::is_nvfp4(static_cast<int>(rt.ffn_down_type)) && ((rt.n_vram & 127) == 0)) {
                 void* sp = nullptr;
                 size_t sb = 0;
                 resolve_unpack_scratch(/*in_ffn_phase=*/true, sp, sb);
@@ -4492,18 +4536,18 @@ struct GgufEngineImpl {
 #endif
               if (!pre_quant_ada_fp8) {
                 const int tot = M * rt.n_vram;
-                h_f16 = (!is_fq) ? pre_cast_f16_buf_for(rt.ffn_type, M, rt.n_vram) : nullptr;
-                const bool need_h_f32 = is_fq || (h_f16 == nullptr) || rt.has_ffn_dn_lora ||
+                h_f16 = (!is_fq_down) ? pre_cast_f16_buf_for(rt.ffn_down_type, M, rt.n_vram) : nullptr;
+                const bool need_h_f32 = is_fq_down || (h_f16 == nullptr) || rt.has_ffn_dn_lora ||
                                         cfg.exact_fp32_fitq || !cfg.allow_imma || ((rt.n_vram & 63) != 0);
                 kern::gpu::launch_glu_activate(
                     compute_stream, d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU,
                     need_h_f32 ? d_h_buf : nullptr, h_f16);
-                if (is_fq) quant_fitq_act(d_h_buf, rt.n_vram, M, rt.n_vram, false, is_vtq);
+                if (is_fq_down) quant_fitq_act(d_h_buf, rt.n_vram, M, rt.n_vram, false, is_vtq_down, nullptr, rt.ffn_down_type);
               }
             }
             pt1(11);  // SwiGLU+Rot
             pt0();
-            linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
+            linear_gpu(rt.ffn_down_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                        d_h_buf, rt.n_vram, M, fuse_down_res ? d_x : d_ffn_accum, spec.n_embd,
                        fuse_down_res, true, rt.down_vram_is_sp, nullptr, rt.down_scale2, h_f16, pre_quant_ada_fp8, rt.d_down_vram_row_scales);
             pt1(12);  // Down Linear
@@ -4994,6 +5038,7 @@ struct GgufEngineImpl {
         if (!rt.attn_homog || !rt.ffn_homog_gated || ls.has_o_bias || ls.has_ffn_bias ||
             ls.has_post_ffn_norm || rt.d_layer_scalar != nullptr ||
             !is_trellis128_type(rt.ffn_type) || is_vtq_type(rt.ffn_type) ||
+            !is_trellis128_type(rt.ffn_down_type) || is_vtq_type(rt.ffn_down_type) ||
             (rt.n_dma > 0 && !rt.dma_is_sp) || (rt.n_cpu > 0 && !rt.pf_cpu_is_sp)) {
           direct_res_mode = false;
           break;
@@ -5400,7 +5445,7 @@ struct GgufEngineImpl {
                     nullptr, d_xq, nullptr, nullptr, nullptr, false);
                 pt1(11);
                 pt0();
-                linear_gpu(rt.ffn_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
+                linear_gpu(rt.ffn_down_type, rt.d_down_vram, rt.rb_down_vram, spec.n_embd, rt.n_vram,
                            d_h_buf, rt.n_vram, m_t, d_xt, spec.n_embd, /*accumulate=*/true, true, rt.down_vram_is_sp,
                            nullptr, rt.down_scale2, nullptr, false, rt.d_down_vram_row_scales);
                 pt1(12);

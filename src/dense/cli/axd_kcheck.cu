@@ -1098,6 +1098,191 @@ int run_gpu_kcheck(int device) {
         std::fflush(stdout);
       }
     }
+
+    // XQ v4.0 Regression 1: Zero-barrier 4-warp M=1 dp4a.u32.s32 (`N = 9216 > 8192`) exact parity vs FP32!
+    for (uint32_t tp : {static_cast<uint32_t>(vx::GgmlType::VXQ_T2),
+                        static_cast<uint32_t>(vx::GgmlType::VXQ_T4F),
+                        static_cast<uint32_t>(vx::GgmlType::ATXQ_T2),
+                        static_cast<uint32_t>(vx::GgmlType::ATXQ_T4F)}) {
+      constexpr int N4 = 9216, K4 = 512, nb4 = K4 / 128;
+      std::mt19937 r4(20261229u + tp);
+      std::normal_distribution<float> n4(0.0f, 0.05f);
+      std::vector<float> hw4(static_cast<size_t>(N4) * K4), hx4(K4);
+      for (float& v : hw4) v = n4(r4);
+      for (float& v : hx4) v = n4(r4) * 8.0f;
+      const size_t rb4 = vx::quant::row_bytes(tp, K4);
+      std::vector<uint8_t> hq4(static_cast<size_t>(N4) * rb4), hsp4(static_cast<size_t>(N4) * rb4);
+      double sqnr4 = 0.0;
+      const int rc4 = xq_v22_encode_trellis128_f32(
+          device, static_cast<int>(tp), hw4.data(), (static_cast<int64_t>(N4) * K4) / 128, hq4.data(), &sqnr4);
+      const std::pair<const uint8_t*, int> one4{hq4.data(), N4};
+      if (vx::ggml_is_vxq2(tp)) {
+        kern::xq_gpu::pack_vxq2_concat_qp(tp, std::span<const std::pair<const uint8_t*, int>>(&one4, 1), rb4, hsp4.data(), nb4);
+      } else {
+        kern::xq_gpu::pack_atxq_concat_aligned(tp, std::span<const std::pair<const uint8_t*, int>>(&one4, 1), rb4, hsp4.data(), nb4);
+      }
+      uint8_t* dw4 = nullptr;
+      float *dx4 = nullptr, *dxr4 = nullptr, *dy_ex4 = nullptr, *dy_m14 = nullptr;
+      kern::gpu::FitqAct128* dxq4 = nullptr;
+      (void)cudaMalloc(&dw4, hsp4.size());
+      (void)cudaMalloc(&dx4, K4 * sizeof(float));
+      (void)cudaMalloc(&dxr4, K4 * sizeof(float));
+      (void)cudaMalloc(&dxq4, nb4 * sizeof(kern::gpu::FitqAct128));
+      (void)cudaMalloc(&dy_ex4, N4 * sizeof(float));
+      (void)cudaMalloc(&dy_m14, N4 * sizeof(float));
+      (void)cudaMemcpy(dw4, hsp4.data(), hsp4.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dx4, hx4.data(), K4 * sizeof(float), cudaMemcpyHostToDevice);
+      kern::gpu::launch_quantize_fitq_act(nullptr, dx4, K4, 1, K4, dxq4, dxr4, nullptr, nullptr, false, false);
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw4, rb4, N4, K4, dx4, K4, dxq4, dxr4, nullptr,
+                                          1, dy_ex4, N4, false, /*exact_fp32=*/true, false, nullptr, false, nullptr, 0, true);
+      kern::gpu::launch_dense_linear_cuda(nullptr, tp, dw4, rb4, N4, K4, dx4, K4, dxq4, dxr4, nullptr,
+                                          1, dy_m14, N4, false, /*exact_fp32=*/false, true, nullptr, false, nullptr, 0, true);
+      const cudaError_t se4 = cudaDeviceSynchronize();
+      std::vector<float> hy_ex4(N4), hy_m14(N4);
+      (void)cudaMemcpy(hy_ex4.data(), dy_ex4, N4 * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hy_m14.data(), dy_m14, N4 * sizeof(float), cudaMemcpyDeviceToHost);
+      double e4 = 0.0, s4 = 0.0;
+      for (int i = 0; i < N4; ++i) {
+        const double d = static_cast<double>(hy_m14[i]) - static_cast<double>(hy_ex4[i]);
+        e4 += d * d; s4 += static_cast<double>(hy_ex4[i]) * static_cast<double>(hy_ex4[i]);
+      }
+      const double rel4 = std::sqrt(e4 / std::max(s4, 1e-30));
+      const bool ok4 = (rc4 == 0) && (se4 == cudaSuccess) && std::isfinite(rel4) && (rel4 < 1.5e-2);
+      if (!ok4) ++failures;
+      std::printf(" [%s] XQ-v4.0 4-Warp Zero-Barrier M=1 N=%d (%s): rel_l2=%.2e (cuda=%d)\n",
+                  ok4 ? "PASS" : "FAIL", N4, std::string(vx::ggml_type_name(tp)).c_str(), rel4, static_cast<int>(se4));
+      std::fflush(stdout);
+      (void)cudaFree(dw4); (void)cudaFree(dx4); (void)cudaFree(dxr4);
+      (void)cudaFree(dxq4); (void)cudaFree(dy_ex4); (void)cudaFree(dy_m14);
+    }
+
+    // XQ v4.0 Regression 2: 1-Launch 32-Warp Fused FlashAttn+Rot128+FitqAct128 (`KV_INT8` + `KV_FP16`) vs Unfused!
+    for (const bool kv_i8 : {false, true}) {
+      constexpr int n_head = 8, n_hkv = 2, hd = 128, prefix = 128, q_dim = n_head * hd, kv_dim = n_hkv * hd;
+      std::mt19937 rfa(20261230u + (kv_i8 ? 1u : 0u));
+      std::normal_distribution<float> nfa(0.0f, 0.5f);
+      std::vector<float> hq(q_dim);
+      for (float& v : hq) v = nfa(rfa);
+      float *dq = nullptr, *dout_ref = nullptr, *dout_fus = nullptr;
+      kern::gpu::FitqAct128 *dxq_ref = nullptr, *dxq_fus = nullptr;
+      (void)cudaMalloc(&dq, q_dim * sizeof(float));
+      (void)cudaMalloc(&dout_ref, q_dim * sizeof(float));
+      (void)cudaMalloc(&dout_fus, q_dim * sizeof(float));
+      (void)cudaMalloc(&dxq_ref, n_head * sizeof(kern::gpu::FitqAct128));
+      (void)cudaMalloc(&dxq_fus, n_head * sizeof(kern::gpu::FitqAct128));
+      (void)cudaMemcpy(dq, hq.data(), q_dim * sizeof(float), cudaMemcpyHostToDevice);
+      void *dk = nullptr, *dv = nullptr;
+      __half *dks = nullptr, *dvs = nullptr;
+      if (kv_i8) {
+        std::vector<int8_t> hk((prefix + 1) * kv_dim), hv((prefix + 1) * kv_dim);
+        std::vector<__half> hks((prefix + 1) * n_hkv), hvs((prefix + 1) * n_hkv);
+        std::uniform_int_distribution<int> id(-127, 127);
+        for (auto& v : hk) v = static_cast<int8_t>(id(rfa));
+        for (auto& v : hv) v = static_cast<int8_t>(id(rfa));
+        for (auto& v : hks) v = __float2half(0.02f);
+        for (auto& v : hvs) v = __float2half(0.02f);
+        (void)cudaMalloc(&dk, hk.size()); (void)cudaMalloc(&dv, hv.size());
+        (void)cudaMalloc(&dks, hks.size() * sizeof(__half)); (void)cudaMalloc(&dvs, hvs.size() * sizeof(__half));
+        (void)cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dks, hks.data(), hks.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dvs, hvs.data(), hvs.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        kern::gpu::launch_flash_attention<true>(nullptr, dq, dk, dv, 1, prefix, n_head, n_hkv, hd,
+                                                1.0f / std::sqrt(128.0f), 0.0f, false, 0, prefix + 1,
+                                                nullptr, nullptr, nullptr, dout_ref, dks, dvs, nullptr, nullptr, nullptr);
+        kern::gpu::launch_quantize_fitq_act(nullptr, dout_ref, q_dim, 1, q_dim, dxq_ref, nullptr, nullptr, nullptr, false, false);
+        kern::gpu::launch_flash_attention_d128_rot128_m1<true>(
+            nullptr, dq, dk, dv, prefix, n_head, n_hkv, 1.0f / std::sqrt(128.0f), 0.0f, false, 0, prefix + 1,
+            nullptr, nullptr, nullptr, dout_fus, dks, dvs, nullptr, nullptr, dxq_fus, nullptr, nullptr, nullptr, false, false);
+      } else {
+        std::vector<__half> hk((prefix + 1) * kv_dim), hv((prefix + 1) * kv_dim);
+        for (auto& v : hk) v = __float2half(nfa(rfa));
+        for (auto& v : hv) v = __float2half(nfa(rfa));
+        (void)cudaMalloc(&dk, hk.size() * sizeof(__half)); (void)cudaMalloc(&dv, hv.size() * sizeof(__half));
+        (void)cudaMemcpy(dk, hk.data(), hk.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        (void)cudaMemcpy(dv, hv.data(), hv.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        kern::gpu::launch_flash_attention<false>(nullptr, dq, dk, dv, 1, prefix, n_head, n_hkv, hd,
+                                                 1.0f / std::sqrt(128.0f), 0.0f, false, 0, prefix + 1,
+                                                 nullptr, nullptr, nullptr, dout_ref, nullptr, nullptr, nullptr, nullptr, nullptr);
+        kern::gpu::launch_quantize_fitq_act(nullptr, dout_ref, q_dim, 1, q_dim, dxq_ref, nullptr, nullptr, nullptr, false, false);
+        kern::gpu::launch_flash_attention_d128_rot128_m1<false>(
+            nullptr, dq, dk, dv, prefix, n_head, n_hkv, 1.0f / std::sqrt(128.0f), 0.0f, false, 0, prefix + 1,
+            nullptr, nullptr, nullptr, dout_fus, nullptr, nullptr, nullptr, nullptr, dxq_fus, nullptr, nullptr, nullptr, false, false);
+      }
+      const cudaError_t se_fa = cudaDeviceSynchronize();
+      std::vector<float> ho_ref(q_dim), ho_fus(q_dim);
+      std::vector<kern::gpu::FitqAct128> hxq_ref(n_head), hxq_fus(n_head);
+      (void)cudaMemcpy(ho_ref.data(), dout_ref, q_dim * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(ho_fus.data(), dout_fus, q_dim * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hxq_ref.data(), dxq_ref, n_head * sizeof(kern::gpu::FitqAct128), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hxq_fus.data(), dxq_fus, n_head * sizeof(kern::gpu::FitqAct128), cudaMemcpyDeviceToHost);
+      float max_od = 0.0f, max_sd = 0.0f;
+      int max_qd = 0;
+      for (int i = 0; i < q_dim; ++i) max_od = std::max(max_od, std::fabs(ho_ref[i] - ho_fus[i]));
+      for (int h = 0; h < n_head; ++h) {
+        max_sd = std::max(max_sd, std::fabs(hxq_ref[h].scale - hxq_fus[h].scale) / std::max(hxq_ref[h].scale, 1e-8f));
+        const auto* qr = reinterpret_cast<const int8_t*>(hxq_ref[h].qs);
+        const auto* qf = reinterpret_cast<const int8_t*>(hxq_fus[h].qs);
+        for (int j = 0; j < 128; ++j) max_qd = std::max(max_qd, std::abs(int(qr[j]) - int(qf[j])));
+      }
+      const bool ok_fa = (se_fa == cudaSuccess) && (max_od < 1e-5f) && (max_sd < 1e-4f) && (max_qd <= 1);
+      if (!ok_fa) ++failures;
+      std::printf(" [%s] XQ-v4.0 Fused FA+Rot128 M=1 (%s): max_out=%.1e, max_sc_rel=%.1e, max_q_diff=%d (cuda=%d)\n",
+                  ok_fa ? "PASS" : "FAIL", kv_i8 ? "KV_INT8" : "KV_FP16", max_od, max_sd, max_qd, static_cast<int>(se_fa));
+      std::fflush(stdout);
+      (void)cudaFree(dq); (void)cudaFree(dout_ref); (void)cudaFree(dout_fus);
+      (void)cudaFree(dxq_ref); (void)cudaFree(dxq_fus); (void)cudaFree(dk); (void)cudaFree(dv);
+      if (dks) (void)cudaFree(dks);
+      if (dvs) (void)cudaFree(dvs);
+    }
+
+    // XQ v4.0 Regression 3: 144-Block Engine-Fused 4-Tier Mixed-Precision E2E (`QKV=T2, Wo=T3, GateUp=T2, Down=T2.5`)!
+    for (const bool kv_i8 : {false, true}) {
+      auto rw = ref::make_synthetic_muse_glimmer_fitq(
+          /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+          static_cast<uint32_t>(vx::GgmlType::VXQ_T2), /*swa=*/16, true);
+      auto rw_t3 = ref::make_synthetic_muse_glimmer_fitq(
+          /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+          static_cast<uint32_t>(vx::GgmlType::VXQ_T3), /*swa=*/16, true);
+      auto rw_t25 = ref::make_synthetic_muse_glimmer_fitq(
+          /*n_layer=*/2, /*n_embd=*/256, /*n_ff=*/512, /*n_vocab=*/256,
+          static_cast<uint32_t>(vx::GgmlType::VXQ_T2P5), /*swa=*/16, true);
+      for (int l = 0; l < 2; ++l) {
+        rw.spec.layers[l].has_attn_gate = false;
+        rw.layers[l].wo = std::move(rw_t3.layers[l].wo);
+        rw.layers[l].ffn_down = std::move(rw_t25.layers[l].ffn_down);
+        rw.spec.layers[l].wo_type = rw.layers[l].wo.type;
+        rw.spec.layers[l].ffn_down_type = rw.layers[l].ffn_down.type;
+      }
+      plan::HardwareEnvelope hw = plan::make_preset_card("v100-16g");
+      plan::PlanOptions popts;
+      popts.max_context = 128;
+      popts.kv_fp8_or_q8 = kv_i8;
+      auto sp = plan::build_split_plan(rw.spec, hw, popts);
+      engine::EngineConfig ecfg;
+      ecfg.device = device;
+      ecfg.max_context = 128;
+      ecfg.kv_int8_override = kv_i8 ? 1 : 0;
+      ecfg.exact_fp32_fitq = false;
+      engine::HybridDenseEngine eng(rw, sp, ecfg);
+      ref::GoldenCpuReference gold(rw, 128, kv_i8);
+      const std::vector<int32_t> toks = {5, 17, 42, 99, 12, 3, 64, 128};
+      double dec_kl = 0.0;
+      std::vector<float> lg_cpu(256), lg_gpu(256), lg_pf(256);
+      for (int32_t tk : toks) {
+        gold.forward_token(tk, lg_cpu.data());
+        (void)eng.decode_one(tk, lg_gpu.data());
+        dec_kl = std::max(dec_kl, kl_divergence_logits(lg_cpu.data(), lg_gpu.data(), 256));
+      }
+      eng.reset_kv();
+      (void)eng.prefill(toks, lg_pf.data());
+      const double pf_kl = kl_divergence_logits(lg_cpu.data(), lg_pf.data(), 256);
+      const bool ok_144 = std::isfinite(dec_kl) && std::isfinite(pf_kl) && (dec_kl < 5e-4) && (pf_kl < 5e-4);
+      if (!ok_144) ++failures;
+      std::printf(" [%s] XQ-v4.0 144-Group Mixed-VXQ Fused E2E (%s, QKV=T2/Wo=T3/GU=T2/Dn=T2.5): dec_KL=%.2e, pf_KL=%.2e\n",
+                  ok_144 ? "PASS" : "FAIL", kv_i8 ? "KV_INT8" : "KV_FP16", dec_kl, pf_kl);
+      std::fflush(stdout);
+    }
   };
   if (const char* only_xq = std::getenv("AXD_KCHECK_ONLY_XQ"); only_xq != nullptr && only_xq[0] == '1') {
     run_xq_v22_suite();

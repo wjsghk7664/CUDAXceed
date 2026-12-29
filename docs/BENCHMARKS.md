@@ -299,5 +299,33 @@ Reproducible via the Universal Dense CLI (note: Dense `qwen3` models use `vx den
 | **`B9` Mixed-`TXQ` `2.125` (5 tiers) + `VXQ_T4F` LMH** | `2.639 GiB` | **`145.49`** | **`799.63 / 850.68`** | `3,607.5 / 2,563.2` (`4K / 16K`) |
 | **`B7` Mixed-`TXQ` `2.0` (6 tiers) + `VXQ_T4F` LMH** | `2.544 GiB` | **`141.54`** | **`791.11 / 841.90`** | `3,510.5` (`4K`) |
 
+### 5.8 XQ v4.0 (`XQ-Forge v4.0` + Zero-Barrier 4-Warp `dp4a`, 1-Launch `FlashAttn+Rot128`, & 144-Block Decoupled Mixed-`VXQ`)
+
+All `XQ v4.0` checkpoints are **100% wire-compatible with XQ v2.2 / v3.0** (`VXQ v2.1` `80..92`, `ATXQ v2` `96..108`, `TXQ v1` `112..117`). Runtime upgrades include zero-barrier 4-warp `k_vxq2_dp4a_m1_4warp_sm70` (`REG:40, LOCAL:0`, `N > 8192`) and `k_atxq_dp4a_m1_4warp` (`dp4a.u32.s32` + `-kCtrF*sum_a`, unlocked for all `cc_maj >= 7`), 1-launch 32-warp fused `k_flash_tree_attention_d128_rot128_m1<KV_INT8, 32>` (`REG:43/45, LOCAL:0`), and 144-block decoupled `wo`/`ffn_down` mixed-precision fusion on VRAM-resident layers (`0` extra launches). Verified `24/24` `axd_kcheck` PASS (`0` failures) on both Tesla V100 (`sm_70`) and GeForce RTX 3060 (`sm_86`, MSVC 19.44 `/W4 /WX` + CUDA 12.9).
+
+#### 5.8.1 `Qwen3-8B` 0%-Overlap 4-Split OOD Quality (`XQ-Forge v4.0`, `240` Steps Proximal Forward-KL, `Q8_0` LMH Body Comparison)
+
+| Configuration (`Qwen3-8B`) | Eff. `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL (vs. v2.2 / v3)** | **OOD-AVG EAR** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`V4_A2` `VXQ_T2.0` v4.0** (uniform, `+0 B`) | `2.125` | **`11.359 / 0.2662`** | **`3.727 / 0.2696 / 0.8653`** | **`8.966 / 0.2011 / 0.8652`** | **`6.347 / 0.0859 / 0.9121`** | **`0.1855`** (`-60.7%` / `-3.2%`) | **`0.8809`** |
+| **`V4_B2` 144-Block Fused Mixed-`VXQ` v4.0** (`min=T2.0`) | **`2.250`** | **`11.219 / 0.2456`** | **`3.663 / 0.2519 / 0.8701`** | **`8.865 / 0.1848 / 0.8724`** | **`6.311 / 0.0770 / 0.9178`** | **`0.1712`** (`-63.7%` / `-1.4%`) | **`0.8868`** |
+| **`V4_C2` Mixed-`TXQ` `2.125` v4.0** (`min_ks=4`, `+0 B`) | **`2.125`** | **`11.043 / 0.2251`** | **`3.606 / 0.2338 / 0.8777`** | **`8.817 / 0.1727 / 0.8775`** | **`6.286 / 0.0699 / 0.9211`** | **`0.1588`** (`-66.1%` / `-1.6%`) | **`0.8921`** |
+
+#### 5.8.2 Live Real-Silicon Runtime Speed (`Tesla V100-SXM2-16GB` & `RTX 3060 12GB`, 100% Full-VRAM, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3)
+
+**Volta `sm_70` (`Tesla V100-SXM2-16GB`, `Qwen3-8B`, `sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, `--prefill-only`)**:
+
+| Configuration (`Qwen3-8B`) | GGUF Size | `M=1` Decode EN / KO (`tok/s`) | `C=16` Serve (`agg / pure_dec`, `TTFT`) | `4K / 16K / 32K` Pure Prefill (`tok/s`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`V4_A2` `VXQ_T2.0` v4.0 + `VXQ_T4F` LMH** | `2.640 GiB` | **`232.83 / 231.24`** (`+15.2%` vs. v3) | **`1,002.01 / 1,180.77`** (`20.2 ms`) | **`3,760.5 / 2,642.2 / 1,896.7`** |
+| **`V4_A2` `VXQ_T2.0` v4.0 + `Q8_0` LMH** | `2.957 GiB` | **`214.45 / 212.36`** | **`857.81 / 983.56`** (`20.1 ms`) | — |
+| **`V4_B2` 144-Block Fused Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | **`2.741 GiB`** | **`222.61 / 221.23`** (`+13.3%` vs. v3) | **`977.51 / 1,149.39`** (`20.4 ms`) | **`3,711.7 / 2,583.9 / 1,881.6`** |
+| **`V4_B2` 144-Block Fused Mixed-`VXQ` `2.25` + `Q8_0` LMH** | `3.058 GiB` | **`204.41 / 203.22`** (`+11.7%` vs. v3) | **`843.67 / 967.31`** (`20.4 ms`) | — |
+| **`V4_C2` Mixed-`TXQ` `2.125` + `VXQ_T4F` LMH** | `2.639 GiB` | **`155.10 / 154.71`** (`+6.6%` vs. v3) | **`796.47 / 900.58`** (`19.7 ms`) | **`3,628.0 / 2,581.7 / 1,862.1`** |
+| **`V4_C2` Mixed-`TXQ` `2.125` + `Q8_0` LMH** | `2.956 GiB` | **`147.77 / 146.89`** | **`703.41 / 783.17`** (`19.8 ms`) | — |
+
+**Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, Windows 11 WDDM, MSVC 19.44 `/W4 /WX` + CUDA 12.9, `gemma4-12b`)**:
+- `VXQ_T2`: `65.92 → 69.46 tok/s` (`+5.4%`) · `ATXQ_T2`: `67.47 → 67.97 tok/s` (`+0.7%`).
+
 > [!NOTE]
-> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 real-silicon verification logs).
+> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 / v3.0 / v4.0 real-silicon verification logs).
