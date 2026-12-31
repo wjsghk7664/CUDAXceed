@@ -58,6 +58,7 @@ struct LayerIn {
   uint64_t tree_scratch = 0;   // extra S2 scratch for this layer; supplied by its actual allocation plan
   uint64_t dense_sharded = 0;  // portion of `dense` sharded across TP ranks (GDN, QSA, HC, shared expert)
   uint64_t hc_q8_save = 0;     // exact bytes saved if BF16 HC down/up tensors re-quantize to Q8_0 (0 if already quantized)
+  double compute_cost = 0.0;   // optional extra per-layer relative compute cost (ms at speed=1.0)
 };
 
 struct SpecStageBytes { uint64_t tree = 0, mtp = 0; };
@@ -140,6 +141,7 @@ struct PlanIn {
   uint64_t dflash2_dev2_phys_vram = 0;    // effective VRAM of explicit dflash2_device2
   int dflash2_dev2_cc_major = 0;          // compute capability major of explicit dflash2_device2 when not in cards
   int dflash2_device2 = -1;               // explicit VX_DFLASH2_DEVICE2 index when active, else -1
+  uint64_t embed_bytes = 0;               // optional stage-0 token embedding / input projection overhead
 };
 
 struct StagePlan {

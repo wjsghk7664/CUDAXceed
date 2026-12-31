@@ -801,6 +801,93 @@ int main(int argc, char** argv) {
                   chosen.stages[0].layer_begin, chosen.stages[0].layer_end,
                   chosen.stages[1].layer_begin, chosen.stages[1].layer_end, chosen.token_ms);
 
+      // PASS 13B: Exact O(G*L^2) minimax DP with boundary overhead & KV-headroom balancing
+      {
+        auto metrics_of = [&](const vx::multi::PlanIn& pin, const std::vector<vx::multi::StagePlan>& stgs,
+                              bool chk, double& out_imb, uint64_t& out_hr) {
+          double max_ms = 0.0, sum_ms = 0.0;
+          out_hr = std::numeric_limits<uint64_t>::max();
+          for (size_t k = 0; k < stgs.size(); ++k) {
+            const auto& st = stgs[k];
+            if (chk) check(st.layer_begin < st.layer_end && (k == 0 || st.layer_begin == stgs[k - 1].layer_end) &&
+                           st.expert_vram == st.expert_total, "minimax split must be contiguous and 100% resident");
+            const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_vram;
+            const uint64_t vram = pin.cards[static_cast<size_t>(st.card)].vram;
+            if (chk) check(used <= vram, "stage must obey per-GPU VRAM cap");
+            max_ms = std::max(max_ms, st.dense_ms + st.miss_ms);
+            sum_ms += st.dense_ms + st.miss_ms;
+            out_hr = std::min(out_hr, vram > used ? vram - used : uint64_t{0});
+          }
+          out_imb = max_ms / (sum_ms / static_cast<double>(stgs.size()));
+        };
+        auto eval_uniform = [&](const vx::multi::PlanIn& pin, double& out_imb, uint64_t& out_hr) {
+          const int G = static_cast<int>(pin.cards.size()), L = static_cast<int>(pin.layers.size());
+          std::vector<vx::multi::StagePlan> stgs;
+          for (int g = 0; g < G; ++g) {
+            vx::multi::PlanIn one = pin;
+            one.cards = {pin.cards[static_cast<size_t>(g)]};
+            one.layers.assign(pin.layers.begin() + (g * L) / G, pin.layers.begin() + ((g + 1) * L) / G);
+            if (g > 0) one.embed_bytes = 0;
+            if (g + 1 < G) { one.head_bytes = 0; one.mtp_last_bytes = 0; }
+            if (std::abs(one.cards[0].speed - 1.0) < 1e-9 && one.cards[0].vram_bw_gbs > 0.0)
+              one.cards[0].speed = one.cards[0].vram_bw_gbs / 825.0;
+            const auto p1 = vx::multi::plan_split(one, {0});
+            check(p1.fits && p1.stages.size() == 1, "uniform slice must fit");
+            stgs.push_back(p1.stages[0]);
+            stgs.back().card = g;
+          }
+          metrics_of(pin, stgs, false, out_imb, out_hr);
+        };
+
+        vx::multi::PlanIn unif{};
+        unif.per_card_fixed = 1'500'000'000ull;
+        unif.hit = {{0.0, 0.0}, {1.0, 1.0}};
+        for (int i = 0; i < 4; ++i) unif.cards.push_back({i, "U24", 24'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 80, 825.0, false, "", 0.0});
+        for (int l = 0; l < 24; ++l) unif.layers.push_back({200'000'000ull, 400'000'000ull, 2'000'000ull, false, 0});
+        const auto po_unif = vx::multi::plan_split(unif, {0, 1, 2, 3});
+        double imb_u = 0.0, imb_dp = 0.0, imb_base = 0.0, imb_het = 0.0, imb_het_base = 0.0;
+        uint64_t hr_u = 0, hr_dp = 0, hr_base = 0, hr_het = 0, hr_het_base = 0;
+        check(po_unif.fits && po_unif.stages.size() == 4 && po_unif.stages[0].layer_begin == 0 && po_unif.stages[3].layer_end == 24,
+              "uniform homogeneous input must cover [0, 24)");
+        metrics_of(unif, po_unif.stages, true, imb_u, hr_u);
+        for (int g = 0; g < 4; ++g)
+          check(po_unif.stages[static_cast<size_t>(g)].layer_begin == g * 6 && po_unif.stages[static_cast<size_t>(g)].layer_end == (g + 1) * 6,
+                "uniform homogeneous input must preserve exact symmetric splits");
+
+        vx::multi::PlanIn hyb{};
+        hyb.per_card_fixed = 1'500'000'000ull; hyb.embed_bytes = 1'400'000'000ull;
+        hyb.head_bytes = 2'800'000'000ull; hyb.mtp_last_bytes = 2'400'000'000ull;
+        hyb.kv_per_qsa_layer = 120'000'000ull; hyb.state_per_gdn_layer = 20'000'000ull;
+        hyb.n_used = 8; hyb.hit = {{0.0, 0.0}, {1.0, 1.0}};
+        for (int i = 0; i < 3; ++i) hyb.cards.push_back({i, "H24", 24'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 80, 825.0, false, "", 0.0});
+        for (int l = 0; l < 24; ++l)
+          hyb.layers.push_back(l < 6 ? vx::multi::LayerIn{700'000'000ull, 0ull, 0ull, false, 0}
+                                     : vx::multi::LayerIn{120'000'000ull, 300'000'000ull, 2'000'000ull, (l % 4 == 3), 0});
+        const auto po_hyb = vx::multi::plan_split(hyb, {0, 1, 2});
+        check(po_hyb.fits && po_hyb.stages.size() == 3 && po_hyb.stages[0].layer_begin == 0 && po_hyb.stages[2].layer_end == 24,
+              "homogeneous hybrid split must cover [0, 24)");
+        metrics_of(hyb, po_hyb.stages, true, imb_dp, hr_dp);
+        eval_uniform(hyb, imb_base, hr_base);
+        check(imb_dp < imb_base - 0.15 && hr_dp > hr_base + 500'000'000ull,
+              "homogeneous hybrid Dense+MoE+Embed/LM-Head must reduce imbalance and raise worst-stage KV headroom");
+
+        vx::multi::PlanIn het = hyb;
+        het.embed_bytes = 1'000'000'000ull; het.head_bytes = 1'600'000'000ull; het.mtp_last_bytes = 1'200'000'000ull;
+        het.cards = {{0, "S0-16G", 16'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 75, 420.0, false, "", 0.0},
+                     {1, "S1-32G", 32'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 90, 1650.0, false, "", 0.0},
+                     {2, "S2-24G", 24'000'000'000ull, 12.0, 1.0, 0, -1, 0.0, 86, 825.0, false, "", 0.0}};
+        const auto po_het = vx::multi::plan_split(het, {0, 1, 2});
+        check(po_het.fits && po_het.stages.size() == 3 && po_het.stages[0].layer_begin == 0 && po_het.stages[2].layer_end == 24,
+              "heterogeneous hybrid split must cover [0, 24)");
+        metrics_of(het, po_het.stages, true, imb_het, hr_het);
+        eval_uniform(het, imb_het_base, hr_het_base);
+        check((po_het.stages[1].layer_end - po_het.stages[1].layer_begin) > (po_het.stages[0].layer_end - po_het.stages[0].layer_begin) &&
+                  imb_het < imb_het_base - 0.30 && hr_het > hr_het_base + 1'000'000'000ull,
+              "heterogeneous hybrid profile must balance faster GPU and improve imbalance & KV headroom");
+        std::printf("PASS 13B Minimax DP (hom imb %.3f->%.3f hr %.2f->%.2f GB; het imb %.3f->%.3f hr %.2f->%.2f GB)\n",
+                    imb_base, imb_dp, hr_base / 1e9, hr_dp / 1e9, imb_het_base, imb_het, hr_het_base / 1e9, hr_het / 1e9);
+      }
+
       // PASS 14: Product configuration checks (feature --disable, graph-staging-reserve byte-to-GB margin,
       // wddm_proc_cap_bytes monotonic continuity, auto PLE page-cache when RAM fits)
       {

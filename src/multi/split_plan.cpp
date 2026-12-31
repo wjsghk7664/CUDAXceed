@@ -245,26 +245,106 @@ uint64_t resolve_dflash2_plan_bytes(const PlanIn& in, int target_dev, bool for_e
   return spec::dflash2::estimate_engine_vram_bytes(shape, vp);
 }
 
+struct LayerPrefix {
+  std::vector<uint64_t> dense, experts, state, tree;
+  std::vector<double> active_moe, compute_cost;
+  uint64_t total_experts = 0, min_vram = std::numeric_limits<uint64_t>::max(), max_vram = 0;
+  double min_link = std::numeric_limits<double>::infinity(), max_link = 0.0, max_speed = 0.0;
+  bool bw_fallback = false;
+};
+
+template <typename Fn>
+void for_each_pool_card(const PlanIn& in, const std::vector<int>* order, Fn&& fn) {
+  if (order && !order->empty()) {
+    for (int ci : *order) fn(in.cards[static_cast<size_t>(ci)]);
+  } else {
+    for (const auto& oc : in.cards) fn(oc);
+  }
+}
+
+bool compute_bw_fallback(const PlanIn& in, const std::vector<int>* order) {
+  bool all_u = true;
+  double min_bw = std::numeric_limits<double>::infinity(), max_bw = 0.0;
+  for_each_pool_card(in, order, [&](const CardIn& oc) {
+    if (std::abs(oc.speed - 1.0) > 1e-9) all_u = false;
+    if (oc.vram_bw_gbs > 0.0) { min_bw = std::min(min_bw, oc.vram_bw_gbs); max_bw = std::max(max_bw, oc.vram_bw_gbs); }
+  });
+  return all_u && std::isfinite(min_bw) && min_bw > 0.0 && min_bw < 0.99 * max_bw;
+}
+
+double card_perf_weight(const CardIn& cd, bool bw_fb) {
+  return bw_fb ? std::max(0.1, cd.vram_bw_gbs / 825.0) : std::max(0.1, cd.speed);
+}
+
+LayerPrefix build_layer_prefix(const PlanIn& in, const std::vector<int>* order) {
+  const size_t nl = in.layers.size();
+  LayerPrefix lp;
+  lp.dense.assign(nl + 1, 0);
+  lp.experts.assign(nl + 1, 0);
+  lp.state.assign(nl + 1, 0);
+  lp.tree.assign(nl + 1, 0);
+  lp.active_moe.assign(nl + 1, 0.0);
+  lp.compute_cost.assign(nl + 1, 0.0);
+  for (size_t l = 0; l < nl; ++l) {
+    const LayerIn& L = in.layers[l];
+    lp.dense[l + 1] = lp.dense[l] + L.dense;
+    lp.experts[l + 1] = lp.experts[l] + L.experts;
+    lp.state[l + 1] = lp.state[l] + (L.qsa ? in.kv_per_qsa_layer + in.indexer_ring_per_qsa_layer : in.state_per_gdn_layer);
+    lp.tree[l + 1] = lp.tree[l] + L.tree_scratch;
+    lp.active_moe[l + 1] = lp.active_moe[l] + static_cast<double>(in.n_used) * static_cast<double>(L.blob);
+    lp.compute_cost[l + 1] = lp.compute_cost[l] + L.compute_cost;
+  }
+  lp.total_experts = lp.experts[nl];
+  lp.bw_fallback = compute_bw_fallback(in, order);
+  for_each_pool_card(in, order, [&](const CardIn& oc) {
+    if (oc.link_gbs > 0.0) { lp.min_link = std::min(lp.min_link, oc.link_gbs); lp.max_link = std::max(lp.max_link, oc.link_gbs); }
+    if (oc.vram > 0) { lp.min_vram = std::min(lp.min_vram, oc.vram); lp.max_vram = std::max(lp.max_vram, oc.vram); }
+    lp.max_speed = std::max(lp.max_speed, card_perf_weight(oc, lp.bw_fallback));
+  });
+  return lp;
+}
+
 // One stage: card c over layers [a, b). Infinite time when its dense part and state do not fit the card.
 StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* ms, std::string* why,
                      bool require_full_residency = false, double* dp_penalty_ms = nullptr,
-                     bool penult = false, int n_stages = 0, const std::vector<int>* order = nullptr) {
+                     bool penult = false, int n_stages = 0, const std::vector<int>* order = nullptr,
+                     const LayerPrefix* lp = nullptr) {
   if (dp_penalty_ms) *dp_penalty_ms = 0.0;
   const CardIn& cd = in.cards[static_cast<size_t>(c)];
   StagePlan s;
   s.card = c, s.layer_begin = a, s.layer_end = b;
-  uint64_t dense = last ? in.head_bytes : 0, experts = 0, state = 0;
+  const bool bw_fb = lp ? lp->bw_fallback : compute_bw_fallback(in, order);
+  const double eff_speed = card_perf_weight(cd, bw_fb);
+  uint64_t dense = (a == 0 ? in.embed_bytes : 0) + (last ? in.head_bytes : 0), experts = 0, state = 0;
   uint64_t tree = in.tree_stage_bytes + (a == 0 ? in.tree_first_bytes : 0) + (last ? in.tree_last_bytes : 0);
   uint64_t mtp = last ? in.mtp_last_bytes : 0;
-  double dense_ms = 0, miss_bytes = 0, hit_bytes = 0;
-  const double eff_speed = std::max(0.1, cd.speed);
-  for (int l = a; l < b; ++l) {
-    const LayerIn& L = in.layers[static_cast<size_t>(l)];
-    dense += L.dense;
-    experts += L.experts;
-    state += L.qsa ? in.kv_per_qsa_layer + in.indexer_ring_per_qsa_layer : in.state_per_gdn_layer;
-    tree += L.tree_scratch;
-    dense_ms += (static_cast<double>(L.dense) / (in.dense_gbs * eff_speed * 1e6) + in.layer_us * 1e-3);
+  double dense_ms = 0, miss_bytes = 0, hit_bytes = 0, active_moe_sum = 0.0, cc_sum = 0.0;
+  if (a == 0 && in.embed_bytes > 0) {
+    dense_ms += static_cast<double>(in.embed_bytes) / (in.dense_gbs * eff_speed * 1e6) + in.layer_us * 1e-3;
+  }
+  if (lp) {
+    const size_t sa = static_cast<size_t>(a), sb = static_cast<size_t>(b);
+    const uint64_t dense_layers = lp->dense[sb] - lp->dense[sa];
+    dense += dense_layers;
+    experts = lp->experts[sb] - lp->experts[sa];
+    state = lp->state[sb] - lp->state[sa];
+    tree += lp->tree[sb] - lp->tree[sa];
+    active_moe_sum = lp->active_moe[sb] - lp->active_moe[sa];
+    cc_sum = lp->compute_cost[sb] - lp->compute_cost[sa];
+    dense_ms += static_cast<double>(dense_layers) / (in.dense_gbs * eff_speed * 1e6) +
+                static_cast<double>(b - a) * (in.layer_us * 1e-3) +
+                (cc_sum > 0.0 ? cc_sum / eff_speed : 0.0);
+  } else {
+    for (int l = a; l < b; ++l) {
+      const LayerIn& L = in.layers[static_cast<size_t>(l)];
+      dense += L.dense;
+      experts += L.experts;
+      state += L.qsa ? in.kv_per_qsa_layer + in.indexer_ring_per_qsa_layer : in.state_per_gdn_layer;
+      tree += L.tree_scratch;
+      active_moe_sum += static_cast<double>(in.n_used) * static_cast<double>(L.blob);
+      dense_ms += (static_cast<double>(L.dense) / (in.dense_gbs * eff_speed * 1e6) + in.layer_us * 1e-3) +
+                  (L.compute_cost > 0.0 ? L.compute_cost / eff_speed : 0.0);
+    }
   }
   if (!in.spec_stage_bytes.empty()) {
     const auto it = in.spec_stage_bytes.find({cd.device, a, b});
@@ -273,7 +353,8 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
     mtp = it->second.mtp;
   }
   if (last) {
-    dense_ms += static_cast<double>(in.head_bytes) / (in.dense_gbs * eff_speed * 1e6) + 2 * in.layer_us * 1e-3;
+    dense_ms += static_cast<double>(in.head_bytes) / (in.dense_gbs * eff_speed * 1e6);
+    if (!require_full_residency || in.head_bytes > 0 || mtp > 0) dense_ms += 2 * in.layer_us * 1e-3;
     if (mtp > 0) dense_ms += static_cast<double>(mtp) * 0.15 / (in.dense_gbs * eff_speed * 1e6);
   }
   if (in.prefer_tp_for_dflash2 && a == 0 && last) {
@@ -309,11 +390,8 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
   }
   s.resident = experts ? std::min(1.0, expert_left / static_cast<double>(experts)) : 1.0;
   s.hit = s.expert_vram >= s.expert_total ? 1.0 : interp(in.hit, s.resident);
-  for (int l = a; l < b; ++l) {
-    const double active_b = static_cast<double>(in.n_used) * static_cast<double>(in.layers[static_cast<size_t>(l)].blob);
-    hit_bytes += s.hit * active_b;
-    miss_bytes += (1.0 - s.hit) * active_b;
-  }
+  hit_bytes = s.hit * active_moe_sum;
+  miss_bytes = (1.0 - s.hit) * active_moe_sum;
   // Resident MoE execution time in local VRAM (scales with card compute/VRAM speed)
   const double resident_moe_ms = hit_bytes / (in.dense_gbs * eff_speed * 1e6);
   s.dense_ms = dense_ms + resident_moe_ms;
@@ -324,21 +402,18 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
   const int eff_k = n_stages > 0 ? n_stages : (order ? static_cast<int>(order->size()) : static_cast<int>(in.cards.size()));
   uint64_t min_vram = cd.vram, max_vram = cd.vram;
   double max_speed = eff_speed;
-  auto accum_card = [&](const CardIn& oc) {
-    if (oc.link_gbs > 0.0) {
-      min_link = std::min(min_link, oc.link_gbs);
-      max_link = std::max(max_link, oc.link_gbs);
-    }
-    if (oc.vram > 0) {
-      min_vram = std::min(min_vram, oc.vram);
-      max_vram = std::max(max_vram, oc.vram);
-    }
-    max_speed = std::max(max_speed, oc.speed);
-  };
-  if (order && !order->empty()) {
-    for (int ci : *order) accum_card(in.cards[static_cast<size_t>(ci)]);
+  if (lp) {
+    if (std::isfinite(lp->min_link)) min_link = std::min(min_link, lp->min_link);
+    max_link = std::max(max_link, lp->max_link);
+    if (lp->min_vram < std::numeric_limits<uint64_t>::max()) min_vram = std::min(min_vram, lp->min_vram);
+    max_vram = std::max(max_vram, lp->max_vram);
+    max_speed = std::max(max_speed, lp->max_speed);
   } else {
-    for (const auto& oc : in.cards) accum_card(oc);
+    for_each_pool_card(in, order, [&](const CardIn& oc) {
+      if (oc.link_gbs > 0.0) { min_link = std::min(min_link, oc.link_gbs); max_link = std::max(max_link, oc.link_gbs); }
+      if (oc.vram > 0) { min_vram = std::min(min_vram, oc.vram); max_vram = std::max(max_vram, oc.vram); }
+      max_speed = std::max(max_speed, card_perf_weight(oc, bw_fb));
+    });
   }
   const bool has_het_links = (min_link > 0.0 && min_link < 0.85 * max_link);
   const bool link_disadvantaged = (solo_link_gbs < 0.85 * max_link);
@@ -371,7 +446,11 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
   }
   const double nl_d = std::max(1.0, static_cast<double>(in.layers.size()));
   double total_exp_all = 0.0;
-  for (const auto& L : in.layers) total_exp_all += static_cast<double>(L.experts);
+  if (lp) {
+    total_exp_all = static_cast<double>(lp->total_experts);
+  } else {
+    for (const auto& L : in.layers) total_exp_all += static_cast<double>(L.experts);
+  }
   const bool asym_cap_tight = require_full_residency && min_vram > 0 && (max_vram > 5 * (min_vram / 4)) &&
                               (total_exp_all > 0.60 * static_cast<double>(eff_k) * static_cast<double>(min_vram));
   const bool spec_full = require_full_residency && (!in.spec_stage_bytes.empty() || in.mtp_last_bytes > 0);
@@ -762,18 +841,41 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   }
   const int K = static_cast<int>(order.size());
   const double inf = std::numeric_limits<double>::infinity();
+  const LayerPrefix lp = build_layer_prefix(in, &order);
+  const bool minimax_dp = require_full_residency;
   const bool use_l1_blend = (in.requests <= 1 && in.layers.size() >= 16 && !in.spec_stage_bytes.empty() && K >= 2);
   const bool dp_l1_blend = use_l1_blend && !require_full_residency;
   struct PrefixCand {
     double cost = 0.0;
     double sum_stage_ms = 0.0;
     double max_stage_ms = 0.0;
+    double sum_sq_ms = 0.0;
+    uint64_t min_kv_headroom = std::numeric_limits<uint64_t>::max();
     double sum_hop_ms = 0.0;
     double sum_pen_ms = 0.0;
+    int starved_stages = 0;
     std::vector<int> cuts;
     std::map<int, std::pair<double, double>> grp_state;  // grp -> (sum_bw, sum_miss_ms)
   };
-  auto dominates = [dp_l1_blend](const PrefixCand& a, const PrefixCand& b) {
+  auto minimax_key = [](const PrefixCand& c) {
+    return std::make_tuple(c.starved_stages, llround_clamped(c.max_stage_ms * 1e9),
+                           -static_cast<int64_t>(std::min<uint64_t>(c.min_kv_headroom, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))),
+                           llround_clamped(c.sum_sq_ms * 1e7),
+                           llround_clamped((c.sum_hop_ms + c.sum_stage_ms) * 1e9));
+  };
+  auto better_cand = [minimax_dp, &minimax_key](const PrefixCand& a, const PrefixCand& b) {
+    if (!minimax_dp) return a.cost < b.cost;
+    return minimax_key(a) < minimax_key(b);
+  };
+  auto dominates = [minimax_dp, dp_l1_blend](const PrefixCand& a, const PrefixCand& b) {
+    if (minimax_dp) {
+      if (a.starved_stages > b.starved_stages) return false;
+      if (llround_clamped(a.max_stage_ms * 1e9) > llround_clamped(b.max_stage_ms * 1e9)) return false;
+      if (a.min_kv_headroom < b.min_kv_headroom) return false;
+      if (llround_clamped(a.sum_sq_ms * 1e7) > llround_clamped(b.sum_sq_ms * 1e7)) return false;
+      return llround_clamped((a.sum_hop_ms + a.sum_stage_ms) * 1e9) <=
+             llround_clamped((b.sum_hop_ms + b.sum_stage_ms) * 1e9);
+    }
     if (a.cost > b.cost + 1e-12) return false;
     if (dp_l1_blend && (a.max_stage_ms > b.max_stage_ms + 1e-12 || a.sum_stage_ms > b.sum_stage_ms + 1e-12)) return false;
     for (const auto& [g, av] : a.grp_state) {
@@ -787,7 +889,7 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   // dp[k][j]: Pareto-optimal prefixes covering the first j layers on the first k cards of `order`
   std::vector<std::vector<std::vector<PrefixCand>>> dp(
       static_cast<size_t>(K + 1), std::vector<std::vector<PrefixCand>>(static_cast<size_t>(NL + 1)));
-  dp[0][0].push_back(PrefixCand{0.0, 0.0, 0.0, 0.0, 0.0, {0}, {}});
+  dp[0][0].push_back(PrefixCand{0.0, 0.0, 0.0, 0.0, std::numeric_limits<uint64_t>::max(), 0.0, 0.0, 0, {0}, {}});
   std::string why;
   for (int k = 1; k <= K; ++k) {
     const int c_curr = order[static_cast<size_t>(k - 1)];
@@ -806,11 +908,18 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
         double ms = 0;
         double pen_ms = 0;
         std::string w;
-        const StagePlan st_curr = stage_cost(in, c_curr, i, j, j == NL, &ms, &w, require_full_residency, &pen_ms, k == K - 1, K, &order);
+        const StagePlan st_curr = stage_cost(in, c_curr, i, j, j == NL, &ms, why.empty() ? &w : nullptr,
+                                             require_full_residency, &pen_ms, k == K - 1, K, &order, &lp);
         if (ms == inf) {
           if (why.empty()) why = w;
           continue;
         }
+        const uint64_t stage_used = st_curr.fixed + st_curr.dense + st_curr.state + st_curr.tree +
+                                    st_curr.mtp + st_curr.workspace + st_curr.expert_vram;
+        const uint64_t stage_hr = (cd_curr.vram > stage_used) ? (cd_curr.vram - stage_used) : 0ull;
+        const uint64_t stage_min_hr = (j == NL) ? 1'500'000'000ull : 750'000'000ull;
+        const int stage_starved =
+            (minimax_dp && K >= 2 && cd_curr.vram >= 12'000'000'000ull && stage_hr < stage_min_hr) ? 1 : 0;
         const bool curr_active_grp = !require_full_residency && cd_curr.upstream_group >= 0 &&
                                      cd_curr.upstream_cap_gbs > 0.0 && st_curr.expert_vram < st_curr.expert_total;
         const int grp = cd_curr.upstream_group;
@@ -829,42 +938,63 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
             }
           }
           const double stage_raw_ms = st_curr.dense_ms + st_curr.miss_ms + group_delta_ms;
+          const double n_sum_stage = prev.sum_stage_ms + stage_raw_ms;
+          const double n_max_stage = std::max(prev.max_stage_ms, stage_raw_ms);
+          const double n_sum_sq = prev.sum_sq_ms + stage_raw_ms * stage_raw_ms;
+          const uint64_t n_min_hr = std::min(prev.min_kv_headroom, stage_hr);
+          const double n_sum_hop = prev.sum_hop_ms + hop_k;
+          const double n_sum_pen = prev.sum_pen_ms + pen_ms;
+          const int n_starved = prev.starved_stages + stage_starved;
+          const double n_cost = minimax_dp
+                                    ? n_max_stage
+                                    : (dp_l1_blend
+                                           ? (0.65 * n_max_stage * static_cast<double>(k) + 0.35 * n_sum_stage + n_sum_hop + n_sum_pen)
+                                           : (prev.cost + ms + group_delta_ms + hop_k));
+          auto& bucket = dp[static_cast<size_t>(k)][static_cast<size_t>(j)];
           PrefixCand cand;
-          cand.sum_stage_ms = prev.sum_stage_ms + stage_raw_ms;
-          cand.max_stage_ms = std::max(prev.max_stage_ms, stage_raw_ms);
-          cand.sum_hop_ms = prev.sum_hop_ms + hop_k;
-          cand.sum_pen_ms = prev.sum_pen_ms + pen_ms;
-          if (dp_l1_blend) {
-            const double eff_k_step = static_cast<double>(k);
-            cand.cost = 0.65 * cand.max_stage_ms * eff_k_step + 0.35 * cand.sum_stage_ms + cand.sum_hop_ms + cand.sum_pen_ms;
-          } else {
-            cand.cost = prev.cost + ms + group_delta_ms + hop_k;
-          }
+          cand.cost = n_cost;
+          cand.sum_stage_ms = n_sum_stage;
+          cand.max_stage_ms = n_max_stage;
+          cand.sum_sq_ms = n_sum_sq;
+          cand.min_kv_headroom = n_min_hr;
+          cand.sum_hop_ms = n_sum_hop;
+          cand.sum_pen_ms = n_sum_pen;
+          cand.starved_stages = n_starved;
           cand.cuts = prev.cuts;
           cand.cuts.push_back(j);
-          for (const auto& [g, gv] : prev.grp_state)
-            if (group_in_suffix(g)) cand.grp_state[g] = gv;
-          if (curr_active_grp && group_in_suffix(grp)) {
-            auto& entry = cand.grp_state[grp];
-            entry.first += solo_curr;
-            entry.second += st_curr.miss_ms;
-          }
-          auto& bucket = dp[static_cast<size_t>(k)][static_cast<size_t>(j)];
-          bool dominated = false;
-          for (const auto& ex : bucket)
-            if (dominates(ex, cand)) {
-              dominated = true;
-              break;
+          if (minimax_dp) {
+            bool dom_fast = false;
+            for (const auto& ex : bucket) {
+              if (dominates(ex, cand)) {
+                dom_fast = true;
+                break;
+              }
             }
-          if (dominated) continue;
+            if (dom_fast) continue;
+          }
+          if (!minimax_dp) {
+            for (const auto& [g, gv] : prev.grp_state)
+              if (group_in_suffix(g)) cand.grp_state[g] = gv;
+            if (curr_active_grp && group_in_suffix(grp)) {
+              auto& entry = cand.grp_state[grp];
+              entry.first += solo_curr;
+              entry.second += st_curr.miss_ms;
+            }
+            bool dominated = false;
+            for (const auto& ex : bucket)
+              if (dominates(ex, cand)) {
+                dominated = true;
+                break;
+              }
+            if (dominated) continue;
+          }
           bucket.erase(std::remove_if(bucket.begin(), bucket.end(), [&](const PrefixCand& ex) { return dominates(cand, ex); }),
                        bucket.end());
           bucket.push_back(std::move(cand));
-          constexpr size_t kMaxParetoBucket = 16;
-          if (bucket.size() > kMaxParetoBucket) {
-            std::stable_sort(bucket.begin(), bucket.end(),
-                             [](const PrefixCand& a, const PrefixCand& b) { return a.cost < b.cost; });
-            bucket.resize(kMaxParetoBucket);
+          const size_t max_bucket = minimax_dp ? 32u : 16u;
+          if (bucket.size() > max_bucket) {
+            std::stable_sort(bucket.begin(), bucket.end(), better_cand);
+            bucket.resize(max_bucket);
           }
         }
       }
@@ -877,12 +1007,12 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   const auto& best = *std::min_element(
       dp[static_cast<size_t>(K)][static_cast<size_t>(NL)].begin(),
       dp[static_cast<size_t>(K)][static_cast<size_t>(NL)].end(),
-      [](const PrefixCand& a, const PrefixCand& b) { return a.cost < b.cost; });
+      better_cand);
   for (int k = 1; k <= K; ++k) {
     const int i = best.cuts[static_cast<size_t>(k - 1)];
     const int j = best.cuts[static_cast<size_t>(k)];
     double ms = 0;
-    out.stages.push_back(stage_cost(in, order[static_cast<size_t>(k - 1)], i, j, j == NL, &ms, nullptr, require_full_residency, nullptr, k == K - 1, K, &order));
+    out.stages.push_back(stage_cost(in, order[static_cast<size_t>(k - 1)], i, j, j == NL, &ms, nullptr, require_full_residency, nullptr, k == K - 1, K, &order, &lp));
   }
   // Apply shared upstream_group bandwidth cap only across stages that simultaneously have miss_bytes > 0.
   std::map<int, std::vector<size_t>> active_by_group;
@@ -1326,7 +1456,7 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   const bool shc_p = (is_first && has_head) && env_shc_p && *env_shc_p && std::atoi(env_shc_p) != 0;
   const bool tp_dense_on = vx::plan::tp_dense_supported(in, K, shc_p, has_head);
   const bool has_ple = (in.ple_layer >= layer_begin && in.ple_layer < layer_end);
-  uint64_t dense_repl = has_ple ? in.ple_bytes : 0;
+  uint64_t dense_repl = (has_ple ? in.ple_bytes : 0) + ((is_first && layer_begin == 0) ? in.embed_bytes : 0);
   uint64_t dense_sh = 0;
   uint64_t state_all = has_ple ? in.ple_history_bytes : 0;
   uint64_t experts_all = 0;
