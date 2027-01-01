@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include "core/error.h"
@@ -423,6 +424,11 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(engine::HybridDenseEngine& ta
                             : std::max<size_t>(1024, static_cast<size_t>(std::max(1, target.max_slots())) * 16u)) {
   auto_verify_rows_ = auto_verify_rows;
   use_dflash_batched_ = (dflash_drafter_ != nullptr && dflash_drafter_->max_slots() >= max_slots_);
+  if (const char* e = std::getenv("AXD_MUSE_SHARED_PREFILL")) {
+    share_muse_prefill_ = std::string_view(e) == "1" && max_slots_ > 1 &&
+        target_.spec().family == model::Family::MuseGlimmer && target_.uses_paged_kv() &&
+        target_.kv_xq_bits() == 0 && (!use_dflash_batched_ || dflash_drafter_->all_layers_swa());
+  }
   if (const char* e = std::getenv("AXD_PROFILE_BATCH")) {
     batch_prof_enabled_ = (e[0] == '1');
   }
@@ -1018,6 +1024,20 @@ void ContinuousBatchScheduler::process_embeddings_if_ready() {
   }
 }
 
+bool ContinuousBatchScheduler::waiting_for_prefill(PendingJob& job) const {
+  const auto& q = job.req;
+  if (!q.allow_prefix_cache || !q.cfg.mm_spans.empty() || q.max_new_tokens <= 0 ||
+      q.prompt_tokens.size() <= 4096) return false;
+  for (const auto& s : slots_) {
+    if (s.phase != SlotPhase::Prefilling || !s.cacheable) continue;
+    if (job.prefix_wait.pending(s.req_id, s.prefill_cursor, s.reused_prefix, engine::kKvBlockSize,
+                                s.req.prompt_tokens, q.prompt_tokens)) {
+      return !(q.is_cancelled && q.is_cancelled());
+    }
+  }
+  return false;
+}
+
 void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding) {
   while (true) {
     // Check if any free slot is available and count active slots for KV-budget admission control
@@ -1059,10 +1079,24 @@ void ContinuousBatchScheduler::admit_pending_jobs(bool hold_slot0_for_embedding)
 
     PendingJob job;
     {
-      std::lock_guard<std::mutex> lk(q_mu_);
+      std::unique_lock<std::mutex> lk(q_mu_);
       if (pending_jobs_.empty()) return;
-      job = std::move(pending_jobs_.front());
-      pending_jobs_.pop_front();
+      size_t pick = 0;
+      if (share_muse_prefill_ && active_slots > 0) {
+        // Only this worker removes jobs. Producers append to the deque, which
+        // preserves references. Compare prompts and poll cancellation outside q_mu_.
+        const size_t count = std::min(free_slots.size(), pending_jobs_.size());
+        std::vector<PendingJob*> candidates;
+        candidates.reserve(count);
+        for (size_t i = 0; i < count; ++i) candidates.push_back(&pending_jobs_[i]);
+        lk.unlock();
+        while (pick < count && waiting_for_prefill(*candidates[pick])) ++pick;
+        if (pick == count) return;  // Let the reader publish the next blocks.
+        lk.lock();
+      }
+      job = std::move(pending_jobs_[pick]);
+      if (pick == 0) pending_jobs_.pop_front();
+      else pending_jobs_.erase(pending_jobs_.begin() + pick);
     }
 
     // Immediate cancellation & validation BEFORE KV budget check (outside `q_mu_`) so a cancelled

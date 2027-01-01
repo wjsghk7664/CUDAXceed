@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -100,6 +101,39 @@ inline bool paged_kv_admission_allows(int active_slots,
                          static_cast<int64_t>(std::max(0, cand_decode_reserve_blocks));
   return needed <= static_cast<int64_t>(avail_blocks);
 }
+
+// A scheduling hint only. PagedKvManager still validates every block on admission.
+// Keep one token for the follower to evaluate, even for identical prompts.
+inline size_t shared_prefill_cut(std::span<const int32_t> reader, std::span<const int32_t> follower,
+                                 size_t reused, size_t block) noexcept {
+  constexpr size_t min_fresh = 4096;
+  constexpr size_t max_tail = 2048;
+  const size_t n = std::min(reader.size(), follower.size());
+  if (!block || n <= min_fresh || reused >= n - min_fresh) return 0;
+  const auto mismatch = std::mismatch(reader.begin(), reader.begin() + n, follower.begin());
+  const size_t common = static_cast<size_t>(mismatch.first - reader.begin());
+  const size_t cut = std::min(common, follower.size() - 1) / block * block;
+  if (cut < reused + min_fresh || reader.size() - cut > max_tail ||
+      follower.size() - cut > max_tail) return 0;
+  return cut;
+}
+
+// Only the original reader can delay a request. If it leaves, the scheduler
+// falls back to the ordinary lookup. No token or KV pointers survive a tick.
+struct SharedPrefillWait {
+  uint64_t reader_id = 0;
+  size_t until = 0;
+
+  bool pending(uint64_t id, size_t cursor, size_t reused, size_t block,
+               std::span<const int32_t> reader, std::span<const int32_t> follower) noexcept {
+    if (until) return reader_id == id && cursor < until;
+    const size_t cut = shared_prefill_cut(reader, follower, reused, block);
+    if (cut <= cursor) return false;
+    reader_id = id;
+    until = cut;
+    return true;
+  }
+};
 
 }  // namespace axd::spec
 
@@ -288,6 +322,7 @@ class ContinuousBatchScheduler {
     uint64_t req_id = 0;
     BatchRequest req;
     std::shared_ptr<BatchJobHandle> handle;
+    SharedPrefillWait prefix_wait{};
   };
 
   struct PendingEmbedding {
@@ -331,6 +366,7 @@ class ContinuousBatchScheduler {
 
   void worker_loop();
   void run_single_slot_fast(PendingJob& job);
+  bool waiting_for_prefill(PendingJob& job) const;
   void admit_pending_jobs(bool hold_slot0_for_embedding);
   void process_embeddings_if_ready();
   bool step_one_prefill_chunk();
@@ -361,6 +397,7 @@ class ContinuousBatchScheduler {
   int max_slots_ = 1;
   size_t max_pending_jobs_ = 1024;
   bool use_dflash_batched_ = false;
+  bool share_muse_prefill_ = false;
   dflash2::AdaptiveDraftKController adaptive_k_{};
   bool mixed_k_cohorts_enabled_ = true;
   int auto_verify_rows_ = 0;

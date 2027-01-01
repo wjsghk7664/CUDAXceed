@@ -523,6 +523,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_PERSISTENT_DECODE`** | `auto` | SM-level single-launch persistent megakernel for VRAM-resident `M=1` `ATXQ`/`VXQ` FFN decode (`auto`=enabled on `sm_80+` for compact `<=T3.0` tiers, `1`=force all tiers, `det`=deterministic down, `0`=legacy multi-kernel; honors `VX_MODE` and Green Context SM partition). |
 | **`AXD_ADAPTIVE_DRAFT_K`** | `0` | Opt-in adaptive draft `K` for Dense DFlash2 (`0` default keeps full `B=16` since Dense weight transfer is `B`-invariant for `B<=16`; `1`=opt-in). |
 | **`AXD_VOLTA_Q4K_TC_INT8`** | `0` | Opt-in (`1`) Volta `sm_70` `Q4_K` Tensor Core decode path when using INT8 KV cache (`0` keeps parity-safe path with INT8 KV). |
+| **`AXD_MUSE_SHARED_PREFILL`** | `0` | Set to `1` on a trusted shared cache to let concurrent Muse-Glimmer text requests wait for a matching paged prefix. Requires multiple slots, at least 4096 new common tokens and tails of at most 2048 tokens. Excludes XQ-KV, media, cache opt-outs and batched DFlash with non-sliding layers. May delay admission or reduce per-stream decode rate. |
 | **`AXD_VOLTA_Q4K_MMQ_INT8`** | `0` | Opt-in (`1`) Volta `sm_70` `Q4_K` MMQ prompt reduction order when using INT8 KV cache (`0` keeps default prompt reduction order). |
 | **`AXD_VOLTA_Q4K_DRAFT_TC`** | `1` | Volta `sm_70` `Q4_K` Tensor Core drafter path (`1`=enabled; `0`=keeps FP32 drafter path). |
 

@@ -2386,6 +2386,42 @@ void test_muse_gguf_rope() {
   std::filesystem::remove(path);
 }
 
+void test_shared_muse_prefill() {
+  using axd::engine::kKvBlockSize;
+  using axd::spec::shared_prefill_cut;
+  std::vector<int32_t> a(4256, 17);
+  auto b = a;
+  b[4103] = 19;  // Only the first 4096 tokens fill common blocks.
+  AXD_EXPECT(shared_prefill_cut(a, b, 0, kKvBlockSize) == 4096, "share complete blocks only");
+  AXD_EXPECT(shared_prefill_cut(a, a, 0, kKvBlockSize) == 4240, "keep the last token");
+  AXD_EXPECT(!shared_prefill_cut(a, b, 16, kKvBlockSize), "skip a mostly cached read");
+  auto other = b;
+  other[0] = 23;
+  AXD_EXPECT(!shared_prefill_cut(a, other, 0, kKvBlockSize), "independent prompt");
+  other = b;
+  other.resize(6145);
+  AXD_EXPECT(!shared_prefill_cut(a, other, 0, kKvBlockSize), "long follower suffix");
+  AXD_EXPECT(!shared_prefill_cut(other, a, 0, kKvBlockSize), "long reader suffix");
+
+  axd::engine::PagedKvManager pool;
+  pool.init(600, 2);
+  int hit = -1;
+  AXD_EXPECT(pool.prepare_slot_for_prompt(0, a, hit, true) && hit == 0, "cold reader");
+  AXD_EXPECT(pool.prepare_slot_for_prompt(1, b, hit, true) && hit == 0, "early lookup misses");
+  pool.release_slot(1);
+  axd::spec::SharedPrefillWait wait;
+  AXD_EXPECT(wait.pending(7, 0, 0, kKvBlockSize, a, b), "wait for first read");
+  AXD_EXPECT(!wait.pending(8, 0, 0, kKvBlockSize, a, b), "never follow a replacement reader");
+  AXD_EXPECT(pool.ensure_capacity(0, 4096), "allocate reader blocks");
+  for (int start : {0, 2048}) {
+    AXD_EXPECT(wait.pending(7, start, 0, kKvBlockSize, a, b), "wait through partial publication");
+    pool.commit_tokens(0, std::span<const int32_t>(a).subspan(start, 2048), true);
+  }
+  AXD_EXPECT(!wait.pending(7, 4096, 0, kKvBlockSize, a, b), "admit at publication");
+  AXD_EXPECT(pool.prepare_slot_for_prompt(1, b, hit, true) && hit == 4096, "late lookup hits");
+  AXD_EXPECT(pool.slot_block_table(0)[255] == pool.slot_block_table(1)[255], "reuse physical block");
+}
+
 void test_v070_commercial_features() {
   // 1) Dynamic Paged KV + Zero-Copy Radix Prefix Sharing + LRU Eviction + SWA trim
   {
@@ -5852,6 +5888,7 @@ int main() {
     test_universal_ggml_kquant_dequant();
     test_universal_rope_templates_and_think_parser();
     test_muse_gguf_rope();
+    test_shared_muse_prefill();
     test_v070_commercial_features();
     test_v040_usability_suite();
     test_engram_adapter_vxeg_and_tree_gather();
