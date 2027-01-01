@@ -537,7 +537,12 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
     }
   }
   if (out.mode == ParallelMode::TpEp && out.stages.size() > 1) {
+    const int K_tp = static_cast<int>(out.stages.size());
+    const char* env_shc_b = std::getenv("VX_TP_SHARD_HC");
+    const bool shc_b = env_shc_b && *env_shc_b && std::atoi(env_shc_b) != 0;
+    const bool tp_dense_on = vx::plan::tp_dense_supported(in, K_tp, shc_b, /*has_head=*/true);
     ledger.tp_ep = true;
+    ledger.kv_heads = tp_dense_on ? std::max(1, in.kv_heads) : 1;
   } else if (out.mode == ParallelMode::Hybrid && out.stages.size() > 1 && ledger.kv_bytes_per_token > 0) {
     uint64_t n_qsa_total = 0;
     for (const auto& L : in.layers) {
@@ -563,7 +568,9 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
         if (g_qsa > 0) {
           const uint64_t g_kv_only = (kv_only_tok * g_qsa + n_qsa_total - 1ULL) / n_qsa_total;
           const uint64_t g_ix = (ix_tok * g_qsa + n_qsa_total - 1ULL) / n_qsa_total;
-          const uint64_t kv_div = std::min<uint64_t>(gw, static_cast<uint64_t>(std::max(1, in.kv_heads)));
+          const bool grp_has_head = (out.stages[si].layer_end == static_cast<int>(in.layers.size()));
+          const bool grp_tp_dense = (gw > 1) && vx::plan::tp_dense_supported(in, static_cast<int>(gw), false, grp_has_head);
+          const uint64_t kv_div = grp_tp_dense ? std::min<uint64_t>(gw, static_cast<uint64_t>(std::max(1, in.kv_heads))) : 1ULL;
           phys_tok += gw * ((g_kv_only + kv_div - 1ULL) / kv_div + g_ix);
         }
         si = sj;

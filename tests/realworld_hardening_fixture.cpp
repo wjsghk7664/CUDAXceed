@@ -1654,6 +1654,21 @@ void test_v123_low_ram_ple_tp_kv() {
               4ULL * tp_kvh2.stages[0].kv_ram_bytes <= 12'000'000'000ULL,
           "#73-R1#2: 4x V100 TP+EP with kv_heads=2 (2x KV replication) passes startup budget feasibility");
 
+    // 4e-2. Codex R2 #2: K=3 where k_heads=16 % 3 != 0 -> tp_dense_supported()==false -> kv_div=1 (3x full KV).
+    //       Startup budget must mirror kv_div=1 so valid 3-card TP+EP KV-RAM plans pass feasibility.
+    {
+      auto in_k3 = in_kvh2;
+      in_k3.cards.resize(3);
+      for (auto& c : in_k3.cards) c.vram = 32ULL << 30;
+      const auto tp_k3 = vx::multi::plan_tp_ep(in_k3, {0, 1, 2});
+      check(tp_k3.fits && tp_k3.stages.size() == 3 &&
+                tp_k3.stages[0].expert_vram == tp_k3.stages[0].expert_total &&
+                tp_k3.stages[0].kv_ram_pages > 0 &&
+                tp_k3.startup.has_value() && tp_k3.startup->feasible &&
+                3ULL * tp_k3.stages[0].kv_ram_bytes <= 12'000'000'000ULL,
+            "#73-R2#2: 3x 32GB TP+EP with !tp_dense_supported (kv_div=1, 3x KV) passes startup budget feasibility");
+    }
+
     // 4f. Codex R1 #3 & #6: VX_KV_RAM_PAGES cap honored in planner & VX_PAGED_KV=0 disables planner KV-RAM
     auto set_env_local = [](const char* k, const char* v) {
 #if defined(_WIN32)

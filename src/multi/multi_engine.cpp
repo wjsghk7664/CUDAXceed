@@ -465,7 +465,23 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       fail("s7: invalid s3:ram_margin_gb={} (finite value in [0, 1e6] GB required)", sv);
   }
   const double margin_s7_gb = raw_margin_s7_gb;
-  const uint64_t fixed_host_b = mb.bytes.token_embd + 1500000000ULL;
+  uint64_t explicit_ple_ram_b = 0;
+  if (mb.bytes.ple_table > 0) {
+    double ple_gb = cfg_.base.ple_ram_gb;
+    bool ple_exp = cfg_.base.ple_ram_explicit;
+    if (!ple_exp) {
+      if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
+        if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+          ple_gb = *parsed;
+          ple_exp = true;
+        }
+      }
+    }
+    if (ple_exp && ple_gb > 0.0) {
+      explicit_ple_ram_b = std::min<uint64_t>(mb.bytes.ple_table, static_cast<uint64_t>(ple_gb * 1e9));
+    }
+  }
+  const uint64_t fixed_host_b = mb.bytes.token_embd + 1500000000ULL + explicit_ple_ram_b;
   const uint64_t usable_host_b =
       avail_s7_gb > margin_s7_gb ? static_cast<uint64_t>((avail_s7_gb - margin_s7_gb) * 1e9) : 0;
   if (n > 1 && cfg_.base.expert_ram_gb < 0 && !s3o.count("ram_gb")) {
