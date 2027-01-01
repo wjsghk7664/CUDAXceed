@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.2.1.ko.md"><img src="https://img.shields.io/badge/Version-v1.2.1-10B981.svg" alt="Version: v1.2.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.2.2.ko.md"><img src="https://img.shields.io/badge/Version-v1.2.2-10B981.svg" alt="Version: v1.2.2" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="인터랙티브 셋업 허브" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 웹 앱" /></a>
   <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ SHA-256 검증이 완료된 사전 양자화 번들과 투기적 드래프터가
 
 | 문서 | 내용 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.2.2.ko.md](docs/RELEASE_NOTES_v1.2.2.ko.md)** · **[English](docs/RELEASE_NOTES_v1.2.2.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.2.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.2.ja.md)** | `v1.2.2` 패치 릴리즈 노트: 네이티브 Gemma 4 MoE FITQ 1.0 `.fitq` 서빙(`VoltaXceed#83`, 단일 GPU·TP+EP 글로벌 `amax` A8, `Int8Row` 임베딩, V100 `42.78`/`56.81 tok/s` 실증) 및 Mistral 5 `vtq_mod` 64-토큰 Paged/Hybrid VRAM+RAM KV(`VoltaXceed#84`, `--kv-ram[=auto|0|1]`, 256K/512K 전문가 VRAM `+1.77 GB` 확보·순수 RAM 대비 `2.86×` TTFT), `163/163` 하드닝 픽스처 및 Codex `gpt-6.3-astra` 3라운드 (`P0=0 · P1=0`) |
 | **[docs/RELEASE_NOTES_v1.2.1.ko.md](docs/RELEASE_NOTES_v1.2.1.ko.md)** · **[English](docs/RELEASE_NOTES_v1.2.1.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.1.ja.md)** | `v1.2.1` 패치 릴리즈 노트: 실사용 전방위 하드닝(서빙·API·토크나이저·CLI, 멀티슬롯·멀티GPU·Paged-KV·Hopper, 128비트 `GgmlTypeBitset` 및 WDDM 가드 P0 12건 + P1 17건 + Codex R1 7건 수정), 영구 CI/GPU 회귀 차단 게이트(`144/144` 하드닝 픽스처, UBSan `0` UB, `39/39` E2E Lane A) 및 Codex `gpt-6.3-astra` `# READY TO MERGE` (`P0=0 · P1=0`) |
 | **[docs/RELEASE_NOTES_v1.2.0.ko.md](docs/RELEASE_NOTES_v1.2.0.ko.md)** · **[English](docs/RELEASE_NOTES_v1.2.0.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.0.ja.md)** | `v1.2.0` 마이너 릴리즈 노트: CUDA 12.5+ Green Contexts SM 파티셔닝(`libcuda` 정적 링크 0건, 보조 커널 지연 `p50 212.0×` / `p95 104.5×` 격리), `M=1` `ATXQ`/`VXQ` FFN 단일 런치 Persistent 메가커널(`0 B` 스필), `VoltaXceed` PR `#77` `CpuLane` 세대 캐시 업스트림 통합(+동시성 수정 2건) 및 실기 이슈 6건 수정(`CUDAXceed #37`, `VoltaXceed #78–#82`) |
 | **[docs/RELEASE_NOTES_v1.1.3.ko.md](docs/RELEASE_NOTES_v1.1.3.ko.md)** · **[English](docs/RELEASE_NOTES_v1.1.3.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.3.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.3.ja.md)** | `v1.1.3` 패치 릴리즈 노트: V100·RTX 3060·H100 특화 양자화(`VXQ`/`ATXQ`/`TXQ`/`HXQ WGMMA+TMA`/`XQ-KV v2`/`FITQ 2.0 MoE`) 물리 루프라인 최적화 (`C=64` 최대 `6,137.5 tok/s`, `~5K` PF `3.76×`, `XQ-KV v2` `4.05×`–`5.56×`, `FITQ 2.0` `M=16/256` 최대 `3.19×`/`156.2 TOPS`, `0 B` 스필) |

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.2.1.md"><img src="https://img.shields.io/badge/Version-v1.2.1-10B981.svg" alt="Version: v1.2.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.2.2.md"><img src="https://img.shields.io/badge/Version-v1.2.2-10B981.svg" alt="Version: v1.2.2" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="Interactive Setup Hub" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator Web App" /></a>
   <a href="#architecture--model-support-matrix"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ Curated, SHA-256-verified bundles with speculative drafters live on Hugging Face
 
 | Document | Contents |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.2.2.md](docs/RELEASE_NOTES_v1.2.2.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.2.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.2.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.2.ja.md)** | `v1.2.2` patch release notes: Native Gemma 4 MoE FITQ 1.0 `.fitq` serving (`VoltaXceed#83`, single-GPU & TP+EP shared-`amax` A8, `Int8Row` embeddings, `42.78`/`56.81 tok/s` V100 verified) & Mistral 5 `vtq_mod` 64-token Paged/Hybrid VRAM+RAM KV (`VoltaXceed#84`, `--kv-ram[=auto|0|1]`, `+1.77 GB` expert VRAM at 256K/512K with `2.86×` faster TTFT vs. pure RAM), `163/163` hardening fixture & 3-round Codex `gpt-6.3-astra` (`P0=0 · P1=0`) |
 | **[docs/RELEASE_NOTES_v1.2.1.md](docs/RELEASE_NOTES_v1.2.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.1.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.1.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.1.ja.md)** | `v1.2.1` patch release notes: End-to-end real-world hardening (12 P0 + 17 P1 + 7 Codex R1 fixes across serving/API/tokenizer/CLI, multi-slot/multi-GPU/Paged-KV/Hopper, 128-bit `GgmlTypeBitset` & WDDM guards), permanent CI/GPU regression gates (`144/144` hardening fixture, `0` UBSan UB, `39/39` E2E Lane A), and Codex `gpt-6.3-astra` `# READY TO MERGE` (`P0=0 · P1=0`) |
 | **[docs/RELEASE_NOTES_v1.2.0.md](docs/RELEASE_NOTES_v1.2.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.0.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.2.0.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.0.ja.md)** | `v1.2.0` minor release notes: CUDA 12.5+ Green Contexts SM partitioning (zero `libcuda` static linkage, `212.0×` p50 / `104.5×` p95 aux latency isolation), SM-level single-launch persistent `ATXQ`/`VXQ` FFN decode megakernel (`0 B` spill), upstreamed `VoltaXceed` PR `#77` `CpuLane` generation cache (+2 concurrency fixes), and 6 real-silicon fixes (`CUDAXceed #37`, `VoltaXceed #78–#82`) |
 | **[docs/RELEASE_NOTES_v1.1.3.md](docs/RELEASE_NOTES_v1.1.3.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.3.ko.md)** · **[简体中文](docs/RELEASE_NOTES_v1.1.3.zh-CN.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.3.ja.md)** | `v1.1.3` patch release notes: Multi-arch dedicated quantization roofline (`VXQ`/`ATXQ`/`TXQ`/`HXQ WGMMA+TMA`/`XQ-KV v2`/`FITQ 2.0 MoE`) across V100, RTX 3060 & H100 (`C=64` up to `6,137.5 tok/s`, `~5K` PF `3.76×`, `XQ-KV v2` `4.05×`–`5.56×`, `FITQ 2.0` `M=16/256` up to `3.19×`/`156.2 TOPS`, `0 B` spills) |
