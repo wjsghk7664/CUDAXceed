@@ -420,6 +420,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (is_tp_rank_k) {
       exp_b = (exp_b + gw_k - 1) / gw_k;
       state_b = (state_b + gw_k - 1) / gw_k;
+      if (cfg_.stages[k].kv_ram_bytes > 0) {
+        state_b = state_b > cfg_.stages[k].kv_ram_bytes ? (state_b - cfg_.stages[k].kv_ram_bytes) : 0;
+      }
     }
     const uint64_t mtp_b = cfg_.stages[k].spec_stage
                                ? cfg_.stages[k].spec_stage->ledger.total_device_bytes
@@ -500,6 +503,18 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (is_tp_rank) {
       sc.ep_rank = static_cast<int>(static_cast<size_t>(k) - grp.stage_begin);
       sc.ep_world = static_cast<int>(grp.world());
+      if (s.kv_vram_pages > 0) sc.kv_pool_pages = s.kv_vram_pages;
+      if (s.kv_ram_pages > 0) {
+        sc.kv_ram_pages = s.kv_ram_pages;
+        sc.kv_ram_overflow = true;
+      }
+      if (static_cast<size_t>(k) == grp.stage_begin) {
+        uint64_t peer_kv_ram_b = 0;
+        for (size_t pk = grp.stage_begin + 1; pk < grp.stage_end; ++pk) {
+          peer_kv_ram_b += cfg_.stages[pk].kv_ram_bytes;
+        }
+        sc.kv_ram_peer_reserve_bytes = peer_kv_ram_b;
+      }
       if (std::find(sc.tracks_off.begin(), sc.tracks_off.end(), "s3") == sc.tracks_off.end())
         sc.tracks_off.push_back("s3");
     } else if (hybrid_mode) {
@@ -677,7 +692,14 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       sleep_s(cfg_.load_gap_s);
     }
     const StageSpec& s = cfg_.stages[k];
-    const gpu::Config& sc = stage_configs[static_cast<size_t>(k)];
+    gpu::Config& sc = stage_configs[static_cast<size_t>(k)];
+    const StageGroup& grp_k = groups_[group_of_stage[static_cast<size_t>(k)]];
+    if (!prepare_pipeline && grp_k.is_tp_ep() && static_cast<size_t>(k) > grp_k.stage_begin &&
+        grp_k.stage_begin < st_.size() && st_[grp_k.stage_begin]) {
+      if (auto shared_ple = st_[grp_k.stage_begin]->shared_ple_reader()) {
+        sc.shared_ple_reader = std::move(shared_ple);
+      }
+    }
     const double ts = now_s();
     st_.push_back(prepare_pipeline ? gpu::Engine::prepare(mf, mb, sc) : std::make_unique<gpu::Engine>(mf, mb, sc));
     if (prepare_pipeline) {
@@ -751,6 +773,13 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         sleep_s(cfg_.load_gap_s);
       }
       const double ts = now_s();
+      const StageGroup& grp_k = groups_[group_of_stage[static_cast<size_t>(k)]];
+      if (grp_k.is_tp_ep() && static_cast<size_t>(k) > grp_k.stage_begin &&
+          grp_k.stage_begin < st_.size() && st_[grp_k.stage_begin]) {
+        if (auto shared_ple = st_[grp_k.stage_begin]->shared_ple_reader()) {
+          st_[static_cast<size_t>(k)]->set_shared_ple_reader(std::move(shared_ple));
+        }
+      }
       if (parent) st_[static_cast<size_t>(k)]->finalize_load(*parent);
       else st_[static_cast<size_t>(k)]->finalize_load();
       std::printf("s7: stage %d sealed/loaded in %.1f s\n", k, now_s() - ts);

@@ -26,10 +26,13 @@
 #include "mistral5/vtq_mod/mistral5_engine.h"
 #include "mistral5/vtq_mod/mistral5_pp_plan.h"
 #include "model/qwen4exp.h"
+#include "multi/split_plan.h"
 #include "offload/cpu_lane.h"
 #include "offload/moe_stage.h"
 #include "plan/vram_plan_cli.h"
 #include "serve/tokenizer.h"
+#include "tier/ple_budget.h"
+#include "tier/ple_tier.h"
 
 #if defined(CX_ENABLE_DS41)
 #ifndef VX_DS41_VISION_GRID_ONLY
@@ -1389,6 +1392,257 @@ void test_v122_mistral5_vtq_hybrid_kv_invariants() {
   std::puts("[PASS] 11/11 v1.2.2 (#84) Mistral5 vtq_mod --kv-ram CLI policy & Hybrid KV PP VRAM accounting");
 }
 
+void test_v123_low_ram_ple_tp_kv() {
+  namespace fs = std::filesystem;
+  // 1. Default --ple-qd is 32 (minimum 16)
+  {
+    vx::gpu::Config cfg{};
+    check(cfg.ple_io_threads == 32, "#73: gpu::Config::ple_io_threads defaults to 32");
+  }
+
+  // 2. plan_ple_partial_budget: trigram-first default, bigram, none, explicit, fail-closed checks
+  {
+    constexpr uint64_t kRowBytes = 90;
+    constexpr int64_t kHeadRows = 20'000'000;  // 1.80 GB per head (16 heads = 28.80 GB, VX-P6 layout)
+    std::vector<int64_t> offs(16), sizes(16, kHeadRows);
+    for (int h = 0; h < 16; ++h) offs[static_cast<size_t>(h)] = static_cast<int64_t>(h) * kHeadRows;
+    const uint64_t n_rows = 16ULL * static_cast<uint64_t>(kHeadRows);
+
+    // 14.0 GB budget on 28.8 GB table: should reserve ~2 GB CLOCK cache + pin 6 trigram heads (8..13) = 10.8 GB + 3.2 GB CLOCK
+    const auto p_auto = vx::tier::plan_ple_partial_budget(
+        14'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "auto", -1);
+    check(p_auto.pinned_heads == 6, "#73: 14 GB auto partial PLE budget pins 6 full heads");
+    check(p_auto.pinned_ranges.size() == 6 && p_auto.pinned_ranges[0].head_index == 8,
+          "#73: auto partial PLE prioritizes trigram heads (index 8..15) first");
+    check(p_auto.total_ram_bytes <= 14'000'000'000ULL && p_auto.cache_budget_bytes >= 2'000'000'000ULL,
+          "#73: auto partial PLE strictly fits inside 14 GB RAM budget with compact CLOCK cache for unpinned heads");
+
+    // Bigram-first policy pins heads 0..5
+    const auto p_bi = vx::tier::plan_ple_partial_budget(
+        14'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "bigram", -1);
+    check(p_bi.pinned_heads == 6 && p_bi.pinned_ranges[0].head_index == 0,
+          "#73: --ple-pin-heads bigram pins bigram heads 0.. first");
+
+    // None policy pins 0 heads, puts entire budget into compact CLOCK cache (or honors explicit cache cap)
+    const auto p_none = vx::tier::plan_ple_partial_budget(
+        4'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "none", -1);
+    check(p_none.pinned_heads == 0 && p_none.pinned_bytes == 0 &&
+              p_none.total_ram_bytes <= 4'000'000'000ULL && p_none.total_ram_bytes > 3'500'000'000ULL,
+          "#73: --ple-pin-heads none dedicates full budget (data+metadata) to compact CLOCK cache");
+    const auto p_none_cap = vx::tier::plan_ple_partial_budget(
+        24'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "none", 2'000'000'000LL);
+    check(p_none_cap.pinned_heads == 0 && p_none_cap.cache_budget_bytes == 2'000'000'000ULL &&
+              p_none_cap.total_ram_bytes <= 2'000'000'000ULL && p_none_cap.total_ram_bytes > 1'700'000'000ULL,
+          "#73: --ple-pin-heads none with explicit --ple-cache-gb honors explicit cap instead of auto budget");
+
+    // Explicit head list pins exact heads and rejects out-of-range / over-budget fail-closed
+    const auto p_exp = vx::tier::plan_ple_partial_budget(
+        6'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "0,8,15", -1);
+    check(p_exp.pinned_heads == 3 && p_exp.pinned_bytes == 3ULL * 1'800'000'000ULL &&
+              p_exp.total_ram_bytes <= 6'000'000'000ULL,
+          "#73: explicit --ple-pin-heads 0,8,15 pins exact 3 heads + remaining CLOCK budget");
+
+    bool oob_threw = false;
+    try { (void)vx::tier::plan_ple_partial_budget(6'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "16", -1); }
+    catch (...) { oob_threw = true; }
+    check(oob_threw, "#73: out-of-range --ple-pin-heads index throws fail-closed");
+
+    bool over_threw = false;
+    try { (void)vx::tier::plan_ple_partial_budget(2'000'000'000ULL, kRowBytes, n_rows, offs, sizes, 8, "0,1", -1); }
+    catch (...) { over_threw = true; }
+    check(over_threw, "#73: explicit --ple-pin-heads exceeding --ple-ram-gb throws fail-closed");
+  }
+
+  // 3. PleTier live disk test: flat pinned partitions + compact flat-hash CLOCK eviction stress test (bit-exact!)
+  {
+    const fs::path tmp_file = fs::temp_directory_path() /
+                              ("vx_v123_ple_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    constexpr uint64_t kRowBytes = 90;
+    constexpr uint64_t kNRows = 1600;       // 16 heads x 100 rows (144 KB total, unaligned offset 128)
+    constexpr uint64_t kTableOff = 128;
+    std::vector<uint8_t> raw(static_cast<size_t>(kTableOff + kNRows * kRowBytes + 4096), 0u);
+    for (uint64_t r = 0; r < kNRows; ++r) {
+      uint8_t* p = raw.data() + kTableOff + r * kRowBytes;
+      for (uint64_t b = 0; b < kRowBytes; ++b) {
+        p[b] = static_cast<uint8_t>((r * 37ULL + b * 13ULL + (r >> 4)) & 0xffULL);
+      }
+    }
+    {
+      std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    }
+    struct Cleanup {
+      fs::path p;
+      ~Cleanup() { std::error_code ec; fs::remove(p, ec); }
+    } clean{tmp_file};
+
+    // Pin heads 8..15 (rows [800, 1600)) flat in RAM, plus tiny 64-row compact CLOCK cache for unpinned [0, 800).
+    std::vector<vx::tier::PinnedRange> pins;
+    for (int h = 8; h < 16; ++h) pins.push_back(vx::tier::PinnedRange{static_cast<uint64_t>(h) * 100ULL, 100ULL, h});
+    constexpr uint64_t kCacheBudget = 16384;  // ~100 rows after flat hash + metadata accounting
+    vx::tier::PleTier pt(tmp_file, kTableOff, kRowBytes, kNRows, kCacheBudget, 32, pins, true);
+    check(pt.pinned_heads() == 8 && pt.pinned_rows() == 800 && pt.pinned_bytes() == 800ULL * kRowBytes,
+          "#73: PleTier bulk-loads 8 pinned heads (800 rows) accurately across unaligned table offset");
+    check(pt.total_ram_bytes() <= pt.pinned_bytes() + kCacheBudget,
+          "#73: PleTier budget accounting caps CLOCK data+hash+metadata within cache budget");
+    check(pt.queue_depth() >= 32, "#73: PleTier honors QD=32 default");
+
+    // 3a. Pure-pinned lock-free gather: zero SSD reads!
+    std::vector<int64_t> pin_ids = {800, 950, 1234, 1599};
+    std::vector<uint8_t> pin_out(pin_ids.size() * kRowBytes, 0);
+    std::vector<uint8_t*> pin_dst;
+    for (size_t i = 0; i < pin_ids.size(); ++i) pin_dst.push_back(pin_out.data() + i * kRowBytes);
+    pt.prefetch(pin_ids.data(), static_cast<int>(pin_ids.size()));
+    pt.gather(pin_ids.data(), pin_dst.data(), static_cast<int>(pin_ids.size()));
+    bool pin_exact = true;
+    for (size_t i = 0; i < pin_ids.size(); ++i) {
+      if (std::memcmp(pin_dst[i], raw.data() + kTableOff + static_cast<uint64_t>(pin_ids[i]) * kRowBytes, kRowBytes) != 0)
+        pin_exact = false;
+    }
+    const auto st_pin = pt.stats();
+    check(pin_exact && st_pin.reads == 0 && st_pin.pinned_hits == 4 && st_pin.hits == 4,
+          "#73: pinned rows serve bit-exact lock-free with 0 SSD reads");
+
+    // 3b. Mixed pinned + unpinned eviction stress across all 800 unpinned rows (forces heavy backward-shift hash evictions!)
+    bool stress_exact = true;
+    std::vector<uint8_t> row_buf(16 * kRowBytes);
+    std::vector<uint8_t*> row_dst(16);
+    for (int i = 0; i < 16; ++i) row_dst[static_cast<size_t>(i)] = row_buf.data() + static_cast<size_t>(i) * kRowBytes;
+    for (int round = 0; round < 120; ++round) {
+      std::vector<int64_t> ids(16);
+      for (int h = 0; h < 8; ++h) ids[static_cast<size_t>(h)] = (round * 7 + h * 97) % 800;         // unpinned
+      for (int h = 8; h < 16; ++h) ids[static_cast<size_t>(h)] = 800 + ((round * 11 + h * 53) % 800); // pinned
+      pt.gather(ids.data(), row_dst.data(), 16);
+      for (int i = 0; i < 16; ++i) {
+        if (std::memcmp(row_dst[static_cast<size_t>(i)],
+                        raw.data() + kTableOff + static_cast<uint64_t>(ids[static_cast<size_t>(i)]) * kRowBytes,
+                        kRowBytes) != 0) {
+          stress_exact = false;
+          break;
+        }
+      }
+      if (!stress_exact) break;
+    }
+    const auto st_after = pt.stats();
+    check(stress_exact && st_after.pinned_hits == 4 + 120 * 8 && st_after.reads > 0,
+          "#73: mixed pinned + compact flat-hash CLOCK eviction stress test stays 100% bit-exact");
+  }
+
+  // 4. TP+EP + KvTier::Ram decoupling on exact VoltaXceed #73 rig: 4x V100-16GB + 31.25 GiB RAM + 120B VX-P6
+  {
+    vx::multi::PlanIn in{};
+    in.context = 28672;
+    in.requests = 3;
+    in.kv_page_tokens = 64;
+    in.rows = 32;
+    in.n_used = 10;
+    in.k_heads = 16;
+    in.v_heads = 32;
+    in.q_heads = 32;
+    in.kv_heads = 4;
+    in.hc_count = 4;
+    in.vocab = 248320;
+    in.vd = 128;
+    in.hd = 256;
+    in.head_bytes = 600'000'000ULL;
+    in.mtp_last_bytes = 2'000'000'000ULL;
+    in.tree_stage_bytes = 90'000'000ULL;
+    in.ple_layer = 1;
+    in.ple_bytes = 80'000'000ULL;
+    in.ple_history_bytes = 370'000ULL * 3ULL;
+    // 48 layers: 12 QSA + 36 GDN, matching VX-P6 real per-rank footprint (fixed 1.09 + dense 1.57 + tree 0.09 + mtp 0.62 = 3.37 GB,
+    // expert slice 12.43 GB -> ~0.80 GB left for KV+state out of 16.60 GB usable V100-16GB).
+    in.has_hc_q8_info = true;
+    in.layers.resize(48);
+    for (int l = 0; l < 48; ++l) {
+      in.layers[static_cast<size_t>(l)].qsa = (l % 4 == 3);
+      in.layers[static_cast<size_t>(l)].dense = 75'000'000ULL;
+      in.layers[static_cast<size_t>(l)].dense_sharded = 58'000'000ULL;  // repl 17M*48 + sh 58M*48/4 + head/4 = 1.66 GB
+      in.layers[static_cast<size_t>(l)].experts = 1'035'833'333ULL;  // ~49.72 GB total -> 12.43 GB/rank
+      in.layers[static_cast<size_t>(l)].blob = 1'035'833'333ULL / 512ULL;
+    }
+    // F16 KV: 26,112 B/tok = 23,040 B/tok K+V + 3,072 B/tok pooled indexer across 12 QSA layers
+    in.kv_per_qsa_layer = (26112ULL * 28672ULL * 3ULL) / 12ULL;
+    in.kv_ix_per_qsa_layer = (3072ULL * 28672ULL * 3ULL) / 12ULL;
+    in.indexer_ring_per_qsa_layer = 1'000'000ULL;
+    in.state_per_gdn_layer = (117'600'000ULL * 3ULL) / 36ULL;
+    in.hit = {{0.0, 0.0}, {1.0, 1.0}};
+    in.cards.resize(4);
+    for (int i = 0; i < 4; ++i) {
+      in.cards[static_cast<size_t>(i)].device = i;
+      in.cards[static_cast<size_t>(i)].vram = 16'600'000'000ULL;  // 16.60 GB usable V100-SXM2-16GB
+      in.cards[static_cast<size_t>(i)].nvlink = true;
+      in.cards[static_cast<size_t>(i)].p2p_bw_gbs = 90.0;
+      in.cards[static_cast<size_t>(i)].speed = 1.0;
+    }
+    in.host_ram_avail_bytes = 30'000'000'000ULL;  // 31.25 GiB host RAM
+
+    vx::multi::StartupBudgetIn sb{};
+    sb.ledger.routed_expert = 48ULL * 1'035'833'333ULL;
+    sb.ledger.ple_table = 28'800'000'000ULL;
+    sb.ledger.token_embd = 800'000'000ULL;
+    sb.ledger.kv_bytes_per_token = 26112ULL;
+    sb.ledger.state_bytes = 118'000'000ULL;
+    sb.ledger.ctx = 28672;
+    sb.ledger.requests = 3;
+    sb.ledger.ram_total = 33'554'432'000ULL;
+    sb.ledger.ram_available = 30'000'000'000ULL;
+    sb.policy.storage = vx::plan::Storage::Ssd;
+    sb.ple_row_cache = true;
+    sb.ple_ram = 7'000'000'000ULL;
+    in.startup_budget = sb;
+
+    // 4a. With ForceOff (VX_KV_RAM=0): --slots 3 --ctx 28672 squeezes expert_vram < expert_total
+    auto in_off = in;
+    in_off.kv_ram_policy = vx::KvRamPolicy::ForceOff;
+    in_off.allow_tp_kv_ram_auto = false;
+    const auto tp_off = vx::multi::plan_tp_ep(in_off, {0, 1, 2, 3});
+    check(tp_off.stages.size() == 4 && tp_off.stages[0].expert_vram < tp_off.stages[0].expert_total &&
+              tp_off.stages[0].kv_ram_pages == 0,
+          "#73: TP+EP with --kv-ram=0 cannot fit 100% experts at 3x28K F16 KV on 4x16GB V100");
+
+    // 4b. With Auto (allow_tp_kv_ram_auto=true): decouples overflow KV to host RAM -> 100% expert residency!
+    auto in_auto = in;
+    in_auto.kv_ram_policy = vx::KvRamPolicy::Auto;
+    in_auto.allow_tp_kv_ram_auto = true;
+    const auto tp_auto = vx::multi::plan_tp_ep(in_auto, {0, 1, 2, 3});
+    check(tp_auto.fits && tp_auto.stages.size() == 4 &&
+              tp_auto.stages[0].expert_vram == tp_auto.stages[0].expert_total &&
+              tp_auto.stages[0].kv_ram_pages > 0 && tp_auto.stages[0].kv_vram_pages >= 3 &&
+              tp_auto.stages[0].kv_vram_pages == tp_auto.stages[3].kv_vram_pages &&
+              tp_auto.stages[0].kv_ram_pages == tp_auto.stages[3].kv_ram_pages &&
+              tp_auto.startup.has_value() && tp_auto.startup->feasible &&
+              tp_auto.startup->placement.kv_ram > 0,
+          "#73: TP+EP Auto KvTier::Ram decoupling preserves 100% expert residency & lockstep pages across 4x V100");
+
+    // 4c. Explicit --kv-ram-gb 12.0 works even at 4 slots x 32768 ctx!
+    auto in_4x32 = in;
+    in_4x32.context = 32768;
+    in_4x32.requests = 4;
+    in_4x32.kv_per_qsa_layer = (26112ULL * 32768ULL * 4ULL) / 12ULL;
+    in_4x32.kv_ix_per_qsa_layer = (3072ULL * 32768ULL * 4ULL) / 12ULL;
+    in_4x32.state_per_gdn_layer = (117'600'000ULL * 4ULL) / 36ULL;
+    in_4x32.startup_budget->ledger.ctx = 32768;
+    in_4x32.startup_budget->ledger.requests = 4;
+    in_4x32.kv_ram_policy = vx::KvRamPolicy::ForceOn;
+    in_4x32.kv_ram_gb = 12.0;
+    const auto tp_4x32 = vx::multi::plan_tp_ep(in_4x32, {0, 1, 2, 3});
+    check(tp_4x32.fits && tp_4x32.stages[0].expert_vram == tp_4x32.stages[0].expert_total &&
+              tp_4x32.stages[0].kv_ram_pages > 0 &&
+              4ULL * tp_4x32.stages[0].kv_ram_bytes <= 12'000'000'000ULL,
+          "#73: TP+EP --kv-ram-gb 12 unlocks --slots 4 --ctx 32768 with 100% expert VRAM residency");
+
+    // 4d. Tight --kv-ram-gb 0.1 must NOT exceed cap silently
+    auto in_tiny = in_4x32;
+    in_tiny.kv_ram_gb = 0.1;
+    const auto tp_tiny = vx::multi::plan_tp_ep(in_tiny, {0, 1, 2, 3});
+    check(tp_tiny.stages.empty() || tp_tiny.stages[0].kv_ram_pages == 0,
+          "#73: TP+EP refuses to silently exceed explicit --kv-ram-gb cap");
+  }
+
+  std::puts("[PASS] 12/12 v1.2.3 (#73) Partial flat PLE head pinning, compact CLOCK hash, TP+EP KvTier::Ram decoupling, and QD=32 defaults");
+}
+
 }  // namespace
 
 int main() {
@@ -1411,6 +1665,7 @@ int main() {
 #endif
   test_v122_gemma4_fitq1_moe_routing_and_binding();
   test_v122_mistral5_vtq_hybrid_kv_invariants();
+  test_v123_low_ram_ple_tp_kv();
 
   if (g_fails > 0) {
     std::fprintf(stderr, "vx-realworld-hardening-fixture: %d/%d checks FAILED\n", g_fails, g_checks);

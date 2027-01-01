@@ -18,6 +18,7 @@
 #include "kern/registry.h"
 #include "plan/hw_profile.h"
 #include "plan/ledger.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
 #include "spec/dmtp_policy.h"
@@ -545,6 +546,7 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
     ledger.dense += stage.dense;
     ledger.mtp_bytes += stage.mtp;
     ledger.workspace_bytes += stage.fixed + stage.tree + stage.workspace;
+    placement.kv_ram = sat_add_u64(placement.kv_ram, stage.kv_ram_bytes);
     placement.expert_vram = std::min(ledger.routed_expert, sat_add_u64(placement.expert_vram, stage.expert_vram));
     const uint64_t nonresident = stage.expert_total - stage.expert_vram;
     const double stage_ram = in.expert_ram_caps_gb.empty() ? cfg.expert_ram_gb : in.expert_ram_caps_gb.at(static_cast<size_t>(stage.card));
@@ -987,6 +989,9 @@ std::string PlanOut::describe(const PlanIn& in) const {
     s += std::format("\n    dev {} ({:.1f} GB) | {:.2f} + {:.2f} + {:.2f} + {:.2f} + {:.2f} + {:.2f} = {:.2f} | {:.2f} / {:.2f}", c.device, c.vram / 1e9,
                      st.fixed / 1e9, st.dense / 1e9, st.state / 1e9, st.tree / 1e9, st.mtp / 1e9, st.workspace / 1e9,
                      (st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace) / 1e9, st.expert_vram / 1e9, st.expert_total / 1e9);
+    if (st.kv_ram_pages > 0) {
+      s += std::format(" [KV-RAM {:.2f} GB: {}v+{}r pg]", st.kv_ram_bytes / 1e9, st.kv_vram_pages, st.kv_ram_pages);
+    }
   }
   if (!stages.empty()) {
     const bool full_res = all_stages_full_resident(*this);
@@ -1106,8 +1111,13 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
   }
   const auto shape = plan::state_shape(mb);
   const auto sb = plan::state_bytes(shape, sc);
+  in.kv_page_tokens = sc.kv_page;
   if (shape.n_qsa) {
     in.kv_per_qsa_layer = sb.kv_per_request * static_cast<uint64_t>(requests) / static_cast<uint64_t>(shape.n_qsa);
+    const uint64_t ix_per_tok = std::min(plan::state_indexer_bytes_per_token(shape, sc), sb.kv_per_token);
+    in.kv_ix_per_qsa_layer =
+        ix_per_tok * static_cast<uint64_t>(std::max(0, ctx)) * static_cast<uint64_t>(std::max(1, requests)) /
+        static_cast<uint64_t>(shape.n_qsa);
     in.indexer_ring_per_qsa_layer = sb.ring_per_request * static_cast<uint64_t>(requests) / static_cast<uint64_t>(shape.n_qsa);
   }
   in.ple_history_bytes = sb.ple_per_request * static_cast<uint64_t>(requests);
@@ -1141,6 +1151,25 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     } else {
       cfg.ple_cache_gb = parse_double_strict(ple_raw, "--ple-cache-gb");
     }
+    if (options.count("ple-ram-gb")) {
+      const std::string pr_raw = get("ple-ram-gb", "auto");
+      if (pr_raw == "auto" || pr_raw == "AUTO") {
+        cfg.ple_ram_gb = -1.0;
+        cfg.ple_ram_explicit = false;
+      } else {
+        cfg.ple_ram_gb = parse_double_strict(pr_raw, "--ple-ram-gb");
+        cfg.ple_ram_explicit = true;
+      }
+    }
+    if (options.count("kv-ram-gb")) {
+      const std::string kr_raw = get("kv-ram-gb", "auto");
+      if (kr_raw == "auto" || kr_raw == "AUTO") {
+        cfg.kv_ram_gb = -1.0;
+      } else {
+        cfg.kv_ram_gb = parse_double_strict(kr_raw, "--kv-ram-gb");
+      }
+    }
+    cfg.kv_ram_policy = plan::resolve_cli_kv_ram(options);
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
     if (options.count("ple-lock")) cfg.ple_lock = get("ple-lock", "1") != "0";
     if (options.count("mode")) {
@@ -1202,8 +1231,14 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   }
   const auto shape = plan::state_shape(mb);
   const auto state_budget = plan::state_bytes(shape, state);
-  if (shape.n_qsa)
+  in.kv_page_tokens = state.kv_page;
+  if (shape.n_qsa) {
     in.kv_per_qsa_layer = state_budget.kv_per_request * static_cast<uint64_t>(in.requests) / static_cast<uint64_t>(shape.n_qsa);
+    const uint64_t ix_per_tok = std::min(plan::state_indexer_bytes_per_token(shape, state), state_budget.kv_per_token);
+    in.kv_ix_per_qsa_layer =
+        ix_per_tok * static_cast<uint64_t>(std::max(0, in.context)) * static_cast<uint64_t>(std::max(1, in.requests)) /
+        static_cast<uint64_t>(shape.n_qsa);
+  }
   budget.ledger = state.kv_mode.has_value() ? plan::inputs_from_model(mb, *state.kv_mode)
                                             : plan::inputs_from_model(mb, state.kv_k_bytes, state.kv_v_bytes);
   budget.ledger.kv_bytes_per_token = state_budget.kv_per_token;  // includes the existing q8 scale term
@@ -1248,8 +1283,25 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
     fail("s7: startup hit threshold must be in [0,1]");
   budget.expert_ram_gb = ram_gb;
   budget.expert_vram_track_override = s3.count("vram_gb") != 0;
-  budget.ple_row_cache = cfg.ple_direct;
-  budget.ple_ram = cfg.ple_direct ? std::min(budget.ledger.ple_table, static_cast<uint64_t>(cfg.ple_cache_gb * 1e9)) : 0;
+  budget.ple_row_cache = cfg.ple_direct || (cfg.ple_ram_explicit && cfg.ple_ram_gb >= 0.0 &&
+                                            static_cast<uint64_t>(cfg.ple_ram_gb * 1e9) < budget.ledger.ple_table);
+  const double eff_ple_budget_gb = (cfg.ple_ram_explicit && cfg.ple_ram_gb >= 0.0) ? cfg.ple_ram_gb : cfg.ple_cache_gb;
+  budget.ple_ram = budget.ple_row_cache
+                       ? std::min(budget.ledger.ple_table, static_cast<uint64_t>(std::max(0.0, eff_ple_budget_gb) * 1e9))
+                       : 0;
+  in.kv_ram_policy = (cfg.kv_ram_policy != KvRamPolicy::Unset) ? cfg.kv_ram_policy : plan::resolve_cli_kv_ram(options);
+  in.kv_ram_gb = cfg.kv_ram_gb;
+  if (in.kv_ram_gb < 0.0 && in.kv_ram_policy != KvRamPolicy::ForceOff) {
+    if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
+      const double v = parse_double_strict(ekg, "VX_KV_RAM_GB");
+      if (v < 0.0 || v > 1e6) fail("VX_KV_RAM_GB {}: expected in [0, 1000000]", v);
+      in.kv_ram_gb = v;
+    }
+  }
+  if (in.kv_ram_gb == 0.0) in.kv_ram_policy = KvRamPolicy::ForceOff;
+  else if (in.kv_ram_gb > 0.0 && in.kv_ram_policy != KvRamPolicy::ForceOff) in.kv_ram_policy = KvRamPolicy::ForceOn;
+  in.host_ram_avail_bytes = budget.ledger.ram_available ? budget.ledger.ram_available : budget.ledger.ram_total;
+  in.allow_tp_kv_ram_auto = (in.kv_ram_policy != KvRamPolicy::ForceOff) && (in.host_ram_avail_bytes > 0);
   const std::string tier = s3.count("tier") ? s3.at("tier") : "auto";
   const bool s3_off = s3.count("off") && s3.at("off") != "0" && s3.at("off") != "false";
   const bool s3_enabled = !s3_off && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
@@ -1339,7 +1391,10 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   const bool has_ple = (in.ple_layer >= layer_begin && in.ple_layer < layer_end);
   uint64_t dense_repl = has_ple ? in.ple_bytes : 0;
   uint64_t dense_sh = 0;
-  uint64_t state_all = has_ple ? in.ple_history_bytes : 0;
+  uint64_t non_kv_state_all = has_ple ? in.ple_history_bytes : 0;
+  uint64_t full_kv_only_rank = 0;
+  uint64_t full_ix_rank = 0;
+  int n_qsa_span = 0;
   uint64_t experts_all = 0;
   uint64_t tree_scratch_all = 0;
   double routed_active_bytes = 0.0;
@@ -1354,15 +1409,20 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     }
     experts_all += L.experts;
     if (L.qsa) {
-      state_all += (in.kv_per_qsa_layer + static_cast<uint64_t>(kv_div) - 1) / static_cast<uint64_t>(kv_div) +
-                   in.indexer_ring_per_qsa_layer;
+      ++n_qsa_span;
+      const uint64_t layer_ix = std::min(in.kv_ix_per_qsa_layer, in.kv_per_qsa_layer);
+      const uint64_t layer_kv_only = in.kv_per_qsa_layer - layer_ix;
+      full_kv_only_rank += (layer_kv_only + static_cast<uint64_t>(kv_div) - 1) / static_cast<uint64_t>(kv_div);
+      full_ix_rank += layer_ix;
+      non_kv_state_all += in.indexer_ring_per_qsa_layer;
     } else {
-      state_all += tp_dense_on ? ((in.state_per_gdn_layer + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K))
-                               : in.state_per_gdn_layer;
+      non_kv_state_all += tp_dense_on ? ((in.state_per_gdn_layer + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K))
+                                      : in.state_per_gdn_layer;
     }
     tree_scratch_all += L.tree_scratch;
     routed_active_bytes += static_cast<double>(L.blob) * static_cast<double>(std::max(1, in.n_used));
   }
+  const uint64_t state_all = non_kv_state_all + full_ix_rank + full_kv_only_rank;
   // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves 30/64 = 46.875% of
   // BF16 HC down/up tensors only). Use exact BF16 savings from GGUF metadata when available so models whose HC tensors
   // are already quantized (e.g. FITQ models with Q8_0 HC -> 0.000 GB saved) do not receive phantom VRAM headroom that
@@ -1449,6 +1509,21 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
 
   uint64_t min_card_vram = std::numeric_limits<uint64_t>::max(), max_card_vram = 0;
   double min_card_spd = 1e9, max_card_spd = 0.0;
+  std::vector<uint64_t> held_no_kv_only(static_cast<size_t>(K), 0);
+  std::vector<uint64_t> avail_exps_no_kv(static_cast<size_t>(K), 0);
+  auto apply_exp_cap = [&](int c_idx, uint64_t raw_avail) -> uint64_t {
+    if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size()) {
+      const double cap = in.expert_vram_caps_gb[static_cast<size_t>(c_idx)];
+      if (std::isfinite(cap) && cap >= 0.0) {
+        const double scaled = cap * 1e9;
+        const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : static_cast<uint64_t>(scaled);
+        return std::min<uint64_t>(raw_avail, cap_b);
+      }
+    }
+    return raw_avail;
+  };
   for (int k = 0; k < K; ++k) {
     const int c_idx = order[static_cast<size_t>(k)];
     const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
@@ -1504,25 +1579,17 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
         st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/true);
       }
     }
-    const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
-    if (held >= cd.vram) {
+    held_no_kv_only[static_cast<size_t>(k)] =
+        st.fixed + st.dense + non_kv_state_all + full_ix_rank + st.tree + st.mtp + st.workspace;
+    if (held_no_kv_only[static_cast<size_t>(k)] >= cd.vram) {
       out.fits = false;
       out.why = std::format("tp_ep rank {} (dev {}) held {:.2f} GB exceeds VRAM {:.2f} GB",
-                            k, cd.device, held / 1e9, cd.vram / 1e9);
+                            k, cd.device, (held_no_kv_only[static_cast<size_t>(k)] + full_kv_only_rank) / 1e9, cd.vram / 1e9);
       return out;
     }
-    uint64_t avail_exp = cd.vram - held;
-    if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size()) {
-      const double cap = in.expert_vram_caps_gb[static_cast<size_t>(c_idx)];
-      if (std::isfinite(cap) && cap >= 0.0) {
-        const double scaled = cap * 1e9;
-        const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
-                                   ? std::numeric_limits<uint64_t>::max()
-                                   : static_cast<uint64_t>(scaled);
-        avail_exp = std::min<uint64_t>(avail_exp, cap_b);
-      }
-    }
-    avail_exps[static_cast<size_t>(k)] = avail_exp;
+    avail_exps_no_kv[static_cast<size_t>(k)] = apply_exp_cap(c_idx, cd.vram - held_no_kv_only[static_cast<size_t>(k)]);
+    const uint64_t held_full = held_no_kv_only[static_cast<size_t>(k)] + full_kv_only_rank;
+    avail_exps[static_cast<size_t>(k)] = (cd.vram > held_full) ? apply_exp_cap(c_idx, cd.vram - held_full) : 0ull;
     draft_stages.push_back(st);
   }
 
@@ -1531,6 +1598,133 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   const bool is_hetero_ep = !explicit_ord_share.empty() ||
                             (max_card_vram > 0 && static_cast<double>(min_card_vram) < 0.85 * static_cast<double>(max_card_vram)) ||
                             (max_card_spd > 0.0 && min_card_spd < 0.85 * max_card_spd);
+
+  // VoltaXceed#73: Decouple host-RAM KV (KvTier::Ram) from per-rank expert VRAM budget under TP+EP so
+  // --parallel tp_ep + --kv-ram / --kv-ram-gb (or Auto on tight VRAM) preserves 100% per-rank expert residency
+  // while placing overflow KV pages in zero-copy pinned host RAM in lockstep across all K ranks.
+  auto check_all_vram_fits_exp = [&]() -> bool {
+    for (int k = 0; k < K; ++k) {
+      const CardIn& cd = in.cards[static_cast<size_t>(order[static_cast<size_t>(k)])];
+      if (held_no_kv_only[static_cast<size_t>(k)] + full_kv_only_rank >= cd.vram) return false;
+    }
+    if (!is_hetero_ep) {
+      for (int k = 0; k < K; ++k) {
+        const uint64_t need = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
+        if (avail_exps[static_cast<size_t>(k)] < need) return false;
+      }
+      return true;
+    }
+    uint64_t sum_avail = 0;
+    for (uint64_t a : avail_exps) sum_avail += a;
+    return sum_avail >= experts_all;
+  };
+  const bool all_vram_fits_exp = check_all_vram_fits_exp();
+  const bool kv_ram_force = (in.kv_ram_policy == KvRamPolicy::ForceOn) || (in.kv_ram_gb > 0.0);
+  const bool kv_ram_auto = (in.kv_ram_policy == KvRamPolicy::Auto) && in.allow_tp_kv_ram_auto && !all_vram_fits_exp;
+  const bool kv_ram_allowed = (in.kv_ram_policy != KvRamPolicy::ForceOff) && (in.kv_ram_gb != 0.0) &&
+                              full_kv_only_rank > 0 && n_qsa_span > 0 && in.context > 0 && in.requests > 0;
+  if (kv_ram_allowed && (kv_ram_force || kv_ram_auto)) {
+    const int reqs = std::max(1, in.requests);
+    const int pg_tok = std::max(1, in.kv_page_tokens);
+    const int64_t total_pages = static_cast<int64_t>(reqs) * static_cast<int64_t>((in.context + pg_tok - 1) / pg_tok);
+    if (total_pages > reqs) {
+      std::vector<uint64_t> exp_need(static_cast<size_t>(K), 0);
+      if (!is_hetero_ep) {
+        for (int k = 0; k < K; ++k)
+          exp_need[static_cast<size_t>(k)] = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
+      } else {
+        const auto sh = compute_vram_capped_expert_weights(avail_exps_no_kv, rank_speeds, experts_all, explicit_ord_share);
+        uint64_t assigned = 0;
+        for (int k = 0; k < K; ++k) {
+          if (k == K - 1) exp_need[static_cast<size_t>(k)] = experts_all > assigned ? (experts_all - assigned) : 0ull;
+          else {
+            const uint64_t want = static_cast<uint64_t>(std::llround(static_cast<double>(experts_all) * sh[static_cast<size_t>(k)]));
+            const uint64_t rem = experts_all > assigned ? (experts_all - assigned) : 0ull;
+            exp_need[static_cast<size_t>(k)] = std::min(want, rem);
+            assigned += exp_need[static_cast<size_t>(k)];
+          }
+        }
+      }
+      uint64_t min_vram_for_kv = std::numeric_limits<uint64_t>::max();
+      for (int k = 0; k < K; ++k) {
+        const CardIn& cd = in.cards[static_cast<size_t>(order[static_cast<size_t>(k)])];
+        const uint64_t need_b = held_no_kv_only[static_cast<size_t>(k)] + exp_need[static_cast<size_t>(k)];
+        min_vram_for_kv = std::min<uint64_t>(min_vram_for_kv, cd.vram > need_b ? (cd.vram - need_b) : 0ull);
+      }
+      const uint64_t kv_only_per_page =
+          std::max<uint64_t>(1ULL, (full_kv_only_rank + static_cast<uint64_t>(total_pages) - 1ULL) /
+                                       static_cast<uint64_t>(total_pages));
+      // Reserve +1 sink page in VRAM alongside usable_pages to match alloc_state().
+      if (min_vram_for_kv >= static_cast<uint64_t>(reqs + 1) * kv_only_per_page) {
+        const int64_t max_fit_vram_pages =
+            std::min<int64_t>(total_pages - 1, static_cast<int64_t>(min_vram_for_kv / kv_only_per_page) - 1);
+        uint64_t host_safe_ram = std::numeric_limits<uint64_t>::max();
+        if (in.host_ram_avail_bytes > 0) {
+          const double avail_gb = static_cast<double>(in.host_ram_avail_bytes) / 1e9;
+          const uint64_t margin_b = static_cast<uint64_t>(platform::ram_margin_gb(avail_gb) * 1e9);
+          const uint64_t embd_b = in.startup_budget ? in.startup_budget->ledger.token_embd : 0ull;
+          const uint64_t floor_b = margin_b + embd_b + 1'500'000'000ULL;
+          host_safe_ram = in.host_ram_avail_bytes > floor_b ? (in.host_ram_avail_bytes - floor_b) : 0ull;
+        }
+        uint64_t max_kv_ram_bytes = std::numeric_limits<uint64_t>::max();
+        if (in.kv_ram_gb > 0.0) {
+          const uint64_t req_b = static_cast<uint64_t>(in.kv_ram_gb * 1e9);
+          max_kv_ram_bytes = (in.host_ram_avail_bytes > 0)
+                                 ? std::min<uint64_t>(req_b, in.host_ram_avail_bytes > (2ULL << 30)
+                                                                 ? (in.host_ram_avail_bytes - (2ULL << 30))
+                                                                 : 0ull)
+                                 : req_b;
+        } else if (in.host_ram_avail_bytes > 0) {
+          max_kv_ram_bytes = static_cast<uint64_t>(static_cast<double>(host_safe_ram) * 0.65);
+        }
+        int64_t fit_vram_pages = max_fit_vram_pages;
+        if (kv_ram_force && all_vram_fits_exp) {
+          const int64_t want_lean = std::clamp<int64_t>(static_cast<int64_t>(reqs) * 4, reqs, max_fit_vram_pages);
+          if (max_kv_ram_bytes < std::numeric_limits<uint64_t>::max()) {
+            const uint64_t cluster_page_b = static_cast<uint64_t>(K) * kv_only_per_page;
+            const int64_t max_ram_pg = cluster_page_b > 0 ? static_cast<int64_t>(max_kv_ram_bytes / cluster_page_b) : 0;
+            fit_vram_pages = std::clamp<int64_t>(std::max<int64_t>(want_lean, total_pages - max_ram_pg), reqs, max_fit_vram_pages);
+          } else {
+            fit_vram_pages = want_lean;
+          }
+        }
+        const int64_t need_ram_pages = total_pages - fit_vram_pages;
+        if (need_ram_pages > 0) {
+          const uint64_t per_rank_ram_b = static_cast<uint64_t>(need_ram_pages) * kv_only_per_page;
+          const uint64_t cluster_ram_b = static_cast<uint64_t>(K) * per_rank_ram_b;
+          if (cluster_ram_b <= max_kv_ram_bytes) {
+            const uint64_t vram_kv_only_b = static_cast<uint64_t>(fit_vram_pages + 1) * kv_only_per_page;
+            for (int k = 0; k < K; ++k) {
+              const int c_idx = order[static_cast<size_t>(k)];
+              const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
+              StagePlan& st = draft_stages[static_cast<size_t>(k)];
+              st.kv_vram_pages = static_cast<int>(fit_vram_pages);
+              st.kv_ram_pages = static_cast<int>(need_ram_pages);
+              st.kv_ram_bytes = per_rank_ram_b;
+              st.state = non_kv_state_all + full_ix_rank + vram_kv_only_b;
+              const uint64_t held_now = held_no_kv_only[static_cast<size_t>(k)] + vram_kv_only_b;
+              avail_exps[static_cast<size_t>(k)] = (cd.vram > held_now) ? apply_exp_cap(c_idx, cd.vram - held_now) : 0ull;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Final per-rank held check after optional KvTier::Ram decoupling.
+  for (int k = 0; k < K; ++k) {
+    const int c_idx = order[static_cast<size_t>(k)];
+    const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
+    const StagePlan& st = draft_stages[static_cast<size_t>(k)];
+    const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
+    if (held >= cd.vram) {
+      out.fits = false;
+      out.why = std::format("tp_ep rank {} (dev {}) held {:.2f} GB exceeds VRAM {:.2f} GB",
+                            k, cd.device, held / 1e9, cd.vram / 1e9);
+      return out;
+    }
+  }
+
   std::vector<double> ep_shares(static_cast<size_t>(K), 1.0 / static_cast<double>(K));
   if (is_hetero_ep) {
     ep_shares = compute_vram_capped_expert_weights(avail_exps, rank_speeds, experts_all, explicit_ord_share);
@@ -2899,6 +3093,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   }
   const std::vector<double> gpu_share_opt = parse_gpu_share_str(get("gpu-share", ""));
   std::vector<std::pair<int, int>> ranges;
+  std::vector<StagePlan> chosen_plans;
   std::vector<int> chosen_order(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) chosen_order[static_cast<size_t>(i)] = i;
   probe::Options po;
@@ -3321,6 +3516,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       pc.mode = ParallelMode::Hybrid;
       chosen_order.clear();
       ranges.clear();
+      chosen_plans = opt_plan.stages;
       for (const auto& st : opt_plan.stages) {
         chosen_order.push_back(st.card);
         ranges.emplace_back(st.layer_begin, st.layer_end);
@@ -3340,6 +3536,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
       chosen_order.clear();
       ranges.clear();
+      chosen_plans = peer_p.stages;
       for (const auto& st : peer_p.stages) {
         chosen_order.push_back(st.card);
         ranges.emplace_back(st.layer_begin, st.layer_end);
@@ -3357,11 +3554,11 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
           const auto& st = tp_p.stages[rk];
           if (st.expert_vram < st.expert_total) {
             const auto& cd = in.cards[static_cast<size_t>(st.card)];
-            fail("--parallel tp_ep requires full per-rank VRAM residency, but rank {} (dev {}) fits only {:.2f}/{:.2f} GB of its expert slice (expert_vram < expert_total); use --parallel pp or --parallel auto",
+            fail("--parallel tp_ep requires full per-rank VRAM residency, but rank {} (dev {}) fits only {:.2f}/{:.2f} GB of its expert slice (expert_vram < expert_total); use --kv-ram / --kv-ram-gb, --kv i8, --parallel pp, or --parallel auto",
                  rk, cd.device, st.expert_vram / 1e9, st.expert_total / 1e9);
           }
         }
-        fail("--parallel tp_ep requires full per-rank VRAM residency (expert_vram < expert_total); use --parallel pp or --parallel auto");
+        fail("--parallel tp_ep requires full per-rank VRAM residency (expert_vram < expert_total); use --kv-ram / --kv-ram-gb, --kv i8, --parallel pp, or --parallel auto");
       }
       pc.mode = ParallelMode::TpEp;
       if (!quiet_preselect) {
@@ -3369,6 +3566,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
       chosen_order.clear();
       ranges.clear();
+      chosen_plans = tp_p.stages;
       for (const auto& st : tp_p.stages) {
         chosen_order.push_back(st.card);
         ranges.emplace_back(st.layer_begin, st.layer_end);
@@ -3569,6 +3767,11 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       if (s.expert_vram_gb > 1e6) fail("--stage-expert-vram-gb {}: expected <= 1000000", s.expert_vram_gb);
     }
     if (!stage_ram.empty()) s.expert_ram_gb = stage_ram[card_idx];
+    if (k < chosen_plans.size()) {
+      s.kv_vram_pages = chosen_plans[k].kv_vram_pages;
+      s.kv_ram_pages = chosen_plans[k].kv_ram_pages;
+      s.kv_ram_bytes = chosen_plans[k].kv_ram_bytes;
+    }
     pc.stages.push_back(s);
   }
   {
