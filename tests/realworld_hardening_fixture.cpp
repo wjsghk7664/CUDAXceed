@@ -1638,6 +1638,106 @@ void test_v123_low_ram_ple_tp_kv() {
     const auto tp_tiny = vx::multi::plan_tp_ep(in_tiny, {0, 1, 2, 3});
     check(tp_tiny.stages.empty() || tp_tiny.stages[0].kv_ram_pages == 0,
           "#73: TP+EP refuses to silently exceed explicit --kv-ram-gb cap");
+
+    // 4e. Codex R1 #2: K=4 > kv_heads=2 (real VX-P6 kv_heads=2 + pooled indexer 1536 B/tok -> 2x physical KV)
+    //     evaluate_startup_budget must account for TP KV replication instead of rejecting feasible plans.
+    auto in_kvh2 = in_4x32;
+    in_kvh2.kv_heads = 2;
+    in_kvh2.kv_ix_per_qsa_layer = (1536ULL * 32768ULL * 4ULL) / 12ULL;
+    in_kvh2.startup_budget->ledger.kv_heads = 2;
+    in_kvh2.startup_budget->ledger.kv_ix_bytes_per_token = 1536ULL;
+    const auto tp_kvh2 = vx::multi::plan_tp_ep(in_kvh2, {0, 1, 2, 3});
+    check(tp_kvh2.fits && tp_kvh2.stages.size() == 4 &&
+              tp_kvh2.stages[0].expert_vram == tp_kvh2.stages[0].expert_total &&
+              tp_kvh2.stages[0].kv_ram_pages > 0 &&
+              tp_kvh2.startup.has_value() && tp_kvh2.startup->feasible &&
+              4ULL * tp_kvh2.stages[0].kv_ram_bytes <= 12'000'000'000ULL,
+          "#73-R1#2: 4x V100 TP+EP with kv_heads=2 (2x KV replication) passes startup budget feasibility");
+
+    // 4f. Codex R1 #3 & #6: VX_KV_RAM_PAGES cap honored in planner & VX_PAGED_KV=0 disables planner KV-RAM
+    auto set_env_local = [](const char* k, const char* v) {
+#if defined(_WIN32)
+      _putenv_s(k, v ? v : "");
+#else
+      if (v) setenv(k, v, 1);
+      else unsetenv(k);
+#endif
+    };
+    {
+      set_env_local("VX_KV_RAM_PAGES", "1");
+      auto in_env1 = in;
+      in_env1.cards.resize(2);
+      in_env1.cards[0].vram = 32ULL << 30;
+      in_env1.cards[1].vram = 32ULL << 30;
+      in_env1.requests = 1;
+      in_env1.context = 32768;
+      in_env1.kv_heads = 2;
+      in_env1.kv_per_qsa_layer = (26112ULL * 32768ULL) / 12ULL;
+      in_env1.kv_ix_per_qsa_layer = (1536ULL * 32768ULL) / 12ULL;
+      in_env1.kv_ram_policy = vx::KvRamPolicy::ForceOn;
+      in_env1.kv_ram_gb = 1.0;
+      in_env1.startup_budget.reset();
+      const auto tp_env1 = vx::multi::plan_tp_ep(in_env1, {0, 1});
+      set_env_local("VX_KV_RAM_PAGES", nullptr);
+      check(tp_env1.fits && tp_env1.stages.size() == 2 &&
+                tp_env1.stages[0].kv_ram_pages == 1 &&
+                tp_env1.stages[0].kv_vram_pages + tp_env1.stages[0].kv_ram_pages == 512,
+            "#73-R1#3: VX_KV_RAM_PAGES=1 is honored in plan_tp_ep while preserving full 512-page (32K) capacity");
+    }
+    {
+      set_env_local("VX_PAGED_KV", "0");
+      const auto tp_nopaged = vx::multi::plan_tp_ep(in_auto, {0, 1, 2, 3});
+      set_env_local("VX_PAGED_KV", nullptr);
+      check(tp_nopaged.stages.size() == 4 && tp_nopaged.stages[0].kv_ram_pages == 0,
+            "#73-R1#6: VX_PAGED_KV=0 disables planner KvTier::Ram in parity with Engine::alloc_state()");
+    }
+
+    // 4g. Codex R1 #4: Hybrid 2+2 dual TP+EP partitions explicit --kv-ram-gb across groups (sum <= budget)
+    {
+      auto in_hyb = in_4x32;
+      for (auto& c : in_hyb.cards) {
+        c.vram = 24ULL << 30;
+        c.p2p_bw_gbs = 12.0;
+      }
+      auto add_pair = [&](int a, int b, double bi_gbs) {
+        vx::probe::PairTopologyInfo pi{};
+        pi.dev_a = a;
+        pi.dev_b = b;
+        pi.topo = bi_gbs >= 50.0 ? vx::probe::PairTopo::NvLink : vx::probe::PairTopo::Phb;
+        pi.p2p_supported = true;
+        pi.p2p_atomic_supported = (bi_gbs >= 50.0);
+        pi.nvlink_active = (bi_gbs >= 50.0);
+        pi.p2p_bi_gbs = bi_gbs;
+        in_hyb.topo_pairs.push_back(pi);
+      };
+      add_pair(0, 1, 85.0);
+      add_pair(2, 3, 85.0);
+      for (int a : {0, 1})
+        for (int b : {2, 3}) add_pair(a, b, 12.0);
+      in_hyb.kv_ram_gb = 0.5;
+      in_hyb.startup_budget.reset();
+      const auto hyb = vx::multi::select_optimal_auto_plan(in_hyb, {0, 1, 2, 3}, /*allow_subset=*/false, /*allow_auto_tpep=*/true);
+      uint64_t sum_kv_ram = 0;
+      for (const auto& st : hyb.stages) sum_kv_ram += st.kv_ram_bytes;
+      check(hyb.fits && hyb.mode == vx::multi::ParallelMode::Hybrid && sum_kv_ram <= 500'000'000ULL,
+            "#73-R1#4: Hybrid 2+2 dual TP+EP honors total --kv-ram-gb 0.5 cap across all groups combined");
+    }
+
+    // 4h. Codex R1 #7: parse_optional_gb_or_auto handles auto, 0, positive, and rejects invalid strings
+    {
+      check(!vx::tier::parse_optional_gb_or_auto("auto", "VX_KV_RAM_GB").has_value(),
+            "#73-R1#7: parse_optional_gb_or_auto('auto') returns nullopt");
+      check(!vx::tier::parse_optional_gb_or_auto(" AUTO ", "VX_KV_RAM_GB").has_value(),
+            "#73-R1#7: parse_optional_gb_or_auto(' AUTO ') returns nullopt");
+      const auto v0 = vx::tier::parse_optional_gb_or_auto("0", "VX_KV_RAM_GB");
+      const auto v12 = vx::tier::parse_optional_gb_or_auto("12.5", "VX_KV_RAM_GB");
+      check(v0.has_value() && *v0 == 0.0 && v12.has_value() && *v12 == 12.5,
+            "#73-R1#7: parse_optional_gb_or_auto parses 0 and positive GB values");
+      bool bad_threw = false;
+      try { (void)vx::tier::parse_optional_gb_or_auto("notanumber", "VX_KV_RAM_GB"); }
+      catch (...) { bad_threw = true; }
+      check(bad_threw, "#73-R1#7: parse_optional_gb_or_auto throws fail-closed on invalid input");
+    }
   }
 
   std::puts("[PASS] 12/12 v1.2.3 (#73) Partial flat PLE head pinning, compact CLOCK hash, TP+EP KvTier::Ram decoupling, and QD=32 defaults");

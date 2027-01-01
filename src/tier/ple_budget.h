@@ -6,7 +6,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +16,32 @@
 #include "core/error.h"
 
 namespace vx::tier {
+
+// Shared parser for optional GB budget values accepting "auto" (std::nullopt) or a finite number in [0, 1e6].
+inline std::optional<double> parse_optional_gb_or_auto(std::string_view raw, const char* src) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string_view trimmed = raw.substr(b, e - b);
+  if (trimmed.empty()) fail("{}: empty value (expected non-negative GB or 'auto')", src);
+  std::string lo;
+  lo.reserve(trimmed.size());
+  for (unsigned char ch : trimmed) lo.push_back(static_cast<char>(std::tolower(ch)));
+  if (lo == "auto") return std::nullopt;
+  const std::string s(trimmed);
+  char* end = nullptr;
+  const double v = std::strtod(s.c_str(), &end);
+  if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0 || v > 1e6) {
+    fail("{}: invalid value '{}' (expected number in [0, 1000000] or 'auto')", src, s);
+  }
+  return v;
+}
+
+// Single source of truth for paged KV enablement shared between split_plan and Engine::alloc_state().
+inline bool env_paged_kv_enabled() noexcept {
+  const char* env_pkv = std::getenv("VX_PAGED_KV");
+  return !env_pkv || !*env_pkv || std::atoi(env_pkv) != 0;
+}
 
 struct PinnedRange {
   uint64_t row_begin = 0;   // inclusive row index in [0, n_rows)

@@ -26,6 +26,7 @@
 #include "spec/dflash2_bridge.h"
 #endif
 #include "spec/stage_attachment.h"
+#include "tier/ple_budget.h"
 
 namespace vx::multi {
 namespace {
@@ -523,6 +524,53 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
   ledger.cards.clear();
   ledger.dense = ledger.mtp_bytes = ledger.workspace_bytes = 0;
   ledger.per_card_fixed = 0;
+  ledger.kv_heads = std::max(1, in.kv_heads);
+  if (ledger.kv_ix_bytes_per_token == 0 && in.kv_ix_per_qsa_layer > 0 && in.context > 0 && in.requests > 0) {
+    uint64_t n_qsa_total = 0;
+    for (const auto& L : in.layers) {
+      if (L.qsa) ++n_qsa_total;
+    }
+    if (n_qsa_total > 0) {
+      const uint64_t denom = static_cast<uint64_t>(in.context) * static_cast<uint64_t>(in.requests);
+      const uint64_t ix_tok = (n_qsa_total * in.kv_ix_per_qsa_layer + denom - 1ULL) / denom;
+      ledger.kv_ix_bytes_per_token = std::min(ledger.kv_bytes_per_token, ix_tok);
+    }
+  }
+  if (out.mode == ParallelMode::TpEp && out.stages.size() > 1) {
+    ledger.tp_ep = true;
+  } else if (out.mode == ParallelMode::Hybrid && out.stages.size() > 1 && ledger.kv_bytes_per_token > 0) {
+    uint64_t n_qsa_total = 0;
+    for (const auto& L : in.layers) {
+      if (L.qsa) ++n_qsa_total;
+    }
+    if (n_qsa_total > 0) {
+      const uint64_t ix_tok = std::min(ledger.kv_ix_bytes_per_token, ledger.kv_bytes_per_token);
+      const uint64_t kv_only_tok = ledger.kv_bytes_per_token - ix_tok;
+      uint64_t phys_tok = 0;
+      size_t si = 0;
+      while (si < out.stages.size()) {
+        size_t sj = si + 1;
+        while (sj < out.stages.size() &&
+               out.stages[sj].layer_begin == out.stages[si].layer_begin &&
+               out.stages[sj].layer_end == out.stages[si].layer_end) {
+          ++sj;
+        }
+        const uint64_t gw = static_cast<uint64_t>(sj - si);
+        uint64_t g_qsa = 0;
+        for (int l = out.stages[si].layer_begin; l < out.stages[si].layer_end && l < static_cast<int>(in.layers.size()); ++l) {
+          if (in.layers[static_cast<size_t>(l)].qsa) ++g_qsa;
+        }
+        if (g_qsa > 0) {
+          const uint64_t g_kv_only = (kv_only_tok * g_qsa + n_qsa_total - 1ULL) / n_qsa_total;
+          const uint64_t g_ix = (ix_tok * g_qsa + n_qsa_total - 1ULL) / n_qsa_total;
+          const uint64_t kv_div = std::min<uint64_t>(gw, static_cast<uint64_t>(std::max(1, in.kv_heads)));
+          phys_tok += gw * ((g_kv_only + kv_div - 1ULL) / kv_div + g_ix);
+        }
+        si = sj;
+      }
+      if (phys_tok > ledger.kv_bytes_per_token) ledger.kv_bytes_per_token = phys_tok;
+    }
+  }
   plan::Candidate placement;
   placement.name = "configured S7 split [calculated]";
   placement.ple_ram = cfg.ple_ram;
@@ -1242,6 +1290,10 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   budget.ledger = state.kv_mode.has_value() ? plan::inputs_from_model(mb, *state.kv_mode)
                                             : plan::inputs_from_model(mb, state.kv_k_bytes, state.kv_v_bytes);
   budget.ledger.kv_bytes_per_token = state_budget.kv_per_token;  // includes the existing q8 scale term
+  budget.ledger.kv_heads = std::max(1, in.kv_heads);
+  if (shape.n_qsa) {
+    budget.ledger.kv_ix_bytes_per_token = std::min(plan::state_indexer_bytes_per_token(shape, state), state_budget.kv_per_token);
+  }
   budget.ledger.ctx = in.context; budget.ledger.requests = in.requests;
   budget.ledger.per_card_fixed = in.per_card_fixed;
   budget.ledger.hit_curve = in.hit;
@@ -1293,15 +1345,17 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   in.kv_ram_gb = cfg.kv_ram_gb;
   if (in.kv_ram_gb < 0.0 && in.kv_ram_policy != KvRamPolicy::ForceOff) {
     if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
-      const double v = parse_double_strict(ekg, "VX_KV_RAM_GB");
-      if (v < 0.0 || v > 1e6) fail("VX_KV_RAM_GB {}: expected in [0, 1000000]", v);
-      in.kv_ram_gb = v;
+      if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) in.kv_ram_gb = *parsed;
     }
   }
   if (in.kv_ram_gb == 0.0) in.kv_ram_policy = KvRamPolicy::ForceOff;
   else if (in.kv_ram_gb > 0.0 && in.kv_ram_policy != KvRamPolicy::ForceOff) in.kv_ram_policy = KvRamPolicy::ForceOn;
+  if (!tier::env_paged_kv_enabled() && (in.kv_ram_policy == KvRamPolicy::ForceOn || in.kv_ram_gb > 0.0)) {
+    fail("s7: --kv-ram / --kv-ram-gb requires paged KV (unset VX_PAGED_KV=0)");
+  }
   in.host_ram_avail_bytes = budget.ledger.ram_available ? budget.ledger.ram_available : budget.ledger.ram_total;
-  in.allow_tp_kv_ram_auto = (in.kv_ram_policy != KvRamPolicy::ForceOff) && (in.host_ram_avail_bytes > 0);
+  in.allow_tp_kv_ram_auto = tier::env_paged_kv_enabled() && (in.kv_ram_policy != KvRamPolicy::ForceOff) &&
+                            (in.host_ram_avail_bytes > 0);
   const std::string tier = s3.count("tier") ? s3.at("tier") : "auto";
   const bool s3_off = s3.count("off") && s3.at("off") != "0" && s3.at("off") != "false";
   const bool s3_enabled = !s3_off && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end();
@@ -1619,14 +1673,20 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
     return sum_avail >= experts_all;
   };
   const bool all_vram_fits_exp = check_all_vram_fits_exp();
+  const bool paged_kv_on = tier::env_paged_kv_enabled();
   const bool kv_ram_force = (in.kv_ram_policy == KvRamPolicy::ForceOn) || (in.kv_ram_gb > 0.0);
   const bool kv_ram_auto = (in.kv_ram_policy == KvRamPolicy::Auto) && in.allow_tp_kv_ram_auto && !all_vram_fits_exp;
-  const bool kv_ram_allowed = (in.kv_ram_policy != KvRamPolicy::ForceOff) && (in.kv_ram_gb != 0.0) &&
+  const bool kv_ram_allowed = paged_kv_on && (in.kv_ram_policy != KvRamPolicy::ForceOff) && (in.kv_ram_gb != 0.0) &&
                               full_kv_only_rank > 0 && n_qsa_span > 0 && in.context > 0 && in.requests > 0;
   if (kv_ram_allowed && (kv_ram_force || kv_ram_auto)) {
     const int reqs = std::max(1, in.requests);
     const int pg_tok = std::max(1, in.kv_page_tokens);
     const int64_t total_pages = static_cast<int64_t>(reqs) * static_cast<int64_t>((in.context + pg_tok - 1) / pg_tok);
+    int64_t env_ram_pages_cap = 0;
+    if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) {
+      const int64_t v = std::atoll(erp);
+      if (v > 0) env_ram_pages_cap = v;
+    }
     if (total_pages > reqs) {
       std::vector<uint64_t> exp_need(static_cast<size_t>(K), 0);
       if (!is_hetero_ep) {
@@ -1677,19 +1737,23 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
         } else if (in.host_ram_avail_bytes > 0) {
           max_kv_ram_bytes = static_cast<uint64_t>(static_cast<double>(host_safe_ram) * 0.65);
         }
+        int64_t max_ram_pg_allowed = total_pages;
+        if (max_kv_ram_bytes < std::numeric_limits<uint64_t>::max()) {
+          const uint64_t cluster_page_b = static_cast<uint64_t>(K) * kv_only_per_page;
+          max_ram_pg_allowed = std::min<int64_t>(
+              max_ram_pg_allowed, cluster_page_b > 0 ? static_cast<int64_t>(max_kv_ram_bytes / cluster_page_b) : 0);
+        }
+        if (env_ram_pages_cap > 0) {
+          max_ram_pg_allowed = std::min<int64_t>(max_ram_pg_allowed, env_ram_pages_cap);
+        }
         int64_t fit_vram_pages = max_fit_vram_pages;
         if (kv_ram_force && all_vram_fits_exp) {
           const int64_t want_lean = std::clamp<int64_t>(static_cast<int64_t>(reqs) * 4, reqs, max_fit_vram_pages);
-          if (max_kv_ram_bytes < std::numeric_limits<uint64_t>::max()) {
-            const uint64_t cluster_page_b = static_cast<uint64_t>(K) * kv_only_per_page;
-            const int64_t max_ram_pg = cluster_page_b > 0 ? static_cast<int64_t>(max_kv_ram_bytes / cluster_page_b) : 0;
-            fit_vram_pages = std::clamp<int64_t>(std::max<int64_t>(want_lean, total_pages - max_ram_pg), reqs, max_fit_vram_pages);
-          } else {
-            fit_vram_pages = want_lean;
-          }
+          fit_vram_pages = std::clamp<int64_t>(
+              std::max<int64_t>(want_lean, total_pages - max_ram_pg_allowed), reqs, max_fit_vram_pages);
         }
         const int64_t need_ram_pages = total_pages - fit_vram_pages;
-        if (need_ram_pages > 0) {
+        if (need_ram_pages > 0 && need_ram_pages <= max_ram_pg_allowed) {
           const uint64_t per_rank_ram_b = static_cast<uint64_t>(need_ram_pages) * kv_only_per_page;
           const uint64_t cluster_ram_b = static_cast<uint64_t>(K) * per_rank_ram_b;
           if (cluster_ram_b <= max_kv_ram_bytes) {
@@ -2220,6 +2284,21 @@ double plan_max_group_ms(const PlanOut& p) {
   return mx;
 }
 
+PlanIn slice_in_kv_ram_for_range(const PlanIn& in, int layer_begin, int layer_end) {
+  if (in.kv_ram_gb <= 0.0 || in.layers.empty()) return in;
+  int total_qsa = 0, span_qsa = 0;
+  for (int l = 0; l < static_cast<int>(in.layers.size()); ++l) {
+    if (!in.layers[static_cast<size_t>(l)].qsa) continue;
+    ++total_qsa;
+    if (l >= layer_begin && l < layer_end) ++span_qsa;
+  }
+  if (total_qsa <= 0 || span_qsa >= total_qsa) return in;
+  PlanIn sub = in;
+  sub.kv_ram_gb = in.kv_ram_gb * (static_cast<double>(span_qsa) / static_cast<double>(total_qsa));
+  if (sub.kv_ram_gb == 0.0) sub.kv_ram_policy = KvRamPolicy::ForceOff;
+  return sub;
+}
+
 PlanOut plan_dual_tpep_pair(const PlanIn& in, const std::vector<int>& isl_a, const std::vector<int>& isl_b) {
   PlanOut best;
   const int NL = static_cast<int>(in.layers.size());
@@ -2237,9 +2316,11 @@ PlanOut plan_dual_tpep_pair(const PlanIn& in, const std::vector<int>& isl_a, con
   };
   double best_obj = std::numeric_limits<double>::infinity();
   for (int cut = 1; cut < NL; ++cut) {
-    const PlanOut p0 = plan_tp_ep_range(in, isl_a, 0, cut, true, false);
+    const PlanIn in_a = slice_in_kv_ram_for_range(in, 0, cut);
+    const PlanOut p0 = plan_tp_ep_range(in_a, isl_a, 0, cut, true, false);
     if (!p0.fits || !all_stages_full_resident(p0)) continue;
-    const PlanOut p1 = plan_tp_ep_range(in, isl_b, cut, NL, false, true);
+    const PlanIn in_b = slice_in_kv_ram_for_range(in, cut, NL);
+    const PlanOut p1 = plan_tp_ep_range(in_b, isl_b, cut, NL, false, true);
     if (!p1.fits || !all_stages_full_resident(p1)) continue;
     const double sum_ms = p0.token_ms + p1.token_ms + hop;
     const double max_ms = std::max(p0.token_ms, p1.token_ms);
@@ -2282,7 +2363,8 @@ PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& pref
   };
   double best_obj = std::numeric_limits<double>::infinity();
   for (int cut = P; cut < NL; ++cut) {
-    const PlanOut p_suf = plan_tp_ep_range(in, isl, cut, NL, false, true);
+    const PlanIn in_suf = slice_in_kv_ram_for_range(in, cut, NL);
+    const PlanOut p_suf = plan_tp_ep_range(in_suf, isl, cut, NL, false, true);
     if (!p_suf.fits || !all_stages_full_resident(p_suf)) continue;
     const PlanOut p_pre = plan_prefix_dp(in, prefix_cards, cut, /*require_full_residency=*/!allow_prefix_offload);
     if (!p_pre.fits || (!allow_prefix_offload && !all_stages_full_resident(p_pre))) continue;
@@ -2339,7 +2421,8 @@ PlanOut plan_hybrid_prefix_dual_tpep(const PlanIn& in, const std::vector<int>& p
   // Precompute valid suffix cuts [c2, NL) on isl_b once (O(NL)).
   std::vector<PlanOut> suf_b(static_cast<size_t>(NL));
   for (int c2 = P + 1; c2 < NL; ++c2) {
-    PlanOut pb = plan_tp_ep_range(in, isl_b, c2, NL, false, true);
+    const PlanIn in_b = slice_in_kv_ram_for_range(in, c2, NL);
+    PlanOut pb = plan_tp_ep_range(in_b, isl_b, c2, NL, false, true);
     if (pb.fits && all_stages_full_resident(pb)) suf_b[static_cast<size_t>(c2)] = std::move(pb);
   }
   double best_obj = std::numeric_limits<double>::infinity();
@@ -2351,7 +2434,8 @@ PlanOut plan_hybrid_prefix_dual_tpep(const PlanIn& in, const std::vector<int>& p
     const double pre_free = min_free_gb(p_pre);
     for (int c2 = c1 + 1; c2 < NL; ++c2) {
       if (!suf_b[static_cast<size_t>(c2)].fits) continue;
-      const PlanOut p_mid = plan_tp_ep_range(in, isl_a, c1, c2, false, false);
+      const PlanIn in_mid = slice_in_kv_ram_for_range(in, c1, c2);
+      const PlanOut p_mid = plan_tp_ep_range(in_mid, isl_a, c1, c2, false, false);
       if (!p_mid.fits || !all_stages_full_resident(p_mid)) break;  // monotonic in c2
       const auto& p_end = suf_b[static_cast<size_t>(c2)];
       const double sum_ms = p_pre.token_ms + p_mid.token_ms + p_end.token_ms + hop0 + hop1;

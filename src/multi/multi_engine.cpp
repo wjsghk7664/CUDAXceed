@@ -38,6 +38,7 @@
 #include "platform/ram_probe.h"
 #include "probe/probe.h"
 #include "spec/stage_attachment.h"
+#include "tier/ple_budget.h"
 
 #define VX_S7CK(x)                                                                                                      \
   do {                                                                                                                  \
@@ -487,6 +488,25 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   std::map<int, int> dev_stage_counts;
   for (const auto& st : cfg_.stages) ++dev_stage_counts[st.device];
+  int total_qsa_layers = 0;
+  for (const auto knd : mb.kinds) {
+    if (knd == model::LayerKind::QSA) ++total_qsa_layers;
+  }
+  std::vector<int> group_qsa_layers(groups_.size(), 0);
+  for (size_t gi = 0; gi < groups_.size(); ++gi) {
+    const StageGroup& grp = groups_[gi];
+    int gq = 0;
+    for (int l = grp.layer_begin; l < grp.layer_end && l < static_cast<int>(mb.kinds.size()); ++l) {
+      if (mb.kinds[static_cast<size_t>(l)] == model::LayerKind::QSA) ++gq;
+    }
+    group_qsa_layers[gi] = gq;
+  }
+  double total_kv_ram_gb = cfg_.base.kv_ram_gb;
+  if (total_kv_ram_gb < 0.0 && cfg_.base.kv_ram_policy != KvRamPolicy::ForceOff) {
+    if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
+      if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) total_kv_ram_gb = *parsed;
+    }
+  }
   std::vector<gpu::Config> stage_configs;
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
@@ -500,6 +520,12 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     sc.shared_device = sc.shared_device || (dev_stage_counts[s.device] >= 2);
     sc.layer_begin = s.layer_begin;
     sc.layer_end = s.layer_end;
+    if (groups_.size() > 1 && total_kv_ram_gb > 0.0 && total_qsa_layers > 0) {
+      // Partition explicit process-wide --kv-ram-gb across PP/Hybrid groups by QSA layer share;
+      // Engine::alloc_state() then divides each group's share by its ep_world so total <= --kv-ram-gb.
+      sc.kv_ram_gb = total_kv_ram_gb *
+                     (static_cast<double>(group_qsa_layers[gi]) / static_cast<double>(total_qsa_layers));
+    }
     if (is_tp_rank) {
       sc.ep_rank = static_cast<int>(static_cast<size_t>(k) - grp.stage_begin);
       sc.ep_world = static_cast<int>(grp.world());
@@ -510,8 +536,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
       if (static_cast<size_t>(k) == grp.stage_begin) {
         uint64_t peer_kv_ram_b = 0;
-        for (size_t pk = grp.stage_begin + 1; pk < grp.stage_end; ++pk) {
-          peer_kv_ram_b += cfg_.stages[pk].kv_ram_bytes;
+        for (size_t pk = 0; pk < cfg_.stages.size(); ++pk) {
+          if (pk != static_cast<size_t>(k)) peer_kv_ram_b += cfg_.stages[pk].kv_ram_bytes;
         }
         sc.kv_ram_peer_reserve_bytes = peer_kv_ram_b;
       }

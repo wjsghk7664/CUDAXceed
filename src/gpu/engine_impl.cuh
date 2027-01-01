@@ -2523,6 +2523,22 @@ struct Engine::Impl {
     placement_planned = true;
   }
 
+  uint64_t explicit_ple_ram_reserve_bytes() const {
+    if (cfg.shared_ple_reader || ple_layer < 0 || !ple_tensor || ple_tensor->nbytes == 0) return 0ULL;
+    double eff_gb = cfg.ple_ram_gb;
+    bool is_explicit = cfg.ple_ram_explicit;
+    if (!is_explicit) {
+      if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
+        if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+          eff_gb = *parsed;
+          is_explicit = true;
+        }
+      }
+    }
+    if (!is_explicit || eff_gb <= 0.0) return 0ULL;
+    return std::min<uint64_t>(ple_tensor->nbytes, static_cast<uint64_t>(eff_gb * 1e9));
+  }
+
   void resolve_ple_residency() {
     if (!cfg.drop_file_cache && first_stage) {
       const auto* te_t = tensor("token_embd");
@@ -2554,14 +2570,8 @@ struct Engine::Impl {
     bool eff_ple_ram_explicit = cfg.ple_ram_explicit;
     if (!eff_ple_ram_explicit) {
       if (const char* env_pr = std::getenv("VX_PLE_RAM_GB"); env_pr && *env_pr) {
-        std::string sv(env_pr);
-        for (char& ch : sv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (sv != "auto") {
-          char* end = nullptr;
-          const double v = std::strtod(env_pr, &end);
-          if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0 || v > 1e6)
-            fail("gpu: invalid VX_PLE_RAM_GB='{}' (expected non-negative GB or 'auto')", env_pr);
-          eff_ple_ram_gb = v;
+        if (auto parsed = tier::parse_optional_gb_or_auto(env_pr, "VX_PLE_RAM_GB")) {
+          eff_ple_ram_gb = *parsed;
           eff_ple_ram_explicit = true;
         }
       }
@@ -2640,6 +2650,11 @@ struct Engine::Impl {
       bool use_budget_accounting = false;
 
       if (use_partial_budget) {
+        auto auto_ple_budget_gb = [&]() -> double {
+          const double hi = std::min(ple_table_gb, std::max(24.0, cfg.ple_cache_explicit ? cfg.ple_cache_gb : 0.0));
+          const double lo = std::min(hi, std::max(0.5, cfg.ple_cache_gb));
+          return std::clamp(headroom_gb * 0.65, lo, hi);
+        };
         double budget_gb = 0.0;
         if (eff_ple_ram_explicit) {
           budget_gb = std::min(eff_ple_ram_gb, ple_table_gb);
@@ -2649,9 +2664,7 @@ struct Engine::Impl {
             if (cfg.ple_cache_explicit) {
               budget_gb = std::min(ple_table_gb, cfg.ple_cache_gb);
             } else {
-              budget_gb = headroom_gb > 1.0
-                              ? std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0))
-                              : std::max(0.5, cfg.ple_cache_gb);
+              budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
             }
           } else if (spec.policy == tier::PlePinPolicy::Explicit) {
             uint64_t need_pin = 0;
@@ -2664,26 +2677,23 @@ struct Engine::Impl {
             const double cache_g = cfg.ple_cache_explicit ? cfg.ple_cache_gb : std::min(2.0, std::max(0.5, headroom_gb * 0.15));
             budget_gb = std::min(ple_table_gb, static_cast<double>(need_pin) / 1e9 + cache_g);
           } else {
-            budget_gb = headroom_gb > 1.0
-                            ? std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0))
-                            : std::max(0.5, cfg.ple_cache_gb);
+            budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
           }
         } else {
           // VoltaXceed#73 auto low-RAM partial residency: partition remaining host RAM headroom into
           // zero-overhead flat pinned trigram heads + compact flat-hashed CLOCK row cache for unpinned heads.
-          if (!s3_tier_ssd && !s3_ram_capped && headroom_gb > 2.0) {
-            budget_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
-          } else if (headroom_gb > 1.0) {
-            budget_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
-          } else {
-            budget_gb = std::max(0.5, cfg.ple_cache_gb);
-          }
+          budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
         }
         const uint64_t total_budget_b = static_cast<uint64_t>(std::max(0.0, budget_gb) * 1e9);
         const int64_t explicit_cache_b = cfg.ple_cache_explicit ? static_cast<int64_t>(cfg.ple_cache_gb * 1e9) : -1;
         const auto pplan = tier::plan_ple_partial_budget(
             total_budget_b, static_cast<uint64_t>(ple_row_bytes), n_rows, ple_off, ple_sizes,
             ple_heads_per, eff_pin_heads, explicit_cache_b);
+        if (eff_ple_ram_explicit && rp.avail > 0 && pplan.total_ram_bytes > eff_avail_b) {
+          fail("gpu: explicit --ple-ram-gb ({:.2f} GB) exceeds remaining available host RAM ({:.2f} GB); "
+               "lower --ple-ram-gb or --expert-ram-gb",
+               static_cast<double>(pplan.total_ram_bytes) / 1e9, avail_gb);
+        }
         pinned_ranges = pplan.pinned_ranges;
         cache_budget_bytes = pplan.cache_budget_bytes;
         use_budget_accounting = true;
@@ -2862,8 +2872,7 @@ struct Engine::Impl {
     const int R = cfg.max_requests;
     P.n_gdn = n_gdn;
     P.n_qsa = n_qsa;
-    const char* env_pkv = std::getenv("VX_PAGED_KV");
-    const bool paged_on = (!env_pkv || !*env_pkv || std::atoi(env_pkv) != 0) && n_qsa > 0;
+    const bool paged_on = tier::env_paged_kv_enabled() && n_qsa > 0;
     const bool qjl_on = kv_qjl_env_enabled();
     const size_t kv_elems_per_page = static_cast<size_t>(n_qsa) * D.page * D.kv_heads * D.hd;
     const size_t kv_only_page_bytes = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, kv_elems_per_page) +
@@ -2885,9 +2894,7 @@ struct Engine::Impl {
     double eff_kv_ram_gb = cfg.kv_ram_gb;
     if (eff_kv_ram_gb < 0.0 && kv_ram_env_on) {
       if (const char* ekg = std::getenv("VX_KV_RAM_GB"); ekg && *ekg) {
-        char* end = nullptr;
-        const double v = std::strtod(ekg, &end);
-        if (end && *end == '\0' && std::isfinite(v) && v >= 0.0 && v <= 1e6) eff_kv_ram_gb = v;
+        if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) eff_kv_ram_gb = *parsed;
       }
     }
     if (eff_kv_ram_gb == 0.0) {
@@ -2898,7 +2905,7 @@ struct Engine::Impl {
     }
     int64_t env_ram_pages = (kv_ram_env_on && cfg.kv_ram_pages > 0) ? static_cast<int64_t>(cfg.kv_ram_pages) : 0;
     const bool planned_ram_pages = (env_ram_pages > 0);
-    if (kv_ram_env_on) {
+    if (kv_ram_env_on && !planned_ram_pages) {
       if (const char* erp = std::getenv("VX_KV_RAM_PAGES"); erp && *erp) {
         const int64_t v = std::max<int64_t>(0, std::atoll(erp));
         if (v > 0) env_ram_pages = v;
@@ -3028,7 +3035,16 @@ struct Engine::Impl {
                   0, static_cast<int64_t>((0.12 * static_cast<double>(cfg.card.vram)) / static_cast<double>(pooled_page_bytes)));
             }
             ram_pages = std::min<int64_t>({want_ram, max_by_ram, max_by_pooled});
+            if (planned_ram_pages && ram_pages < want_ram) {
+              fail("gpu: [KV-RAM] planned {} pinned host KV-RAM pages ({:.1f} MB/rank) exceeds available host RAM "
+                   "budget ({:.1f} MB, {} pages); lower --slots/--ctx or raise --kv-ram-gb",
+                   want_ram, static_cast<double>(want_ram) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+                   static_cast<double>(kv_host_budget) / 1048576.0, ram_pages);
+            }
             if (ram_pages > 0 && total_pages <= usable_pages) total_pages = usable_pages + 1;
+          } else if (planned_ram_pages) {
+            fail("gpu: [KV-RAM] device {} does not support mapped host memory required by planned {} KV-RAM pages",
+                 cfg.device, want_ram);
           }
         }
       }
@@ -3089,6 +3105,11 @@ struct Engine::Impl {
         ram_alloc_bytes = rkb + rvb + rksb + rvsb + rqjlb;
       } else {
         free_ram_partial();
+        if (planned_ram_pages) {
+          fail("gpu: [KV-RAM] cudaHostAlloc failed for planned {} pinned mapped KV-RAM pages ({:.1f} MB/rank); "
+               "refusing to start with truncated context capacity",
+               ram_pages, static_cast<double>(rkb + rvb + rksb + rvsb + rqjlb) / 1048576.0);
+        }
         std::fprintf(stderr, "gpu: [KV-RAM] pinned mapped host allocation for %lld RAM pages failed; continuing VRAM-only\n",
                      static_cast<long long>(ram_pages));
       }

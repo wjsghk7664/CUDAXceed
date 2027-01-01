@@ -1215,6 +1215,10 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     if (!std::isfinite(margin_gb) || margin_gb < 0.0 || margin_gb > 1e6)
       fail("VX_S3 ram_margin_gb={}: finite value in [0, 1e6] GB required", margin_gb);
     double usable_gb = avail_gb - margin_gb;
+    const uint64_t ple_res_b = e.explicit_ple_ram_reserve_bytes();
+    if (ple_res_b > 0) {
+      usable_gb = std::max(0.0, usable_gb - static_cast<double>(ple_res_b) / 1e9);
+    }
 #if defined(_WIN32)
     const double want_win_gb = s.ram_budget_gb >= 0 ? s.ram_budget_gb : static_cast<double>(total) / 1e9;
     if (tier_opt != "0" && want_win_gb > usable_gb) {
