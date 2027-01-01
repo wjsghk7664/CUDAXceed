@@ -3567,11 +3567,49 @@ __global__ void __launch_bounds__(256) k_g4_router_input_norm(
   }
 }
 
+__global__ void __launch_bounds__(256) k_g4_embed_lookup_fitq1_int8row(
+    const uint8_t* __restrict__ u8, const uint16_t* __restrict__ scale_f16,
+    const int32_t* __restrict__ tok_ids, int R, int H, int V,
+    float embd_scale, float* __restrict__ out) {
+  const int r = static_cast<int>(blockIdx.x);
+  const int c = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+  if (r >= R || c >= H) return;
+  int32_t tid = __ldg(tok_ids + r);
+  if (tid < 0 || tid >= V) tid = 0;
+  const float sc = __half2float(__ushort_as_half(static_cast<unsigned short>(__ldg(scale_f16 + tid))));
+  const uint8_t q = __ldg(u8 + static_cast<int64_t>(tid) * H + c);
+  out[static_cast<int64_t>(r) * H + c] = sc * (static_cast<float>(q) - 128.0f) * embd_scale;
+}
+
 __global__ void __launch_bounds__(256) k_g4_geglu(
     const float* __restrict__ gate, const float* __restrict__ up,
     float* __restrict__ out, int64_t n) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
   if (i < n) out[i] = g4_gelu_tanh(gate[i]) * up[i];
+}
+
+__global__ void __launch_bounds__(256) k_g4_geglu_fused_cells(
+    const float* __restrict__ gate_up, float* __restrict__ act,
+    int nc_max, int exp_ff, const int32_t* __restrict__ d_counts) {
+  const int nc = d_counts ? d_counts[1] : nc_max;
+  const int c = static_cast<int>(blockIdx.x);
+  const int j = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= nc || j >= exp_ff) return;
+  const int64_t base = static_cast<int64_t>(c) * (static_cast<int64_t>(exp_ff) * 2);
+  const float g = gate_up[base + j];
+  const float u = gate_up[base + exp_ff + j];
+  act[static_cast<int64_t>(c) * exp_ff + j] = g4_gelu_tanh(g) * u;
+}
+
+__global__ void __launch_bounds__(256) k_g4_geglu_split_cells(
+    const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ act,
+    int nc_max, int exp_ff, const int32_t* __restrict__ d_counts) {
+  const int nc = d_counts ? d_counts[1] : nc_max;
+  const int c = static_cast<int>(blockIdx.x);
+  const int j = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+  if (c >= nc || j >= exp_ff) return;
+  const int64_t idx = static_cast<int64_t>(c) * exp_ff + j;
+  act[idx] = g4_gelu_tanh(gate[idx]) * up[idx];
 }
 
 __global__ void __launch_bounds__(256) k_g4_swiglu(
@@ -5503,6 +5541,15 @@ void launch_g4_embed_lookup(uint32_t w_type, const void* W, size_t row_bytes,
                    embd_scale, out, s);
 }
 
+void launch_g4_embed_lookup_fitq1_int8row(const uint8_t* d_u8, const uint16_t* d_scale_f16,
+                                          const int32_t* d_tok_ids, int R, int H, int V,
+                                          float embd_scale, float* d_x, cudaStream_t s) {
+  if (R <= 0 || H <= 0 || V <= 0) return;
+  const dim3 grid(static_cast<unsigned>(R), static_cast<unsigned>((H + 255) / 256));
+  k_g4_embed_lookup_fitq1_int8row<<<grid, 256, 0, s>>>(
+      d_u8, d_scale_f16, d_tok_ids, R, H, V, embd_scale, d_x);
+}
+
 void launch_g4_rmsnorm(const float* x, const float* w_opt, float eps, float* out,
                        int R, int D, cudaStream_t s) {
   if (R <= 0) return;
@@ -5518,6 +5565,24 @@ void launch_g4_router_input_norm(const float* x, const float* scale_opt, float e
 void launch_g4_geglu(const float* gate, const float* up, float* out, int64_t n, cudaStream_t s) {
   if (n <= 0) return;
   k_g4_geglu<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(gate, up, out, n);
+}
+
+void launch_g4_geglu_fused_cells(const float* d_gate_up, float* d_act, int nc, int exp_ff, cudaStream_t s,
+                                 const int32_t* d_counts) {
+  if (nc <= 0 || exp_ff <= 0) return;
+  const dim3 grid(static_cast<unsigned>(nc), static_cast<unsigned>((exp_ff + 255) / 256));
+  k_g4_geglu_fused_cells<<<grid, 256, 0, s>>>(d_gate_up, d_act, nc, exp_ff, d_counts);
+}
+
+void launch_g4_geglu_split_cells(const float* d_gate, const float* d_up, float* d_act, int nc, int exp_ff,
+                                 cudaStream_t s, const int32_t* d_counts) {
+  if (nc <= 0 || exp_ff <= 0) return;
+  if (!d_counts) {
+    launch_g4_geglu(d_gate, d_up, d_act, static_cast<int64_t>(nc) * exp_ff, s);
+    return;
+  }
+  const dim3 grid(static_cast<unsigned>(nc), static_cast<unsigned>((exp_ff + 255) / 256));
+  k_g4_geglu_split_cells<<<grid, 256, 0, s>>>(d_gate, d_up, d_act, nc, exp_ff, d_counts);
 }
 
 void launch_g4_swiglu(const float* gate, const float* up, float* out, int64_t n, cudaStream_t s) {
