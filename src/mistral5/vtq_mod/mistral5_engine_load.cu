@@ -6176,7 +6176,28 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
   const uint64_t kv_tok_b = static_cast<uint64_t>(k_row_b + v_row_b + ks_row_b + vs_row_b);
   const int32_t max_pages = (cfg.max_context + kern::kM5KvPage - 1) >> kern::kM5KvPageShift;
   const int32_t full_static_pages = cfg.max_requests * max_pages;
-  const KvRamPolicy eff_policy = detail::resolve_m5_kv_ram_policy(cfg);
+  KvRamPolicy eff_policy = detail::resolve_m5_kv_ram_policy(cfg);
+  double eff_kv_ram_gb = cfg.kv_ram_gb;
+  if (!cfg.kv_ram_gb_explicit && eff_kv_ram_gb < 0.0 && eff_policy != KvRamPolicy::ForceOff) {
+    if (const char* e = std::getenv("VX_KV_RAM_GB"); e && *e) {
+      if (auto parsed = tier::parse_optional_gb_or_auto(e, "VX_KV_RAM_GB")) {
+        if (*parsed == 0.0) {
+          if (eff_policy != KvRamPolicy::ForceOn) {
+            eff_kv_ram_gb = 0.0;
+            eff_policy = KvRamPolicy::ForceOff;
+          }
+        } else {
+          eff_kv_ram_gb = *parsed;
+          eff_policy = KvRamPolicy::ForceOn;
+        }
+      }
+    }
+  }
+  if (eff_kv_ram_gb == 0.0) {
+    eff_policy = KvRamPolicy::ForceOff;
+  } else if (eff_kv_ram_gb > 0.0 && eff_policy != KvRamPolicy::ForceOff) {
+    eff_policy = KvRamPolicy::ForceOn;
+  }
 
   // Honor explicit tuning fields AND environment vars (VX_KV_POOL_PAGES / VX_KV_RAM_PAGES / VX_KV_BUDGET_MB)
   // even when Mistral5Config is constructed programmatically outside parse_mistral5_config().
@@ -6274,8 +6295,14 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
   }
   const uint64_t avail_ram = platform::ram_probe().avail;
   const uint64_t ram_reserve = std::max<uint64_t>(3ULL << 30, avail_ram / 4ULL);
-  const uint64_t host_kv_budget_total =
+  uint64_t host_kv_budget_total =
       (avail_ram > est_s3_host_exp_bytes + ram_reserve) ? (avail_ram - est_s3_host_exp_bytes - ram_reserve) : 0ULL;
+  if (eff_kv_ram_gb == 0.0) {
+    host_kv_budget_total = 0ULL;
+  } else if (std::isfinite(eff_kv_ram_gb) && eff_kv_ram_gb > 0.0) {
+    const uint64_t cap_bytes = static_cast<uint64_t>(std::min(eff_kv_ram_gb, 1e6) * 1e9);
+    host_kv_budget_total = std::min(host_kv_budget_total, cap_bytes);
+  }
   const uint64_t host_kv_budget_per_rank =
       host_kv_budget_total / static_cast<uint64_t>(std::max(1, n_kv_ranks));
 
