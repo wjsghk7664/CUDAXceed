@@ -27,7 +27,7 @@
 - **랭크당 전문가 VRAM 100% 상주 보존 (`src/multi/split_plan.{h,cpp}`, `src/multi/multi_engine.{h,cpp}`, `src/plan/ledger.cpp`, `src/gpu/engine_impl.cuh`, `src/serve/gpu_backend.cpp`)**:
   - 전체 랭크 합산 핀드 매핑 `KvTier::Ram` 상한을 지정하는 `--kv-ram-gb <GB|auto|0>` (`VX_KV_RAM_GB`, `0`은 비활성)를 추가했습니다.
   - `plan_tp_ep_range()`에서 `KvTier::Ram`과 랭크당 `expert_vram`을 분리해 `--parallel tp_ep`에서 `Auto`(실제 호스트) 또는 명시적 `--kv-ram=1` / `--kv-ram-gb` 사용 시 `--slots >= 3`·`28K–32K` 컨텍스트에서도 전문가 VRAM을 깎지 않고 전 `K`개 랭크에 동일한 락스텝 `(kv_vram_pages, kv_ram_pages)`를 배정하도록 개선했습니다.
-  - rank 0 PLE 자동 산정 전 `kv_ram_peer_reserve_bytes`를 선차감하고, `evaluate_startup_budget()`에 `placement.kv_ram` 합산을 반영했으며, `ledger.cpp::evaluate()`에서 `c.kv_ram > 0`을 실행 지원 경로로 인정하고 `gpu_backend.cpp::resolve_kv_budget()`가 `KvTier::Ram` 활성 상태의 `planned_tp_ep`에 비분할 `kv_pool_pages`를 덮어쓰지 않도록 보호했습니다.
+  - 직접 로드(`!prepare_pipeline`) TP+EP의 미생성 피어 랭크에 대해서만 `kv_ram_peer_reserve_bytes`를 선차감(Hybrid 준비 경로의 이중 차감 방지)하고, 비대칭 `--gpu-share` 전문가 배분 전에 공통 락스텝 KV VRAM 페이지를 먼저 예약했으며, 단일 GPU 고정 `--ctx` `KvTier::Ram` 부족 시 시작 단계 fail-closed(`kv_ram_overflow_shortfall()`), 명시적 `--ple-pin-heads` 목록의 가용 RAM 검증 및 `stage-plan` `[0, 1e6]` GB 범위 검증, `tp_dense_supported()` `kv_div`와 정합된 `evaluate_startup_budget()` `placement.kv_ram` 합산, `ledger.cpp::evaluate()` `c.kv_ram > 0` 지원, `gpu_backend.cpp::resolve_kv_budget()` 비분할 `kv_pool_pages` 덮어쓰기 차단을 적용했습니다.
 
 ### 1.3 메타데이터 허위 경고 제거, 커뮤니티 PR 통합 및 CI 플레이크 수정
 
@@ -65,7 +65,7 @@
 - **100% Bit-Exact Greedy 일치 (`--mode reproducible`)**: `sparkDash` `code_c1.json`(`--device 0 --mode reproducible --gen 16`, `83` 윈도우 / `1,392` PLE 행)에서 `--ple-map`, `--ple-ram-gb 14 --ple-pin-heads trigram`, `--ple-ram-gb 14 --ple-pin-heads bigram`, `--ple-cache-gb 2.0 --ple-pin-heads none` 4종 출력이 **100% 비트 동일**함을 검증했습니다.
 - **실기 `vx serve` HTTP 서빙 (1× V100 GPU 0)**: `vx serve --device 0 --storage ssd --no-drafter --slots 3 --ctx 28672 --kv f16 --kv-ram-gb 8 --expert-vram-gb 8.0 --vram-margin-gb 2.0 --ple-direct 1 --ple-ram-gb 14 --ple-pin-heads trigram` 실행 시 `[KV-RAM]`(`12` VRAM 페이지 `18.0 MB` + `756` 핀드 매핑 RAM 페이지 `1,134.0 MB`), `PLE mode=partial-ram`(`6/16` 고정 `10.80 GB` + `2,155 MB` CLOCK = `14.00 GB`, `self-check 64/64`), 허위 QSA 경고 `0`건 및 `HTTP 200`(`17.72 tok/s`) 정상 응답을 확인했습니다.
 - **`vx inspect`**: `VX-P6-Uncensored-VTQ-3.4bpw`(`1,224` 텐서, unknown `0`, missing `0`, 허위 QSA 경고 `0`건) 및 `VX-P6-Uncensored-NL4`(허위 QSA 경고 `0`건) 확인.
-- **4× V100 TP+EP 검증 범위 안내**: 4× V100-16GB + `31 GiB` 호스트 RAM 환경의 TP+EP 락스텝 `KvTier::Ram` 분리(`ForceOff`, `Auto`, `--kv-ram-gb 12`, `--kv-ram-gb 0.1`)와 rank 0 `PleTier` 공유 로직은 `tests/realworld_hardening_fixture.cpp` 스위트 #12 자동 회귀 테스트로 검증했으며, 본 릴리즈 점검 시점에는 `epyc-server` GPUs 1~5에 타 병행 작업이 점유 중이어서 4-GPU 실기 서빙 측정은 미실행 상태입니다.
+- **4× V100 TP+EP 검증 범위 안내**: 4× V100-16GB + `31 GiB` 호스트 RAM 환경의 TP+EP 락스텝 `KvTier::Ram` 분리(`ForceOff`, `Auto`, `--kv-ram-gb 12`, `--kv-ram-gb 0.1`)와 rank 0 `PleTier` 공유 로직은 `tests/realworld_hardening_fixture.cpp` 스위트 #12 자동 회귀 테스트로 검증했으며, 본 릴리즈 점검 시점에는 `epyc-server` GPUs 1–5에 타 병행 작업이 점유 중이어서 4-GPU 실기 서빙 측정은 미실행 상태입니다.
 
 ---
 
@@ -73,7 +73,8 @@
 
 | 검증 대상 | 하드웨어 / 툴체인 | 검증 결과 |
 | :--- | :--- | :--- |
-| **Linux GCC 13 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | `epyc-server` GCC 13 | 경고 `0`, **CTest `41/41` PASS**, `vx-realworld-hardening-fixture` 스위트 #12 PASS, `test_export_fork.py` **`12/12` 포크 PASS** |
-| **Windows MSVC 19.44 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | Windows x64 MSVC 19.44 `/W4 /WX` | 경고 `0`, `vx-realworld-hardening-fixture`(Windows `NO_BUFFERING`/IOCP `PleTier` 고정 + CLOCK 스트레스), `vx-plan-fixture`, `vx-close-fixture` PASS |
-| **Volta CUDA 12.9 (`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`)** | `epyc-server` CUDA 12.9 + 1× V100-SXM2-16GB | 클린 빌드(경고 `0`), 실물 `VX-P6` 6종 PLE A/B + 4종 `--mode reproducible` bit-exact + 실기 `vx serve` HTTP PASS |
+| **Linux GCC 13 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | `epyc-server` GCC 13 | 경고 `0`, **CTest `41/41` PASS**, `vx-realworld-hardening-fixture` 스위트 #12(**`197/197`** 검증) PASS, `test_export_fork.py` **`12/12` 포크 PASS** |
+| **Windows MSVC 19.44 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | Windows x64 MSVC 19.44 `/W4 /WX` | 경고 `0`, `vx-realworld-hardening-fixture`(**`197/197`** 검증, Windows `NO_BUFFERING`/IOCP `PleTier` 고정 + CLOCK 스트레스), `vx-plan-fixture`, `vx-close-fixture` (`1,803/1,803`) PASS |
+| **Volta CUDA 12.9 (`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`)** | `epyc-server` CUDA 12.9 + 1× V100-SXM2-16GB | 클린 빌드(경고 `0`), `vx-realworld-hardening-fixture` (`197/197`), 실물 `VX-P6` 6종 PLE A/B + 4종 `--mode reproducible` bit-exact + 실기 `vx serve` HTTP PASS |
+| **3라운드 제한 Codex 리뷰 게이트** | `gpt-6.3-astra` (`read-only`, R1 `max` + R2 `resume` + R3 클린 세션) | R1 7건(`P0=1, P1=6`), R2 잔여 2건, R3 클린 세션 경계 결함 5건 전량 수정 및 스위트 #12 영구 회귀 테스트 반영(`197/197`) |
 | **12-포크 버전 동기화** | `scripts/export_fork.py` + `tests/test_export_fork.py` | `CMakeLists.txt`, `src/core/version.h`, `scripts/{vx_pull,export_fork}.py`, `docker-ghcr.yml`, 12개 `fork/profiles/*.cmake` 전체 `1.2.3` 일치 |

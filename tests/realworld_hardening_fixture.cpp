@@ -21,6 +21,7 @@
 #include "core/json.h"
 #include "core/sha256.h"
 #include "gguf/gguf.h"
+#include "gpu/kv_page_pool.h"
 #include "kern/registry.h"
 #include "kern/type_bitset.h"
 #include "mistral5/vtq_mod/mistral5_engine.h"
@@ -1752,6 +1753,80 @@ void test_v123_low_ram_ple_tp_kv() {
       try { (void)vx::tier::parse_optional_gb_or_auto("notanumber", "VX_KV_RAM_GB"); }
       catch (...) { bad_threw = true; }
       check(bad_threw, "#73-R1#7: parse_optional_gb_or_auto throws fail-closed on invalid input");
+      bool huge_threw = false;
+      try { (void)vx::tier::parse_optional_gb_or_auto("1e11", "--ple-ram-gb"); }
+      catch (...) { huge_threw = true; }
+      check(huge_threw, "#73-R3#5: parse_optional_gb_or_auto rejects >1e6 GB values to prevent uint64_t overflow UB");
+    }
+
+    // 4i. Codex R3 #3: Asymmetric --gpu-share 60:40 + --kv-ram=1 reserves minimum KV VRAM before expert allocation
+    {
+      auto in_asym = in;
+      in_asym.cards.resize(2);
+      in_asym.cards[0].vram = 12'000'000'000ULL;
+      in_asym.cards[1].vram = 12'000'000'000ULL;
+      in_asym.gpu_share = {0.6, 0.4};
+      in_asym.requests = 1;
+      in_asym.context = 32768;
+      in_asym.kv_heads = 2;
+      in_asym.per_card_fixed = 500'000'000ULL;
+      in_asym.head_bytes = 0ULL;
+      in_asym.mtp_last_bytes = 0ULL;
+      in_asym.tree_stage_bytes = 0ULL;
+      in_asym.tree_first_bytes = 0ULL;
+      in_asym.tree_last_bytes = 0ULL;
+      in_asym.ple_layer = -1;
+      in_asym.ple_bytes = 0ULL;
+      in_asym.ple_history_bytes = 0ULL;
+      in_asym.layers.assign(12, vx::multi::LayerIn{});
+      for (int l = 0; l < 12; ++l) {
+        in_asym.layers[static_cast<size_t>(l)].qsa = true;
+        in_asym.layers[static_cast<size_t>(l)].dense = 40'000'000ULL;
+        in_asym.layers[static_cast<size_t>(l)].dense_sharded = 0ULL;
+        // 20 GB total experts across 2 GPUs with ~11 GB free each before KV (2 GB KV/rank)
+        in_asym.layers[static_cast<size_t>(l)].experts = 1'666'666'667ULL;
+        in_asym.layers[static_cast<size_t>(l)].blob = 3'000'000ULL;
+      }
+      in_asym.kv_per_qsa_layer = 333'333'334ULL;  // 4 GB full -> 2 GB per rank after kv_div=2
+      in_asym.kv_ix_per_qsa_layer = 0ULL;
+      in_asym.indexer_ring_per_qsa_layer = 0ULL;
+      in_asym.state_per_gdn_layer = 0ULL;
+      in_asym.kv_ram_policy = vx::KvRamPolicy::ForceOn;
+      in_asym.kv_ram_gb = -1.0;
+      in_asym.host_ram_avail_bytes = 32'000'000'000ULL;
+      in_asym.startup_budget.reset();
+      const auto tp_asym = vx::multi::plan_tp_ep(in_asym, {0, 1});
+      check(tp_asym.fits && tp_asym.stages.size() == 2 &&
+                tp_asym.stages[0].kv_ram_pages > 0 && tp_asym.stages[1].kv_ram_pages > 0 &&
+                tp_asym.stages[0].expert_vram == tp_asym.stages[0].expert_total &&
+                tp_asym.stages[1].expert_vram == tp_asym.stages[1].expert_total,
+            "#73-R3#3: asymmetric --gpu-share 60:40 + --kv-ram=1 finds feasible lockstep KV-RAM split with 100% expert residency");
+    }
+
+    // 4j. Codex R3 #1: kv_ram_overflow_shortfall catches single-GPU pinned --ctx shortfall under tiny --kv-ram-gb
+    {
+      check(vx::gpu::kv_ram_overflow_shortfall(/*kv_ram_overflow=*/true, /*planned_ram_pages=*/false,
+                                               /*explicit_vram_pool_cap=*/true, /*required_ram_pages=*/384,
+                                               /*actual_ram_pages=*/6),
+            "#73-R3#1: detects single-GPU pinned overflow shortfall (128 VRAM + 6 RAM < 512 pages)");
+      check(!vx::gpu::kv_ram_overflow_shortfall(true, false, true, 384, 384),
+            "#73-R3#1: passes when full required overflow RAM pages are allocated");
+      check(!vx::gpu::kv_ram_overflow_shortfall(true, false, false, 384, 6),
+            "#73-R3#1: uncapped VRAM path rebalances via rebalance_ram_kv_pool instead of failing");
+    }
+
+    // 4k. Codex R3 #2: explicit --ple-pin-heads 8,9,10,11 without --ple-ram-gb computes full pinned RAM
+    //     so resolve_ple_residency() rejects it fail-closed when total_ram_bytes > eff_avail_b (e.g. 4 GB).
+    {
+      constexpr uint64_t kRowB = 90ULL;
+      constexpr int64_t kHeadRows = 20'000'000LL;  // 1.80 GB per head
+      std::vector<int64_t> off(16), sz(16, kHeadRows);
+      for (int h = 0; h < 16; ++h) off[static_cast<size_t>(h)] = static_cast<int64_t>(h) * kHeadRows;
+      const uint64_t need_pin = 4ULL * static_cast<uint64_t>(kHeadRows) * kRowB;  // 7.20 GB
+      const auto pplan = vx::tier::plan_ple_partial_budget(
+          need_pin + 500'000'000ULL, kRowB, 16ULL * static_cast<uint64_t>(kHeadRows), off, sz, 8, "8,9,10,11", -1);
+      check(pplan.pinned_ranges.size() == 4 && pplan.total_ram_bytes > 4'000'000'000ULL,
+            "#73-R3#2: explicit --ple-pin-heads 8,9,10,11 accounts >7.2 GB total RAM for fail-closed host check");
     }
   }
 

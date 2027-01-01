@@ -523,6 +523,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       if (auto parsed = tier::parse_optional_gb_or_auto(ekg, "VX_KV_RAM_GB")) total_kv_ram_gb = *parsed;
     }
   }
+  // S3 owns the effective policy/grade decision. Every multi-stage PP/mixed load prepares actual records first;
+  // pure TP+EP (single or chained groups with no S3 stages) loads each rank's disjoint [ep_lo, ep_hi) slice directly.
+  const bool prepare_pipeline = (n > 1 && !all_tp_ep);
   std::vector<gpu::Config> stage_configs;
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
@@ -550,10 +553,13 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         sc.kv_ram_pages = s.kv_ram_pages;
         sc.kv_ram_overflow = true;
       }
-      if (static_cast<size_t>(k) == grp.stage_begin) {
+      if (!prepare_pipeline && static_cast<size_t>(k) == grp.stage_begin) {
+        // Direct-load TP+EP constructs ranks sequentially; reserve KV RAM only for ranks pk > k
+        // that have not yet run alloc_state() when rank k resolves PLE residency.
+        // In prepare_pipeline (Hybrid), all stages finish alloc_state() before finalize_load() resolves PLE.
         uint64_t peer_kv_ram_b = 0;
-        for (size_t pk = 0; pk < cfg_.stages.size(); ++pk) {
-          if (pk != static_cast<size_t>(k)) peer_kv_ram_b += cfg_.stages[pk].kv_ram_bytes;
+        for (size_t pk = static_cast<size_t>(k) + 1; pk < cfg_.stages.size(); ++pk) {
+          peer_kv_ram_b += cfg_.stages[pk].kv_ram_bytes;
         }
         sc.kv_ram_peer_reserve_bytes = peer_kv_ram_b;
       }
@@ -721,9 +727,6 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
     stage_configs.push_back(std::move(sc));
   }
-  // S3 owns the effective policy/grade decision. Every multi-stage PP/mixed load prepares actual records first;
-  // pure TP+EP (single or chained groups with no S3 stages) loads each rank's disjoint [ep_lo, ep_hi) slice directly.
-  const bool prepare_pipeline = (n > 1 && !all_tp_ep);
   bool requires_parent = false, has_identity = false;
   std::vector<offload::loss::StagePlanRecord> stage_plans;
   if (prepare_pipeline) stage_plans.reserve(cfg_.stages.size());

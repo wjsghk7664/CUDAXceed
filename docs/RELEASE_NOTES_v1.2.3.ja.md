@@ -27,7 +27,7 @@
 - **ランクあたり 100% エキスパート VRAM 常駐の維持（`src/multi/split_plan.{h,cpp}`、`src/multi/multi_engine.{h,cpp}`、`src/plan/ledger.cpp`、`src/gpu/engine_impl.cuh`、`src/serve/gpu_backend.cpp`）**：
   - 全ランク合計のピン留めマップ `KvTier::Ram` 上限を指定する `--kv-ram-gb <GB|auto|0>`（`VX_KV_RAM_GB`、`0` で無効）を追加しました。
   - `plan_tp_ep_range()` で `KvTier::Ram` とランクあたり `expert_vram` を分離し、`--parallel tp_ep` の `Auto`（実機ホスト）や明示 `--kv-ram=1` / `--kv-ram-gb` 指定時、`--slots >= 3`・`28K–32K` コンテキストでもエキスパート VRAM を削らず全 `K` ランクへロックステップ `(kv_vram_pages, kv_ram_pages)` を割り当てるようにしました。
-  - rank 0 PLE 自動算定前に `kv_ram_peer_reserve_bytes` を差し引き、`evaluate_startup_budget()` へ `placement.kv_ram` 合算を追加、`ledger.cpp::evaluate()` で `c.kv_ram > 0` を実行可能として扱い、`KvTier::Ram` 有効時の `planned_tp_ep` で `gpu_backend.cpp::resolve_kv_budget()` が未分割 `kv_pool_pages` を固定しないよう保護しました。
+  - 直接ロード（`!prepare_pipeline`）TP+EP の未構築ピアランクのみ `kv_ram_peer_reserve_bytes` を先行控除（Hybrid 準備経路での二重控除を防止）、非対称 `--gpu-share` エキスパート配分前の共通ロックステップ KV VRAM ページ確保、単一 GPU 固定 `--ctx` での `KvTier::Ram` 不足時起動 fail-closed（`kv_ram_overflow_shortfall()`）、明示 `--ple-pin-heads` 指定時のホスト RAM 上限検査と `stage-plan` `[0, 1e6]` GB 境界検査、`tp_dense_supported()` `kv_div` と整合した `evaluate_startup_budget()` `placement.kv_ram` 合算、`ledger.cpp::evaluate()` の `c.kv_ram > 0` 対応、および `KvTier::Ram` 有効時の `planned_tp_ep` で `gpu_backend.cpp::resolve_kv_budget()` が未分割 `kv_pool_pages` を固定しない保護を実装しました。
 
 ### 1.3 メタデータ誤警告除去、コミュニティ PR 統合および CI フレイク修正
 
@@ -73,7 +73,8 @@
 
 | 検証対象 | ハードウェア / ツールチェーン | 検証結果 |
 | :--- | :--- | :--- |
-| **Linux GCC 13 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | `epyc-server` GCC 13 | 警告 `0`、**CTest `41/41` PASS**、`vx-realworld-hardening-fixture` スイート #12 PASS、`test_export_fork.py` **`12/12` フォーク PASS** |
-| **Windows MSVC 19.44 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | Windows x64 MSVC 19.44 `/W4 /WX` | 警告 `0`、`vx-realworld-hardening-fixture`（Windows `NO_BUFFERING`/IOCP `PleTier` 固定 + CLOCK 負荷）、`vx-plan-fixture`、`vx-close-fixture` PASS |
-| **Volta CUDA 12.9（`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`）** | `epyc-server` CUDA 12.9 + 1× V100-SXM2-16GB | 警告 `0` ビルド、実機 `VX-P6` 6 条件 PLE A/B + 4 条件 `--mode reproducible` ビット一致 + 実機 `vx serve` HTTP PASS |
+| **Linux GCC 13 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | `epyc-server` GCC 13 | 警告 `0`、**CTest `41/41` PASS**、`vx-realworld-hardening-fixture` スイート #12（**`197/197`** 項目）PASS、`test_export_fork.py` **`12/12` フォーク PASS** |
+| **Windows MSVC 19.44 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | Windows x64 MSVC 19.44 `/W4 /WX` | 警告 `0`、`vx-realworld-hardening-fixture`（**`197/197`** 項目、Windows `NO_BUFFERING`/IOCP `PleTier` 固定 + CLOCK 負荷）、`vx-plan-fixture`、`vx-close-fixture`（`1,803/1,803`）PASS |
+| **Volta CUDA 12.9（`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`）** | `epyc-server` CUDA 12.9 + 1× V100-SXM2-16GB | 警告 `0` ビルド、`vx-realworld-hardening-fixture`（`197/197`）、実機 `VX-P6` 6 条件 PLE A/B + 4 条件 `--mode reproducible` ビット一致 + 実機 `vx serve` HTTP PASS |
+| **3 ラウンド上限 Codex レビューゲート** | `gpt-6.3-astra`（`read-only`、R1 `max` + R2 `resume` + R3 クリーンセッション） | R1 7 件（`P0=1, P1=6`）、R2 残余 2 件、R3 クリーンセッション境界不具合 5 件をすべて修正しスイート #12 回帰アサーションを追加（`197/197`） |
 | **12 フォークバージョン整合** | `scripts/export_fork.py` + `tests/test_export_fork.py` | `CMakeLists.txt`、`src/core/version.h`、`scripts/{vx_pull,export_fork}.py`、`docker-ghcr.yml`、全 12 `fork/profiles/*.cmake` を `1.2.3` に統一 |

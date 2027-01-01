@@ -1207,21 +1207,19 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       cfg.ple_cache_gb = parse_double_strict(ple_raw, "--ple-cache-gb");
     }
     if (options.count("ple-ram-gb")) {
-      const std::string pr_raw = get("ple-ram-gb", "auto");
-      if (pr_raw == "auto" || pr_raw == "AUTO") {
+      if (auto parsed = tier::parse_optional_gb_or_auto(get("ple-ram-gb", "auto"), "--ple-ram-gb")) {
+        cfg.ple_ram_gb = *parsed;
+        cfg.ple_ram_explicit = true;
+      } else {
         cfg.ple_ram_gb = -1.0;
         cfg.ple_ram_explicit = false;
-      } else {
-        cfg.ple_ram_gb = parse_double_strict(pr_raw, "--ple-ram-gb");
-        cfg.ple_ram_explicit = true;
       }
     }
     if (options.count("kv-ram-gb")) {
-      const std::string kr_raw = get("kv-ram-gb", "auto");
-      if (kr_raw == "auto" || kr_raw == "AUTO") {
-        cfg.kv_ram_gb = -1.0;
+      if (auto parsed = tier::parse_optional_gb_or_auto(get("kv-ram-gb", "auto"), "--kv-ram-gb")) {
+        cfg.kv_ram_gb = *parsed;
       } else {
-        cfg.kv_ram_gb = parse_double_strict(kr_raw, "--kv-ram-gb");
+        cfg.kv_ram_gb = -1.0;
       }
     }
     cfg.kv_ram_policy = plan::resolve_cli_kv_ram(options);
@@ -1272,7 +1270,9 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   auto valid_gb = [](double value) {
     return std::isfinite(value) && (value < 0.0 || value <= 1e6);
   };
-  if (!valid_gb(vram_gb) || !valid_gb(ram_gb) || !valid_gb(cfg.ple_cache_gb) || cfg.ple_cache_gb < 0)
+  if (!valid_gb(vram_gb) || !valid_gb(ram_gb) || !valid_gb(cfg.ple_cache_gb) || cfg.ple_cache_gb < 0 ||
+      (cfg.ple_ram_explicit && (!valid_gb(cfg.ple_ram_gb) || cfg.ple_ram_gb < 0.0)) ||
+      (cfg.kv_ram_gb >= 0.0 && !valid_gb(cfg.kv_ram_gb)))
     fail("s7: invalid configured startup memory budget");
   StartupBudgetIn budget;
   plan::StateConfig state;
@@ -1571,7 +1571,6 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   uint64_t min_card_vram = std::numeric_limits<uint64_t>::max(), max_card_vram = 0;
   double min_card_spd = 1e9, max_card_spd = 0.0;
   std::vector<uint64_t> held_no_kv_only(static_cast<size_t>(K), 0);
-  std::vector<uint64_t> avail_exps_no_kv(static_cast<size_t>(K), 0);
   auto apply_exp_cap = [&](int c_idx, uint64_t raw_avail) -> uint64_t {
     if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size()) {
       const double cap = in.expert_vram_caps_gb[static_cast<size_t>(c_idx)];
@@ -1648,7 +1647,6 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
                             k, cd.device, (held_no_kv_only[static_cast<size_t>(k)] + full_kv_only_rank) / 1e9, cd.vram / 1e9);
       return out;
     }
-    avail_exps_no_kv[static_cast<size_t>(k)] = apply_exp_cap(c_idx, cd.vram - held_no_kv_only[static_cast<size_t>(k)]);
     const uint64_t held_full = held_no_kv_only[static_cast<size_t>(k)] + full_kv_only_rank;
     avail_exps[static_cast<size_t>(k)] = (cd.vram > held_full) ? apply_exp_cap(c_idx, cd.vram - held_full) : 0ull;
     draft_stages.push_back(st);
@@ -1695,36 +1693,52 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       if (v > 0) env_ram_pages_cap = v;
     }
     if (total_pages > reqs) {
-      std::vector<uint64_t> exp_need(static_cast<size_t>(K), 0);
-      if (!is_hetero_ep) {
-        for (int k = 0; k < K; ++k)
-          exp_need[static_cast<size_t>(k)] = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
-      } else {
-        const auto sh = compute_vram_capped_expert_weights(avail_exps_no_kv, rank_speeds, experts_all, explicit_ord_share);
-        uint64_t assigned = 0;
-        for (int k = 0; k < K; ++k) {
-          if (k == K - 1) exp_need[static_cast<size_t>(k)] = experts_all > assigned ? (experts_all - assigned) : 0ull;
-          else {
-            const uint64_t want = static_cast<uint64_t>(std::llround(static_cast<double>(experts_all) * sh[static_cast<size_t>(k)]));
-            const uint64_t rem = experts_all > assigned ? (experts_all - assigned) : 0ull;
-            exp_need[static_cast<size_t>(k)] = std::min(want, rem);
-            assigned += exp_need[static_cast<size_t>(k)];
-          }
-        }
-      }
-      uint64_t min_vram_for_kv = std::numeric_limits<uint64_t>::max();
-      for (int k = 0; k < K; ++k) {
-        const CardIn& cd = in.cards[static_cast<size_t>(order[static_cast<size_t>(k)])];
-        const uint64_t need_b = held_no_kv_only[static_cast<size_t>(k)] + exp_need[static_cast<size_t>(k)];
-        min_vram_for_kv = std::min<uint64_t>(min_vram_for_kv, cd.vram > need_b ? (cd.vram - need_b) : 0ull);
-      }
       const uint64_t kv_only_per_page =
           std::max<uint64_t>(1ULL, (full_kv_only_rank + static_cast<uint64_t>(total_pages) - 1ULL) /
                                        static_cast<uint64_t>(total_pages));
       // Reserve +1 sink page in VRAM alongside usable_pages to match alloc_state().
-      if (min_vram_for_kv >= static_cast<uint64_t>(reqs + 1) * kv_only_per_page) {
-        const int64_t max_fit_vram_pages =
-            std::min<int64_t>(total_pages - 1, static_cast<int64_t>(min_vram_for_kv / kv_only_per_page) - 1);
+      int64_t max_fit_vram_pages = -1;
+      if (!is_hetero_ep) {
+        uint64_t min_vram_for_kv = std::numeric_limits<uint64_t>::max();
+        for (int k = 0; k < K; ++k) {
+          const CardIn& cd = in.cards[static_cast<size_t>(order[static_cast<size_t>(k)])];
+          const uint64_t exp_need_k = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
+          const uint64_t need_b = held_no_kv_only[static_cast<size_t>(k)] + exp_need_k;
+          min_vram_for_kv = std::min<uint64_t>(min_vram_for_kv, cd.vram > need_b ? (cd.vram - need_b) : 0ull);
+        }
+        if (min_vram_for_kv >= static_cast<uint64_t>(reqs + 1) * kv_only_per_page) {
+          max_fit_vram_pages =
+              std::min<int64_t>(total_pages - 1, static_cast<int64_t>(min_vram_for_kv / kv_only_per_page) - 1);
+        }
+      } else {
+        // Reserve common lockstep KV VRAM pages before evaluating asymmetric/heterogeneous expert fit so
+        // --gpu-share cannot starve a rank of minimum KV VRAM when a feasible joint split exists.
+        auto hetero_fits_vram_pages = [&](int64_t p) -> bool {
+          const uint64_t kv_b = static_cast<uint64_t>(p + 1) * kv_only_per_page;
+          uint64_t sum_exp_avail = 0;
+          for (int k = 0; k < K; ++k) {
+            const int c_idx = order[static_cast<size_t>(k)];
+            const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
+            const uint64_t held_k = held_no_kv_only[static_cast<size_t>(k)] + kv_b;
+            if (held_k >= cd.vram) return false;
+            const uint64_t cap_k = apply_exp_cap(c_idx, cd.vram - held_k);
+            sum_exp_avail = (cap_k > std::numeric_limits<uint64_t>::max() - sum_exp_avail)
+                                ? std::numeric_limits<uint64_t>::max()
+                                : (sum_exp_avail + cap_k);
+          }
+          return sum_exp_avail >= experts_all;
+        };
+        if (hetero_fits_vram_pages(reqs)) {
+          int64_t lo = reqs, hi = total_pages - 1;
+          while (lo < hi) {
+            const int64_t mid = lo + (hi - lo + 1) / 2;
+            if (hetero_fits_vram_pages(mid)) lo = mid;
+            else hi = mid - 1;
+          }
+          max_fit_vram_pages = lo;
+        }
+      }
+      if (max_fit_vram_pages >= reqs) {
         uint64_t host_safe_ram = std::numeric_limits<uint64_t>::max();
         if (in.host_ram_avail_bytes > 0) {
           const double avail_gb = static_cast<double>(in.host_ram_avail_bytes) / 1e9;

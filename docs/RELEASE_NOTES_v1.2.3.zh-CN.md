@@ -27,7 +27,7 @@
 - **保持每卡 100% 专家显存常驻（`src/multi/split_plan.{h,cpp}`、`src/multi/multi_engine.{h,cpp}`、`src/plan/ledger.cpp`、`src/gpu/engine_impl.cuh`、`src/serve/gpu_backend.cpp`）**：
   - 新增 `--kv-ram-gb <GB|auto|0>`（`VX_KV_RAM_GB`）控制跨 rank 总锁定映射 `KvTier::Ram` 上限（`0` 关闭 `KvTier::Ram`）。
   - 在 `plan_tp_ep_range()` 中将 `KvTier::Ram` 与每卡 `expert_vram` 解耦，使 `--parallel tp_ep` 在 `Auto`（真机）或显式 `--kv-ram=1` / `--kv-ram-gb` 模式下，即使 `--slots >= 3` 且上下文达 `28K–32K`，也为全部 `K` 个 rank 分配一致锁步 `(kv_vram_pages, kv_ram_pages)` 而不挤占专家显存。
-  - 在 rank 0 PLE 自动预算前扣除 `kv_ram_peer_reserve_bytes`，在 `evaluate_startup_budget()` 计入 `placement.kv_ram`，在 `ledger.cpp::evaluate()` 将 `c.kv_ram > 0` 标记为可执行，并阻止 `gpu_backend.cpp::resolve_kv_budget()` 在 `KvTier::Ram` 生效时对 `planned_tp_ep` 写死未切分的 `kv_pool_pages`。
+  - 仅在直接加载（`!prepare_pipeline`）TP+EP 中为尚未构建的对端 rank 预扣 `kv_ram_peer_reserve_bytes`（避免 Hybrid 预备路径重复扣除），在非对称 `--gpu-share` 专家分配前先预留公共锁步 KV 显存页，新增单卡固定 `--ctx` `KvTier::Ram` 容量不足时的启动期 fail-closed 检测（`kv_ram_overflow_shortfall()`）、显式 `--ple-pin-heads` 列表主机内存上限校验与 `stage-plan` `[0, 1e6]` GB 边界校验，在 `evaluate_startup_budget()` 对齐 `tp_dense_supported()` `kv_div` 并计入 `placement.kv_ram`，在 `ledger.cpp::evaluate()` 将 `c.kv_ram > 0` 标记为可执行，并阻止 `gpu_backend.cpp::resolve_kv_budget()` 在 `KvTier::Ram` 生效时对 `planned_tp_ep` 写死未切分的 `kv_pool_pages`。
 
 ### 1.3 元数据误报清理、社区 PR 合入与 CI 抖动修复
 
@@ -73,7 +73,8 @@
 
 | 验证目标 | 硬件 / 工具链 | 验证结果 |
 | :--- | :--- | :--- |
-| **Linux GCC 13 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | `epyc-server` GCC 13 | `0` 警告，**CTest `41/41` PASS**，`vx-realworld-hardening-fixture` 套件 #12 PASS，`test_export_fork.py` **`12/12` 分支 PASS** |
-| **Windows MSVC 19.44 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | Windows x64 MSVC 19.44 `/W4 /WX` | `0` 警告，`vx-realworld-hardening-fixture`（Windows `NO_BUFFERING`/IOCP `PleTier` 固定 + CLOCK 压测）、`vx-plan-fixture`、`vx-close-fixture` PASS |
-| **Volta CUDA 12.9（`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`）** | `epyc-server` CUDA 12.9 + 1× V100-SXM2-16GB | 零警告编译，真机 `VX-P6` 6 组 PLE A/B + 4 组 `--mode reproducible` 逐比特一致 + 真机 `vx serve` HTTP PASS |
+| **Linux GCC 13 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | `epyc-server` GCC 13 | `0` 警告，**CTest `41/41` PASS**，`vx-realworld-hardening-fixture` 套件 #12（**`197/197`** 项检查）PASS，`test_export_fork.py` **`12/12` 分支 PASS** |
+| **Windows MSVC 19.44 Host（`-DVX_CUDA=OFF -DVX_WERROR=ON`）** | Windows x64 MSVC 19.44 `/W4 /WX` | `0` 警告，`vx-realworld-hardening-fixture`（**`197/197`** 项检查，Windows `NO_BUFFERING`/IOCP `PleTier` 固定 + CLOCK 压测）、`vx-plan-fixture`、`vx-close-fixture`（`1,803/1,803`）PASS |
+| **Volta CUDA 12.9（`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`）** | `epyc-server` CUDA 12.9 + 1× V100-SXM2-16GB | 零警告编译，`vx-realworld-hardening-fixture`（`197/197`），真机 `VX-P6` 6 组 PLE A/B + 4 组 `--mode reproducible` 逐比特一致 + 真机 `vx serve` HTTP PASS |
+| **3 轮有界 Codex 审查门禁** | `gpt-6.3-astra`（`read-only`，R1 `max` + R2 `resume` + R3 干净会话） | 修复 R1 全部 7 项（`P0=1, P1=6`）、R2 遗留 2 项与 R3 干净会话边界缺陷 5 项，并补充套件 #12 永久回归断言（`197/197`） |
 | **12 分支版本对齐** | `scripts/export_fork.py` + `tests/test_export_fork.py` | 同步 `1.2.3` 至 `CMakeLists.txt`、`src/core/version.h`、`scripts/{vx_pull,export_fork}.py`、`docker-ghcr.yml` 及全部 12 个 `fork/profiles/*.cmake` |

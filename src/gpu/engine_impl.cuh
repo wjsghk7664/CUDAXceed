@@ -2535,8 +2535,31 @@ struct Engine::Impl {
         }
       }
     }
-    if (!is_explicit || eff_gb <= 0.0) return 0ULL;
-    return std::min<uint64_t>(ple_tensor->nbytes, static_cast<uint64_t>(eff_gb * 1e9));
+    if (is_explicit && eff_gb > 0.0) {
+      return std::min<uint64_t>(ple_tensor->nbytes, static_cast<uint64_t>(eff_gb * 1e9));
+    }
+    std::string eff_pins = cfg.ple_pin_heads;
+    bool pins_explicit = cfg.ple_pin_heads_explicit;
+    if (!pins_explicit) {
+      if (const char* env_ph = std::getenv("VX_PLE_PIN_HEADS"); env_ph && *env_ph) {
+        eff_pins = env_ph;
+        pins_explicit = true;
+      }
+    }
+    if (pins_explicit && ple_row_bytes > 0) {
+      const auto spec = tier::parse_ple_pin_heads(eff_pins, ple_rows);
+      if (spec.policy == tier::PlePinPolicy::Explicit) {
+        uint64_t need_pin = 0;
+        for (int h : spec.explicit_heads) {
+          if (h >= 0 && static_cast<size_t>(h) < ple_sizes.size()) {
+            need_pin += static_cast<uint64_t>(std::max<int64_t>(0, ple_sizes[static_cast<size_t>(h)])) *
+                        static_cast<uint64_t>(ple_row_bytes);
+          }
+        }
+        return std::min<uint64_t>(ple_tensor->nbytes, need_pin);
+      }
+    }
+    return 0ULL;
   }
 
   void resolve_ple_residency() {
@@ -2655,6 +2678,7 @@ struct Engine::Impl {
           const double lo = std::min(hi, std::max(0.5, cfg.ple_cache_gb));
           return std::clamp(headroom_gb * 0.65, lo, hi);
         };
+        bool explicit_ple_head_pin = false;
         double budget_gb = 0.0;
         if (eff_ple_ram_explicit) {
           budget_gb = std::min(eff_ple_ram_gb, ple_table_gb);
@@ -2667,6 +2691,7 @@ struct Engine::Impl {
               budget_gb = headroom_gb > 1.0 ? auto_ple_budget_gb() : std::min(ple_table_gb, std::max(0.5, cfg.ple_cache_gb));
             }
           } else if (spec.policy == tier::PlePinPolicy::Explicit) {
+            explicit_ple_head_pin = true;
             uint64_t need_pin = 0;
             for (int h : spec.explicit_heads) {
               if (h >= 0 && static_cast<size_t>(h) < ple_sizes.size()) {
@@ -2689,9 +2714,10 @@ struct Engine::Impl {
         const auto pplan = tier::plan_ple_partial_budget(
             total_budget_b, static_cast<uint64_t>(ple_row_bytes), n_rows, ple_off, ple_sizes,
             ple_heads_per, eff_pin_heads, explicit_cache_b);
-        if (eff_ple_ram_explicit && rp.avail > 0 && pplan.total_ram_bytes > eff_avail_b) {
-          fail("gpu: explicit --ple-ram-gb ({:.2f} GB) exceeds remaining available host RAM ({:.2f} GB); "
-               "lower --ple-ram-gb or --expert-ram-gb",
+        if ((eff_ple_ram_explicit || explicit_ple_head_pin) && rp.avail > 0 && pplan.total_ram_bytes > eff_avail_b) {
+          fail("gpu: explicit {} ({:.2f} GB) exceeds remaining available host RAM ({:.2f} GB); "
+               "lower --ple-ram-gb, pin fewer heads via --ple-pin-heads, or lower --expert-ram-gb",
+               eff_ple_ram_explicit ? "--ple-ram-gb" : "--ple-pin-heads",
                static_cast<double>(pplan.total_ram_bytes) / 1e9, avail_gb);
         }
         pinned_ranges = pplan.pinned_ranges;
@@ -2912,6 +2938,8 @@ struct Engine::Impl {
       }
     }
     int64_t vram_cap_required_total = 0;
+    bool explicit_vram_pool_cap = false;
+    int64_t overflow_required_ram = 0;
     if (paged_on) {
       int env_pool_pages = cfg.kv_pool_pages;
       if (env_pool_pages <= 0) {
@@ -2922,6 +2950,7 @@ struct Engine::Impl {
         if (const char* eb = std::getenv("VX_KV_BUDGET_MB"); eb && *eb && std::atof(eb) > 0.0)
           env_budget_b = static_cast<uint64_t>(std::atof(eb) * 1048576.0);
       }
+      explicit_vram_pool_cap = (env_pool_pages > 0 || env_budget_b > 0);
       if (env_pool_pages > 0) {
         usable_pages = std::max<int64_t>(R, env_pool_pages);
         total_pages = usable_pages + 1;
@@ -2980,6 +3009,12 @@ struct Engine::Impl {
       // when serve/backend pinned long-ctx overflow (cfg.kv_ram_overflow), or when auto-sizing capped VRAM < D.max_pages.
       // Never override an explicit caller cap (cfg.kv_pool_pages / VX_KV_POOL_PAGES / VX_KV_BUDGET_MB) unless opted in.
       const bool auto_ram_allowed = (env_pool_pages <= 0 && env_budget_b == 0) || cfg.kv_ram_overflow || kv_ram_force_on;
+      if (cfg.kv_ram_overflow && !planned_ram_pages && explicit_vram_pool_cap && usable_pages < D.max_pages) {
+        const int64_t target_tot =
+            (R == 1) ? D.max_pages
+                     : std::min<int64_t>(full_static, D.max_pages + static_cast<int64_t>(R - 1) * 64);
+        overflow_required_ram = std::max<int64_t>(0, target_tot - usable_pages);
+      }
       if (kv_ram_env_on && kv_only_page_bytes > 0) {
         int64_t want_ram = 0;
         if (env_ram_pages > 0) {
@@ -3113,6 +3148,17 @@ struct Engine::Impl {
         std::fprintf(stderr, "gpu: [KV-RAM] pinned mapped host allocation for %lld RAM pages failed; continuing VRAM-only\n",
                      static_cast<long long>(ram_pages));
       }
+    }
+    if (kv_ram_overflow_shortfall(cfg.kv_ram_overflow, planned_ram_pages, explicit_vram_pool_cap,
+                                  overflow_required_ram, P.n_ram_pages)) {
+      fail("gpu: [KV-RAM] pinned --ctx {} requires {} overflow KV-RAM pages ({:.1f} MB) beyond {} VRAM KV pages, "
+           "but only {} RAM pages ({:.1f} MB) were allocated (max {} tokens < {}); "
+           "raise --kv-ram-gb, lower --ctx/--slots, or use --kv i8/q4",
+           cfg.max_context, overflow_required_ram,
+           static_cast<double>(overflow_required_ram) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+           usable_pages, P.n_ram_pages,
+           static_cast<double>(P.n_ram_pages) * static_cast<double>(kv_only_page_bytes) / 1048576.0,
+           (usable_pages + P.n_ram_pages) * D.page, cfg.max_context);
     }
     if (vram_cap_required_total > 0) {
       const AutoRamKvRebalance reb = rebalance_ram_kv_pool(
