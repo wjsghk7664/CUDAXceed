@@ -31,6 +31,7 @@ struct Mistral5Config {
   std::vector<int> devices = {0};   // CUDA device ordinals for TP+EP (1, 2, 3, 4, 6, ...)
   int max_requests = 4;             // concurrent request slots
   int max_context = 8192;           // max tokens per slot
+  bool max_context_explicit = false; // true when user passed explicit numeric --ctx / --max-context
   int max_rows = 64;                // max rows per batched decode/verify window
   int prefill_chunk = 512;          // chunk size for chunked prefill
   bool prefill_chunk_explicit = false; // true when user passed explicit --chunk
@@ -161,6 +162,7 @@ struct EngineInfo {
   bool offloading = false;
   bool tp_ep = false;
   bool p2p_nvlink = false;
+  bool has_remote_pp = false;
   double expert_residency = 1.0;
   uint64_t kv_bytes_per_token = 0;
   uint64_t kv_vram_bytes = 0;

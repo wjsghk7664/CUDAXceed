@@ -2180,6 +2180,7 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
   info.offloading = any_offload;
   info.tp_ep = (W > 1);
   info.p2p_nvlink = p2p_nvlink;
+  info.has_remote_pp = remote_pp_active;
   const uint64_t total_vram_res_all = total_res_bytes_all + remote_res_bytes_all;
   info.expert_residency = total_exp_bytes_all > 0
                               ? static_cast<double>(total_vram_res_all) / static_cast<double>(total_exp_bytes_all)
@@ -6547,6 +6548,7 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
       }
       Rk.kv_vram_bytes = flat_b;
       Rk.kv_ram_bytes = 0ULL;
+      Rk.flat_kv_ctx_stride = cfg.max_context;
       continue;
     }
 
@@ -6662,12 +6664,12 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
     }
 
     const size_t bt_cnt = static_cast<size_t>(cfg.max_requests) * static_cast<size_t>(max_pages);
-    int32_t* h_bt = nullptr;
-    int32_t* d_bt = nullptr;
-    VX_CK_ALLOC(cudaHostAlloc(&h_bt, bt_cnt * sizeof(int32_t), cudaHostAllocPortable));
-    VX_CK_ALLOC(cudaMalloc(&d_bt, bt_cnt * sizeof(int32_t)));
-    Rk.kv_pool.init(cfg.max_requests, cfg.max_context, alloc_vram_pg, alloc_ram_pg, idx_in_vram, h_bt, d_bt);
-    VX_CK(cudaMemcpy(d_bt, h_bt, bt_cnt * sizeof(int32_t), cudaMemcpyHostToDevice));
+    // Register pointers directly on Rk.kv_pool so cleanup_rank() frees them on any exception.
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.kv_pool.h_bt, bt_cnt * sizeof(int32_t), cudaHostAllocPortable));
+    VX_CK_ALLOC(cudaMalloc(&Rk.kv_pool.d_bt, bt_cnt * sizeof(int32_t)));
+    Rk.kv_pool.init(cfg.max_requests, cfg.max_context, alloc_vram_pg, alloc_ram_pg, idx_in_vram,
+                    Rk.kv_pool.h_bt, Rk.kv_pool.d_bt);
+    VX_CK(cudaMemcpy(Rk.kv_pool.d_bt, Rk.kv_pool.h_bt, bt_cnt * sizeof(int32_t), cudaMemcpyHostToDevice));
     vram_alloc_b += bt_cnt * sizeof(int32_t);
 
     // Zero the single reserved sink page so unmapped slots never contain garbage/NaNs.
@@ -6714,10 +6716,38 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
     Rk.kv_vram_bytes = vram_alloc_b;
     Rk.kv_ram_bytes = ram_alloc_b;
   }
+
+  // Reconcile effective single-request context capacity when RAM backoff or tight host budgets
+  // shrank the allocated paged pool below max_pages (never advertise unreachable max_context).
+  int32_t min_paged_usable = std::numeric_limits<int32_t>::max();
+  for (int r = 0; r < W; ++r) {
+    const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+    if (!Rk.kv_pool.enabled) continue;
+    min_paged_usable = std::min(min_paged_usable, Rk.kv_pool.total_usable_pages());
+  }
+  if (min_paged_usable != std::numeric_limits<int32_t>::max() && min_paged_usable < max_pages) {
+    const int32_t cap_tokens = min_paged_usable * kern::kM5KvPage;
+    if (!cfg.max_context_explicit && cap_tokens >= kern::kM5KvPage) {
+      std::fprintf(stderr,
+                   "mistral5: warning: paged KV pool yielded %d usable page(s) (%d tok) < auto --ctx %d; "
+                   "clamping max_context to %d\n",
+                   min_paged_usable, cap_tokens, cfg.max_context, cap_tokens);
+      cfg.max_context = cap_tokens;
+    } else if (!eff_pool_pages_set && !eff_ram_pages_set && eff_vram_mb <= 0) {
+      fail("mistral5: allocated paged KV pool capacity ({} tokens = {} pages across VRAM+RAM) cannot fit "
+           "requested --ctx {}; lower --ctx, reduce --slots, or free host RAM",
+           cap_tokens, min_paged_usable, cfg.max_context);
+    } else if (cap_tokens < cfg.max_context && cap_tokens >= kern::kM5KvPage) {
+      cfg.max_context = cap_tokens;
+    } else if (cap_tokens < kern::kM5KvPage) {
+      fail("mistral5: allocated paged KV pool has 0 usable pages (cannot satisfy --ctx {})", cfg.max_context);
+    }
+  }
 }
 
 void Mistral5Engine::Impl::ensure_kv_pages(int slot, int end_pos) {
   if (slot < 0 || slot >= cfg.max_requests || end_pos <= 0) return;
+  std::lock_guard<std::mutex> lk(kv_pool_mu);
   const int32_t clamped_end = std::min<int32_t>(end_pos, cfg.max_context);
   bool any_work = false;
   for (int r = 0; r < W; ++r) {
@@ -6748,6 +6778,7 @@ void Mistral5Engine::Impl::ensure_kv_pages(int slot, int end_pos) {
 
 void Mistral5Engine::Impl::release_kv_pages(int slot, int32_t from_page) {
   if (slot < 0 || slot >= cfg.max_requests) return;
+  std::lock_guard<std::mutex> lk(kv_pool_mu);
   for (int r = 0; r < W; ++r) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     if (!Rk.kv_pool.enabled) continue;

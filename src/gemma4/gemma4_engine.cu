@@ -132,6 +132,7 @@ struct DevMat {
   // FITQ 1.0 metadata (when is_fitq1 == true)
   bool is_fitq1 = false;
   bool fitq1_plain8 = false;
+  bool fitq1_force_a16 = false;
   uint8_t fitq1_code = 0;
   uint16_t* d_s_row = nullptr;
   uint32_t* d_out_signs = nullptr;
@@ -578,6 +579,7 @@ DevMat upload_fitq1_col_slice(const fitq::FitqFile& ff, const std::string& name,
     m.ncols = nc;
     m.is_fitq1 = true;
     m.fitq1_plain8 = !is_packed;
+    m.fitq1_force_a16 = true;  // K-sharded TP linear: use associative FP32 activations (avoid per-rank local A8 amax drift)
     m.fitq1_rot_in = rec.rot_in;
     m.fitq1_rot_out = rec.rot_out;
     try {
@@ -696,6 +698,10 @@ Fitq1MatPartMeta compute_fitq1_part_meta(const fitq::TensorRecord& rec, const fi
   }
   const auto* cs = fitq::code_spec(rec.code);
   if (!cs) vx::fail("gemma4 fitq: invalid FITQ code for routed expert tensor '{}'", rec.name);
+  if (rec.rot_out > 128 || rec.rot_in > 4096) {
+    vx::fail("gemma4 fitq: routed expert tensor '{}' has unsupported rotation (rot_in={}, rot_out={}; max rot_in=4096, rot_out=128)",
+             rec.name, rec.rot_in, rec.rot_out);
+  }
   Fitq1MatPartMeta pm{};
   pm.unit = rec.unit;
   pm.c256 = cs->c256;
@@ -1192,7 +1198,8 @@ struct Gemma4Engine::Impl {
       return;
     }
     // FORMAT.md §9.2: matrices with rot_in == 1 (or meta.activation_route == "a16") MUST use A16 (FP32).
-    const bool use_a16 = cfg.exact_mode || fitq1_force_a16 || (m.fitq1_rot_in <= 1);
+    // K-sharded TP matrices (m.fitq1_force_a16) also use A16 so partial sums across GPUs are associative.
+    const bool use_a16 = cfg.exact_mode || fitq1_force_a16 || m.fitq1_force_a16 || (m.fitq1_rot_in <= 1);
     if (use_a16) {
       const float* x_f32 = X;
       if (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr) {
@@ -1238,7 +1245,11 @@ struct Gemma4Engine::Impl {
   }
 
   void lookup_embed(RankCtx& r0, const int32_t* d_toks, int R, float sc, float* d_out, cudaStream_t s) {
-    if (r0.w_embd.is_fitq1 && r0.w_embd.fitq1_plain8) {
+    if (r0.w_embd.is_fitq1) {
+      if (!r0.w_embd.fitq1_plain8 || r0.w_embd.fitq1_rot_in > 1 || r0.w_embd.fitq1_rot_out > 1) {
+        vx::fail("gemma4 fitq: unsupported FITQ embedding lookup layout (plain8={}, rot_in={}, rot_out={})",
+                 r0.w_embd.fitq1_plain8 ? 1 : 0, r0.w_embd.fitq1_rot_in, r0.w_embd.fitq1_rot_out);
+      }
       kern::launch_g4_embed_lookup_fitq1_int8row(
           r0.w_embd.d_ptr, r0.w_embd.d_s_row, d_toks, R, hp.n_embd, hp.effective_vocab(), sc, d_out, s);
     } else {
@@ -1711,6 +1722,15 @@ struct Gemma4Engine::Impl {
                 : (ff->find("lm_head.weight") ? "lm_head.weight" : (ff->find("lm_head") ? "lm_head" : ""));
         const std::string lm_name = !head_cand.empty() ? head_cand : emb_name;
         if (rk == 0) {
+          const auto& emb_rec = ff->require(emb_name);
+          const bool emb_ok = (emb_rec.kind == fitq::StorageKind::Exact) ||
+                              (emb_rec.kind == fitq::StorageKind::Int8Row) ||
+                              (emb_rec.kind == fitq::StorageKind::Plain8 &&
+                               emb_rec.rot_in == 1 && emb_rec.rot_out == 1);
+          if (!emb_ok) {
+            vx::fail("gemma4 fitq: unsupported embedding storage kind '{}' (rot_in={}, rot_out={}) for '{}'; supported: exact, int8row, or unrotated plain8",
+                     fitq::storage_kind_name(emb_rec.kind), emb_rec.rot_in, emb_rec.rot_out, emb_name);
+          }
           rc.w_embd = upload_fitq1_row_slice(*ff, emb_name, 0, n_vocab, hp.n_embd, cfg.exact_mode);
         }
         rc.d_out_norm = upload_fitq_f32_1d(*ff, on_name, hp.n_embd);
@@ -1920,8 +1940,11 @@ struct Gemma4Engine::Impl {
             lg.k_eq_v = false;
             lg.wv = upload_fitq1_row_slice(*ff, lp_base + "self_attn.v_proj.weight",
                                            kv0 * lg.head_dim, lg.n_head_kv_l * lg.head_dim, hp.n_embd, cfg.exact_mode);
-          } else {
+          } else if (!lg.is_swa && hp.attention_k_eq_v) {
             lg.k_eq_v = true;
+          } else {
+            vx::fail("gemma4 fitq: missing required tensor '{}self_attn.v_proj.weight' (is_swa={}, attention_k_eq_v={})",
+                     lp_base, lg.is_swa ? 1 : 0, hp.attention_k_eq_v ? 1 : 0);
           }
           lg.wo = upload_fitq1_col_slice(*ff, lp_base + "self_attn.o_proj.weight",
                                          rc.q0 * lg.head_dim, lg.n_head_q_l * lg.head_dim,

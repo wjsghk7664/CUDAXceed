@@ -625,7 +625,7 @@ class Mistral5GpuBackend final : public serve::Backend {
                                  ? std::min(base_draft_nodes, cfg_.draft_depth)
                                  : base_draft_nodes;
     info_.auto_draft_conf = 0.0f;
-    info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump);
+    info_.snapshots = m5_backend_snapshots_allowed(ei.has_dflash2_tap_dump) && !ei.has_remote_pp;
     info_.radix_cache = info_.snapshots;
     info_.radix_prefixes_in_ram = true;
     // info_.embeddings = true;
@@ -3234,6 +3234,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   }
   const bool has_num_mctx = has_opt(norm, "max-context") && !is_auto_kw(get_opt(norm, "max-context"));
   const bool has_num_ctx = has_opt(norm, "ctx") && !is_auto_kw(get_opt(norm, "ctx"));
+  c.max_context_explicit = (has_num_mctx || has_num_ctx);
   const bool ctx_auto_req =
       !has_num_mctx && !has_num_ctx &&
       (flag_on(norm, "ctx-auto") ||

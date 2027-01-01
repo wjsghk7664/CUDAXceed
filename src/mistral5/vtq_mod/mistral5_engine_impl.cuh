@@ -1075,6 +1075,7 @@ struct RankCtx {
   void* d_mtp_idx_k_ram = nullptr;
   uint64_t kv_vram_bytes = 0;       // Actual VRAM KV + block-table bytes allocated on this rank
   uint64_t kv_ram_bytes = 0;        // Actual mapped pinned RAM KV bytes allocated on this rank
+  int32_t flat_kv_ctx_stride = 0;   // Contiguous flat KV token stride when !kv_pool.enabled
 
   kern::M5KvPoolView make_kv_view(bool is_mtp, int32_t kv_l, int32_t max_ctx) const noexcept {
     const int32_t n_kv_l = is_mtp ? 1 : n_mqa_local;
@@ -1084,7 +1085,8 @@ struct RankCtx {
     __half* kv_vs_v = is_mtp ? d_mtp_kv_v_scale : d_kv_v_scale;
     void* idx_v = is_mtp ? d_mtp_idx_k : d_idx_k;
     if (!kv_pool.enabled) {
-      return kern::M5KvPoolView::make_flat(kv_k_v, kv_v_v, kv_ks_v, kv_vs_v, idx_v, n_kv_l, kv_l, max_ctx);
+      const int32_t eff_stride = (flat_kv_ctx_stride > 0) ? flat_kv_ctx_stride : max_ctx;
+      return kern::M5KvPoolView::make_flat(kv_k_v, kv_v_v, kv_ks_v, kv_vs_v, idx_v, n_kv_l, kv_l, eff_stride);
     }
     kern::M5KvPoolView v{};
     v.k_vram = kv_k_v;
@@ -1605,6 +1607,7 @@ struct Mistral5Engine::Impl {
   bool tail_rx_free[2] = {true, true};
   int tail_wave_slot = -1;
   int tail_wave_mb_count = 0;
+  std::mutex kv_pool_mu;
   std::mutex pp_wave_mu;
   std::condition_variable pp_wave_cv;
   bool pp_wave_done = false;

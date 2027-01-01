@@ -1263,6 +1263,9 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
     sm.pos += n_acc;
     sm.mtp_kv_pos = std::max(0, sm.pos - 1);
     sm.has_h_final = true;
+    // Release any extra KV pages allocated for rejected speculative tail tokens past sm.pos.
+    const int32_t keep_pg = (sm.pos > 0) ? ((sm.pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift) : 0;
+    release_kv_pages(sl, keep_pg);
     st.decode_tokens += static_cast<uint64_t>(n_acc);
     st.mtp_drafted += static_cast<uint64_t>(std::max<int>(0, static_cast<int>(cm.tokens.size()) - 1));
     st.mtp_accepted += static_cast<uint64_t>(std::max<int>(0, n_acc - 1));
@@ -1273,6 +1276,7 @@ void Mistral5Engine::Impl::commit_chains(const std::vector<ChainCommitIn>& commi
 
 // ---- Host-RAM Slot Snapshots / Restore ----
 int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
+  if (remote_pp_active || is_remote_head || is_remote_tail) return -1;
   if (slot < 0 || slot >= cfg.max_requests || !slots[static_cast<size_t>(slot)].active) return -1;
   const SlotMeta& sm = slots[static_cast<size_t>(slot)];
   HostSnapshot hs;
@@ -1303,6 +1307,7 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
   // KV / Indexer (stage-aware for PP-Hybrid & PP-Multi, flat or paged VRAM+RAM!) & h_final / MTP KV (head lead)
   {
     const RankCtx& Rhead = ranks[static_cast<size_t>(head_beg())];
+    if (!Rhead.owns_head_and_mtp || !Rhead.d_slot_h_final) return -1;
     VX_CK(cudaSetDevice(Rhead.dev));
     hs.h_final.resize(static_cast<size_t>(D) * sizeof(float));
     VX_CK(cudaMemcpy(hs.h_final.data(), Rhead.d_slot_h_final + static_cast<size_t>(slot) * D,
@@ -1316,8 +1321,10 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
       const void* ix_vram = is_mtp ? Rsrc.d_mtp_idx_k : Rsrc.d_idx_k;
       VX_CK(cudaSetDevice(Rsrc.dev));
       if (!Rsrc.kv_pool.enabled) {
+        const size_t flat_stride = static_cast<size_t>(
+            (Rsrc.flat_kv_ctx_stride > 0) ? Rsrc.flat_kv_ctx_stride : cfg.max_context);
         const size_t tok_off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
-                               static_cast<size_t>(cfg.max_context);
+                               flat_stride;
         const size_t nt = static_cast<size_t>(n_toks);
         VX_CK(cudaMemcpy(dst_k, static_cast<const uint8_t*>(k_vram) + tok_off * k_row_b, nt * k_row_b,
                          cudaMemcpyDeviceToHost));
@@ -1410,7 +1417,7 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
       if (vs_row_b > 0) hs.kv_v_scale.resize(static_cast<size_t>(n_mqa) * per_l_vs);
       hs.idx_k.resize(static_cast<size_t>(n_mqa) * per_l_ix);
       for (int ql = 0; ql < n_mqa; ++ql) {
-        const RankCtx* psrc = &Rhead;
+        const RankCtx* psrc = nullptr;
         for (int r = 0; r < W; ++r) {
           const RankCtx& Rk = ranks[static_cast<size_t>(r)];
           if (!Rk.is_ep_aux && Rk.n_mqa_local > 0 && ql >= Rk.mqa_beg && ql < Rk.mqa_beg + Rk.n_mqa_local) {
@@ -1418,6 +1425,7 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
             break;
           }
         }
+        if (!psrc) return -1;
         const RankCtx& Rsrc = *psrc;
         const int lql = ql - Rsrc.mqa_beg;
         copy_layer_d2h(Rsrc, lql, Rsrc.n_mqa_local, sm.pos, false,
@@ -1457,6 +1465,7 @@ int64_t Mistral5Engine::Impl::snapshot_slot(int slot) {
 
 
 bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
+  if (remote_pp_active || is_remote_head || is_remote_tail) return false;
   auto it = snaps.find(snap_id);
   if (it == snaps.end() || slot < 0 || slot >= cfg.max_requests || !slots[static_cast<size_t>(slot)].active) {
     return false;
@@ -1480,8 +1489,10 @@ bool Mistral5Engine::Impl::restore_slot(int64_t snap_id, int slot) {
     __half* vs_vram = is_mtp ? Rk.d_mtp_kv_v_scale : Rk.d_kv_v_scale;
     void* ix_vram = is_mtp ? Rk.d_mtp_idx_k : Rk.d_idx_k;
     if (!Rk.kv_pool.enabled) {
+      const size_t flat_stride = static_cast<size_t>(
+          (Rk.flat_kv_ctx_stride > 0) ? Rk.flat_kv_ctx_stride : cfg.max_context);
       const size_t tok_off = (static_cast<size_t>(slot) * static_cast<size_t>(n_kv_l) + static_cast<size_t>(lql)) *
-                             static_cast<size_t>(cfg.max_context);
+                             flat_stride;
       const size_t nt = static_cast<size_t>(n_toks);
       VX_CK(cudaMemcpyAsync(static_cast<uint8_t*>(k_vram) + tok_off * k_row_b, src_k, nt * k_row_b,
                             cudaMemcpyHostToDevice, Rk.stream));

@@ -1197,7 +1197,7 @@ void test_v122_gemma4_fitq1_moe_routing_and_binding() {
     const std::string meta_model =
         "{\"hidden_size\":16,\"model_type\":\"llama\",\"num_hidden_layers\":2,\"vocab_size\":32}";
     const std::string names =
-        "{\"embedding\":\"model.embed_tokens.weight\",\"head\":\"lm_head.weight\",\"layers\":\"model.layers.\"}";
+        "{\"embedding\":\"model.embed_tokens.weight\",\"experts\":\"experts\",\"head\":\"lm_head.weight\",\"layers\":\"model.layers.\"}";
     const std::string tensors =
         "{\"model.norm.weight\":{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{\"data\":[0,64]},\"role\":\"norm\",\"shape\":[16]}}";
     const std::string tsha = "{\"model.norm.weight\":\"" + h_w + "\"}";
@@ -1235,8 +1235,15 @@ void test_v122_gemma4_fitq1_moe_routing_and_binding() {
         "#83: bind_gemma4_fitq extracts MoE hyperparameters cleanly from nested config.text_config");
   check(!mb.hp.tied_embeddings,
         "#83: bind_gemma4_fitq clears tied_embeddings when untied lm_head.weight is present");
-  check(mb.unknown.empty() && mb.missing.empty(),
-        "#83: bind_gemma4_fitq has zero unknown and zero missing tensors");
+  check(mb.unknown.empty(),
+        "#83: bind_gemma4_fitq has zero unknown tensors");
+  // Verify P1-4: SWA layer 0 requires self_attn.v_proj.weight while global layer 1 (attention_k_eq_v=true) does not.
+  const bool l0_v_missing = std::find(mb.missing.begin(), mb.missing.end(),
+                                      "model.language_model.layers.0.self_attn.v_proj.weight") != mb.missing.end();
+  const bool l1_v_missing = std::find(mb.missing.begin(), mb.missing.end(),
+                                      "model.language_model.layers.1.self_attn.v_proj.weight") != mb.missing.end();
+  check(l0_v_missing && !l1_v_missing,
+        "#83: bind_gemma4_fitq requires v_proj on SWA layer 0 and permits omitting v_proj on global k_eq_v layer 1");
   uint64_t sum_all = 0;
   for (const auto* t : mf.tensors()) sum_all += t->nbytes;
   check(mb.bytes.routed_expert == (32u + 256u + 64u + 512u) &&

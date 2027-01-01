@@ -5448,6 +5448,9 @@ void Mistral5Engine::Impl::pp_head_commit_chains(const std::vector<ChainCommitIn
       }
     }
     slots[static_cast<size_t>(sl)].pos += cm.n_accept_total;
+    const int32_t new_pos = slots[static_cast<size_t>(sl)].pos;
+    const int32_t keep_pg = (new_pos > 0) ? ((new_pos + kern::kM5KvPage - 1) >> kern::kM5KvPageShift) : 0;
+    release_kv_pages(sl, keep_pg);
   }
 }
 

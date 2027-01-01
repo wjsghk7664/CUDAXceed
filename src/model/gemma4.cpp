@@ -431,6 +431,32 @@ ModelBinding bind_gemma4_fitq(const gguf::ModelFiles& mf) {
     b.expert_bytes_min = *mn / static_cast<uint64_t>(hp.n_expert);
     b.expert_bytes_max = *mx / static_cast<uint64_t>(hp.n_expert);
   }
+
+  // Validate required global & per-layer FITQ tensors (matching bind_gemma4 GGUF checks).
+  if (!ff->find(emb_name)) mb.missing.push_back(emb_name);
+  if (!ff->find("model.language_model.norm.weight") && !ff->find("model.norm.weight")) {
+    mb.missing.push_back("output_norm");
+  }
+  const std::string pfx_base = !layers_pfx.empty()
+                                   ? layers_pfx
+                                   : (ff->find("model.language_model.layers.0.input_layernorm.weight")
+                                          ? "model.language_model.layers."
+                                          : "model.layers.");
+  for (int l = 0; l < hp.n_layer; ++l) {
+    const std::string lp = pfx_base + std::to_string(l) + ".";
+    auto req = [&](const char* sfx) {
+      if (!ff->find(lp + sfx)) mb.missing.push_back(lp + sfx);
+    };
+    req("input_layernorm.weight");
+    req("self_attn.q_proj.weight");
+    req("self_attn.k_proj.weight");
+    if (hp.layer_is_swa[static_cast<size_t>(l)] || !hp.attention_k_eq_v) {
+      req("self_attn.v_proj.weight");
+    }
+    req("self_attn.o_proj.weight");
+    req("post_attention_layernorm.weight");
+    req("router.proj.weight");
+  }
   return mb;
 }
 
