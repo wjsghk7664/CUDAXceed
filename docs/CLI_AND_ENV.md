@@ -184,7 +184,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): Per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
 - **`--chunk <rows>`**: Explicit prefill chunk rows override for `vx serve` / `vx bench` / `vx-prefill` (forwarded to Mistral 5, Gemma 4, DeepSeek-V4.1, and the serve scheduler `--chunk-max` cap when `--chunk-max` is unset).
   For Hy4 `vx-prefill prefill`, `--prefill-chunk` takes precedence over `--chunk`. Omitting both selects 1024 rows. Set either option to `0` for automatic sizing.
-- **`--ple-direct` / `--ple-map` / `--ple-lock`**: Controls per-layer token embedding (PLE) host residency (`--ple-direct` keeps direct file reads, `--ple-map` uses zero-copy `mmap`, `--ple-lock` / `VX_PLE_LOCK=1` locks mapped PLE pages in RAM via `mlock()` on Linux when `RLIMIT_MEMLOCK` allows).
+- **`--ple-direct` / `--ple-map` / `--ple-lock` / `--ple-ram-gb <GB|auto>` / `--ple-pin-heads <auto|trigram|bigram|none|h0,h1,...>` / `--ple-qd <N>`**: Controls per-layer token embedding (PLE) host residency. When the full PLE table exceeds available RAM, `--ple-ram-gb` (or `auto`) partitions the RAM budget into zero-overhead flat pinned head ranges (prioritizing highest-miss trigram heads by default) plus a compact flat-hashed CLOCK row cache for unpinned heads, shared once across all TP+EP ranks; `--ple-qd` defaults to `32` (minimum `16`) for SSD direct I/O; `--ple-map` uses zero-copy `mmap`, and `--ple-lock` / `VX_PLE_LOCK=1` locks mapped PLE pages in RAM via `mlock()` on Linux when `RLIMIT_MEMLOCK` allows.
+- **`--kv-ram <auto|0|1>` / `--kv-ram-gb <GB|auto>`**: Controls lossless active `KvTier::Ram` host-RAM overflow for QSA KV cache across single-GPU and `--parallel tp_ep` ranks (decoupled from per-rank TP+EP expert VRAM residency so multi-slot contexts preserve 100% expert VRAM residency).
 - **`--track-opt s3:...`**: Offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
 ### Serving, Adapters & Security
@@ -296,7 +297,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 |---|---|---|
 | **`VX_KV_DTYPE`** | `f16` | Runtime KV precision (`f16`, `k32`, `f32`, `k16v8`, `i8`, `k8v4`, `q4`, `auto`). |
 | **`VX_KV_QJL`** | `1` | TurboQuant 1-bit QJL K-cache residual sidecar (`36 B/head` on `q4`; `0`=off). |
-| **`VX_KV_RAM`** / **`VX_KV_RAM_PAGES`** | `1` / `0` | Lossless active `KvTier::Ram` overflow (`0`=disable) and explicit pinned page count (`0`=auto). |
+| **`VX_KV_RAM`** / **`VX_KV_RAM_GB`** / **`VX_KV_RAM_PAGES`** | `1` / `auto` / `0` | Lossless active `KvTier::Ram` overflow (`0`=disable), total host RAM budget in GB (`0`=off, `auto`=headroom-sized), and explicit pinned page count (`0`=auto). |
 | **`VX_PAGED_KV`** / **`VX_RADIX_CACHE`** | `1` / `1` | 64-token physical KV paging and Copy-on-Write radix prefix caching (`0`=disable). |
 | **`VX_PREFIX_CACHE_DIR`** | *(unset)* | Radix `HiCache` L3 NVMe persistent prefix directory. |
 | **`VX_PREFIX_CACHE_RAM_MB`** / **`VX_HICACHE_RAM_MB`** | *(auto)* | L2 Host RAM demotion budget (`0`=off; `VX_HICACHE_RAM_MB` alias). |
@@ -346,6 +347,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_POP_AUTOCACHE`** | `1` | Persists observed MoE popularity profiles (`0`=off; uses embedded Qwen4 cold-start profile). |
 | **`VX_PF_SHORT_MAX`** | *(auto)* | Prompt length threshold switching `CertainChain` decode-graph prefill to S4 chunked prefill. |
 | **`VX_PLE_VRAM`** | `auto` | Place per-layer token embedding (PLE) table in VRAM when headroom permits (`0\|1\|auto`). |
+| **`VX_PLE_RAM_GB`** | `auto` | Total host RAM budget in GB for partial PLE head pinning + compact CLOCK cache when the full PLE table exceeds host RAM (overridden by `--ple-ram-gb`). |
+| **`VX_PLE_PIN_HEADS`** | `auto` | PLE head-pinning policy for partial RAM residency (`auto\|trigram\|bigram\|none\|h0,h1,...`; overridden by `--ple-pin-heads`). |
 | **`VX_PLE_LOCK`** | `0` | Lock mapped PLE table pages in physical RAM via `mlock()` on Linux (`0`=off, `1`=lock; overridden by `--ple-lock`). |
 | **`VX_STARTUP_TRIAL`** / **`VX_ONLINE_REPLAN`** | `auto` / `1` | Cached startup micro-trials and `20%` EWMA drift replanning (OFF in `reproducible`/`exact`). |
 | **`VX_WS_LEND_ASYNC`** / **`VX_WS_LEND_WAVE_MB`** | `1` / `128` | Async multi-wave H2D fill for lent S4 workspace (`0`=full sync; wave cap `[64, 4096]` MiB). |
