@@ -183,6 +183,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: Caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): Per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
 - **`--chunk <rows>`**: Explicit prefill chunk rows override for `vx serve` / `vx bench` / `vx-prefill` (forwarded to Mistral 5, Gemma 4, DeepSeek-V4.1, and the serve scheduler `--chunk-max` cap when `--chunk-max` is unset).
+  For Hy4 `vx-prefill prefill`, `--prefill-chunk` takes precedence over `--chunk`. Omitting both selects 1024 rows. Set either option to `0` for automatic sizing.
 - **`--ple-direct` / `--ple-map` / `--ple-lock`**: Controls per-layer token embedding (PLE) host residency (`--ple-direct` keeps direct file reads, `--ple-map` uses zero-copy `mmap`, `--ple-lock` / `VX_PLE_LOCK=1` locks mapped PLE pages in RAM via `mlock()` on Linux when `RLIMIT_MEMLOCK` allows).
 - **`--track-opt s3:...`**: Offloading policy options (e.g., `s3:auto_policy=2;cpus=0-7;policy=waterfill`).
 
