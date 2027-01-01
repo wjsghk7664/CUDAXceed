@@ -207,7 +207,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_TP_DIRECT_PUSH", "0", "parallel", "Opt-in EpDirectPushLL16 zero-ybuf GEMV epilogue into disjoint DirectPush ring (0 default on sm_70 avoids R=1 latency regression; 1 enables; OFF in lossless/exact/reproducible/verify)."},
     {"VX_TP_LL16_F16", "1", "parallel", "Symmetric 6xFP16+seq (2.67 B/elem) LL16 allreduce for R=1..60 in default/lossless modes (0 keeps 3xFP32; always FP32 under exact/reproducible/verify)."},
     {"VX_TP_W2_ACCUM", "auto", "parallel", "MoE W2 direct-accumulate into [R,H] ybuf (auto=0 at R==1 to avoid single-row atomicAdd overhead, 1 at R>=2 for multi-row Prose/Spec throughput; 0/1 force off/on; OFF in lossless/exact/reproducible/verify)."},
-    {"VX_VOLTA_VTQ_HC3", "0", "volta", "Opt-in Volta sm_70 INT8-activation HC3 MoE routed-expert path on quadpair VTQ_T2..T5 weights (0 default keeps FP32 activations; 1 enables; OFF in exact/lossless/reproducible/verify/batch-invariant)."},
+    {"VX_VOLTA_VTQ_HC3", "0", "volta", "Volta sm_70 VTQ HC3. Quadpair requires exactly 1 (off by default). Unset/auto enables canonical only. Explicit 0 disables both."},
     {"VX_VTQ_DIRECT_DN", "2", "volta", "Volta sm_70 direct VTQ_T2..T5 MoE down kernel across R=1..512 (2=reg LUT, 1=SMEM LUT, 0=off)."},
     {"VX_VTQ_DIRECT_GU", "2", "volta", "Volta sm_70 direct VTQ_T2..T5 MoE gate/up kernel across R=1..512 (2=reg LUT, 1=SMEM LUT, 0=off)."},
     {"VX_VTQ_FUSED_GU_SWIGLU", "0", "volta", "Opt-in small-M (M=1..16) fused VTQ MoE Gate+Up+SwiGLU -> VtqAct128 epilogue with SM-scaled Split-K and down grid (0 default keeps faster unfused gate/up + full dn_gy on sm_70; 1 enables; OFF in exact/reproducible/verify)."},

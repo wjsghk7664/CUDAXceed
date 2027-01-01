@@ -367,7 +367,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 
 | Variable | Default | Description |
 |---|---|---|
-| **`VX_VOLTA_VTQ_HC3`** | `0` | Opt-in (`1`) Volta `sm_70` INT8-activation HC3 MoE routed-expert path on quadpair `VTQ_T2..T5` weights (`0` default keeps FP32 activations; OFF in `exact`, `lossless`, `reproducible`, `verify`, or batch-invariant runs). |
+| **`VX_VOLTA_VTQ_HC3`** | `0` (QP) | On Volta `sm_70`, unset or `auto` allows canonical VTQ HC3. `0` disables both paths. Only `1` also enables lossy INT8 activations on quadpair (QP) weights, subject to the exact, lossless, reproducible, verify and batch-invariance guards. |
+| **`VX_VTQ_DIRECT_GU`** / **`VX_VTQ_DIRECT_DN`** | `2` | QP HC3 direct gate/up (more than two rows) and down projections. `2` uses a register LUT, `1` shared memory, `0` the legacy kernels. Persisted QP HC3 prefixes are isolated by both modes. |
 
 #### Ampere `sm_80+` Core Kernels
 
