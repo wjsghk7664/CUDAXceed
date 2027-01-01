@@ -899,19 +899,73 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
   return c;
 }
 
-int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
+int cmd_run(const std::vector<std::string>& pos, const Opt& o_in) {
   if (pos.empty())
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
 #if defined(CX_ENABLE_HY4)
-  if (mb.hp.is_hy4()) return hy4::run_cli_run(mf, mb, o);
+  if (mb.hp.is_hy4()) return hy4::run_cli_run(mf, mb, o_in);
 #endif
-  if (!has(o, "prompts") && !has(o, "prompts-list"))
+  if (!has(o_in, "prompts") && !has(o_in, "prompts-list"))
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
-  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) return qwen4_fitq2::run_cli_run(mf, mb, o);
-  if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
-  if (mb.hp.is_gemma4()) return gemma4::run_cli_run(mf, mb, o);
+  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) return qwen4_fitq2::run_cli_run(mf, mb, o_in);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o_in);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_run(mf, mb, o_in);
+
+  // Normalize standard cross-backend aliases for generic MoE `vx run` and reject unsupported HY4-only flags.
+  Opt o = o_in;
+  auto merge_opt = [&](const char* alias_k, const char* canon_k, bool is_kv_mode = false) {
+    auto it = o.find(alias_k);
+    if (it == o.end()) return;
+    std::string val = it->second;
+    if (is_kv_mode) {
+      for (char& ch : val) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (val == "int8" || val == "q8" || val == "fp8") val = "i8";
+      else if (val == "fp16") val = "f16";
+      else if (val == "fp4" || val == "nvfp4" || val == "nvfp4-raw" || val == "nvfp4_raw" ||
+               val == "nvfp4-fwht" || val == "nvfp4_fwht") {
+        val = "q4";
+      }
+    }
+    auto cit = o.find(canon_k);
+    if (cit != o.end()) {
+      std::string cval = cit->second;
+      if (is_kv_mode) {
+        for (char& ch : cval) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      if (cval != val) fail("conflicting options --{} and --{} (use only one)", canon_k, alias_k);
+    } else {
+      o[canon_k] = std::move(val);
+    }
+    o.erase(it);
+  };
+  for (const char* dk : {"devices", "gpus"}) {
+    auto it = o.find(dk);
+    if (it == o.end()) continue;
+    const std::string val = it->second;
+    const bool single_dev = !val.empty() && val != "auto" && val.find(',') == std::string::npos && !has(o, "stages");
+    if (single_dev) {
+      if (has(o, "device") && get(o, "device") != val) {
+        fail("conflicting options --device and --{} (use only one)", dk);
+      }
+      o["device"] = val;
+    } else {
+      if (has(o, "stages") && get(o, "stages") != val) {
+        fail("conflicting options --stages and --{} (use only one)", dk);
+      }
+      o["stages"] = val;
+    }
+    o.erase(it);
+  }
+  merge_opt("kv-mode", "kv", /*is_kv_mode=*/true);
+  merge_opt("max-tokens", "gen");
+  merge_opt("n", "gen");
+  merge_opt("max-slots", "max-requests");
+  merge_opt("slots", "max-requests");
+  for (const char* unsup : {"cpu-threads", "engram", "no-engram", "dfly", "no-draft", "draft-depth", "no-think"}) {
+    if (has(o, unsup)) fail("vx run: --{} is not supported for this model backend", unsup);
+  }
   std::vector<Seq> seqs;
   std::vector<std::string> files = has(o, "prompts") ? split(get(o, "prompts"), ',') : std::vector<std::string>{};
   if (has(o, "prompts-list")) {  // one prompt file per line (blank lines and # comments skipped)
@@ -1223,6 +1277,15 @@ int cmd_split(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   Opt eff = o;
+  for (const char* dk : {"devices", "gpus"}) {
+    if (has(eff, dk)) {
+      if (has(eff, "stages") && get(eff, "stages") != get(eff, dk)) {
+        fail("conflicting options --stages and --{} (use only one)", dk);
+      }
+      eff["stages"] = get(eff, dk);
+      eff.erase(dk);
+    }
+  }
   if (!has(eff, "stages")) eff["stages"] = has(eff, "cards") ? get(eff, "cards") : "auto";
   const gpu::Config c = run_config(eff, 4, 4096);
   const multi::PipelineConfig pc = multi::pipeline_from_options(eff, c, mf, mb);

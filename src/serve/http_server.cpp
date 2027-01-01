@@ -245,6 +245,7 @@ struct BoundedModelSax final : nlohmann::json::json_sax_t {
 
   bool consume_scalar() {
     if (!root_seen) return false;
+    if (want_model_val && depth == 1) model.clear();
     want_model_val = false;
     return bump_node();
   }
@@ -261,16 +262,18 @@ struct BoundedModelSax final : nlohmann::json::json_sax_t {
     if (!bump_node()) return false;
     if (want_model_val && depth == 1) {
       model = std::move(val);
-      want_model_val = false;
-      return false;
     }
     want_model_val = false;
     return true;
   }
 
   bool start_object(std::size_t) override {
-    if (!root_seen) root_seen = true;
-    else want_model_val = false;
+    if (!root_seen) {
+      root_seen = true;
+    } else {
+      if (want_model_val && depth == 1) model.clear();
+      want_model_val = false;
+    }
     if (++depth > kMaxDepth || !bump_node()) return false;
     obj_key_counts.push_back(0);
     return true;
@@ -295,6 +298,7 @@ struct BoundedModelSax final : nlohmann::json::json_sax_t {
 
   bool start_array(std::size_t) override {
     if (!root_seen) return false;
+    if (want_model_val && depth == 1) model.clear();
     want_model_val = false;
     return ++depth <= kMaxDepth && bump_node();
   }
@@ -316,11 +320,13 @@ std::string extract_top_level_model_bounded(std::string_view body) {
   if (body.empty()) return {};
   BoundedModelSax sax;
   sax.obj_key_counts.reserve(16);
+  bool ok = false;
   try {
-    (void)nlohmann::json::sax_parse(body.begin(), body.end(), &sax);
+    ok = nlohmann::json::sax_parse(body.begin(), body.end(), &sax);
   } catch (...) {
     return {};
   }
+  if (!ok || !sax.root_seen || sax.depth != 0) return {};
   return sax.model;
 }
 }  // namespace

@@ -516,6 +516,9 @@ void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
     }
   }
 
+  // Serialize concurrent unpinned gather() callers across TP+EP shared ranks so releasing mu_
+  // during Windows IOCP bg_waiters_ waits never interleaves another rank's direct_dst_/collect().
+  std::lock_guard<std::mutex> gather_lk(gather_mu_);
   std::unique_lock<std::mutex> lk(mu_);
   if (fault_) fail("PLE tier: background IO fault");
   ++st_.calls;

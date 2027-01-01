@@ -65,7 +65,7 @@
 
 | 검증 대상 | 하드웨어 / 툴체인 | 검증 결과 |
 | :--- | :--- | :--- |
-| **Linux GCC 13 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | `epyc-server` GCC 13 | 경고 `0`, **CTest `41/41` PASS**, `vx-realworld-hardening-fixture` 스위트 #1–#13(**`207/207`** 검증) PASS, `test_export_fork.py` **`12/12` 포크 PASS** |
-| **Windows MSVC 19.44 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | Windows x64 MSVC 19.44 `/W4 /WX` | 경고 `0`, `vx-realworld-hardening-fixture`(**`207/207`**), `vx-plan-fixture`, `vx-close-fixture`(`1,803/1,803`), `vx-serve-protocol-fixture`, `axd-host-tests` PASS |
-| **Volta CUDA 12.9 (`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`)** | `epyc-server` CUDA 12.9 | 클린 빌드(경고 `0`), `vx` + `vx-realworld-hardening-fixture`(**`207/207`**) PASS |
+| **Linux GCC 13 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | `epyc-server` GCC 13 | 경고 `0`, **CTest `41/41` PASS**, `vx-realworld-hardening-fixture` 스위트 #1–#13(**`209/209`** 검증) PASS, `test_export_fork.py` **`12/12` 포크 PASS** |
+| **Windows MSVC 19.44 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | Windows x64 MSVC 19.44 `/W4 /WX` | 경고 `0`, `vx-realworld-hardening-fixture`(**`209/209`**), `vx-plan-fixture`, `vx-close-fixture`(`1,803/1,803`), `vx-serve-protocol-fixture`, `axd-host-tests` PASS |
+| **Volta CUDA 12.9 (`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`)** | `epyc-server` CUDA 12.9 | 클린 빌드(경고 `0`), `vx` + `vx-realworld-hardening-fixture`(**`209/209`**) PASS |
 | **12-포크 버전 동기화** | `scripts/export_fork.py` + `tests/test_export_fork.py` | `CMakeLists.txt`, `src/core/version.h`, `scripts/{vx_pull,export_fork}.py`, `scripts/install.ps1`, `docker-ghcr.yml`, 12개 `fork/profiles/*.cmake` 전체 `1.2.4` 일치 |

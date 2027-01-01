@@ -65,7 +65,7 @@
 
 | Verification Target | Hardware / Toolchain | Verified Result |
 | :--- | :--- | :--- |
-| **Linux GCC 13 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | `epyc-server` GCC 13 | `0` warnings, **CTest `41/41` PASS**, `vx-realworld-hardening-fixture` Suite #1–#13 (**`207/207`** checks) PASS, `test_export_fork.py` **`12/12` forks PASS** |
-| **Windows MSVC 19.44 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | Windows x64 MSVC 19.44 `/W4 /WX` | `0` warnings, `vx-realworld-hardening-fixture` (**`207/207`**), `vx-plan-fixture`, `vx-close-fixture` (`1,803/1,803`), `vx-serve-protocol-fixture`, `axd-host-tests` PASS |
-| **Volta CUDA 12.9 (`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`)** | `epyc-server` CUDA 12.9 | Clean build (`0` warnings), `vx` + `vx-realworld-hardening-fixture` (**`207/207`**) PASS |
+| **Linux GCC 13 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | `epyc-server` GCC 13 | `0` warnings, **CTest `41/41` PASS**, `vx-realworld-hardening-fixture` Suite #1–#13 (**`209/209`** checks) PASS, `test_export_fork.py` **`12/12` forks PASS** |
+| **Windows MSVC 19.44 Host (`-DVX_CUDA=OFF -DVX_WERROR=ON`)** | Windows x64 MSVC 19.44 `/W4 /WX` | `0` warnings, `vx-realworld-hardening-fixture` (**`209/209`**), `vx-plan-fixture`, `vx-close-fixture` (`1,803/1,803`), `vx-serve-protocol-fixture`, `axd-host-tests` PASS |
+| **Volta CUDA 12.9 (`-DVX_CUDA=ON -DVX_WERROR=ON -DCMAKE_CUDA_ARCHITECTURES=70`)** | `epyc-server` CUDA 12.9 | Clean build (`0` warnings), `vx` + `vx-realworld-hardening-fixture` (**`209/209`**) PASS |
 | **12-Fork Version Alignment** | `scripts/export_fork.py` + `tests/test_export_fork.py` | Synchronized `1.2.4` across `CMakeLists.txt`, `src/core/version.h`, `scripts/{vx_pull,export_fork}.py`, `scripts/install.ps1`, `docker-ghcr.yml`, all 12 `fork/profiles/*.cmake` |

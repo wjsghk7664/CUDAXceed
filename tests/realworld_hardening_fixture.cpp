@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1888,6 +1890,7 @@ void test_v124_comprehensive_bug_hardening() {
       f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     }
     bool neg_threw = false, oob_threw = false;
+    std::atomic<bool> conc_ok{true};
     {
       vx::tier::PleTier pt(tmp_ple, 0, 90, 128, 16384, 16, {}, false);
       uint8_t out_row[90]{};
@@ -1896,11 +1899,40 @@ void test_v124_comprehensive_bug_hardening() {
       const int64_t oob_id = 128;
       try { pt.gather(&neg_id, dst, 1); } catch (...) { neg_threw = true; }
       try { pt.gather(&oob_id, dst, 1); } catch (...) { oob_threw = true; }
+
+      // Concurrent multi-rank unpinned prefetch + gather stress (verifies gather_mu_ prevents IOCP deadlock)
+      auto worker = [&](int64_t base) {
+        try {
+          for (int it = 0; it < 8; ++it) {
+            int64_t ids[4] = {(base + it * 4 + 0) % 128, (base + it * 4 + 1) % 128,
+                              (base + it * 4 + 2) % 128, (base + it * 4 + 3) % 128};
+            int64_t pre[4] = {(base + it * 4 + 4) % 128, (base + it * 4 + 5) % 128,
+                              (base + it * 4 + 6) % 128, (base + it * 4 + 7) % 128};
+            uint8_t rows[4][90]{};
+            uint8_t* ptrs[4] = {rows[0], rows[1], rows[2], rows[3]};
+            pt.prefetch(pre, 4);
+            pt.gather(ids, ptrs, 4);
+            for (int r = 0; r < 4; ++r) {
+              for (int b = 0; b < 90; ++b) {
+                if (rows[r][b] != 0x2Au) conc_ok.store(false);
+              }
+            }
+          }
+        } catch (...) {
+          conc_ok.store(false);
+        }
+      };
+      std::thread t0(worker, 0);
+      std::thread t1(worker, 64);
+      t0.join();
+      t1.join();
     }
     std::error_code ec;
     std::filesystem::remove(tmp_ple, ec);
     check(neg_threw && oob_threw,
           "v1.2.4 P2-4: PleTier::gather() rejects -1 sentinel and OOB row IDs with 0 pinned segments");
+    check(conc_ok.load(),
+          "v1.2.4 R1-1: concurrent shared PleTier::gather()+prefetch() completes cleanly without IOCP deadlock");
   }
 
   // 4. [P2-14] Fitq2Model::is_fitq2_path accepts both directory and direct fitq_manifest.json file
@@ -1940,9 +1972,21 @@ void test_v124_comprehensive_bug_hardening() {
               opt.count("tail-skip") && opt.at("tail-skip") == "1" &&
               opt.count("draft-depth") && opt.at("draft-depth") == "5" &&
               opt.count("paged-kv-tokens") && opt.at("paged-kv-tokens") == "16384" &&
-              opt.count("gpus") && opt.at("gpus") == "0,1" &&
+              !opt.count("gpus") && opt.count("stages") && opt.at("stages") == "0,1" &&
               opt.count("cpu-threads") && opt.at("cpu-threads") == "8",
-          "v1.2.4 P1-8/P1-9/P2-8: parse_serve_argv accepts DS4.1, HY4, and Dense serving flags");
+          "v1.2.4 P1-8/P1-9/P2-8/R1-7: parse_serve_argv accepts DS4.1/HY4/Dense flags and canonicalizes --gpus -> stages");
+
+    bool gpus_conflict = false;
+    try {
+      std::vector<std::string> bad = {"model.gguf", "--gpus", "0,1", "--stages", "2,3"};
+      std::vector<char*> bav;
+      for (auto& s : bad) bav.push_back(s.data());
+      (void)vx::serve::parse_serve_argv(static_cast<int>(bav.size()), bav.data(), 0);
+    } catch (...) {
+      gpus_conflict = true;
+    }
+    check(gpus_conflict,
+          "v1.2.4 R1-7: parse_serve_argv rejects conflicting --gpus and --stages");
   }
 
 #if defined(CX_ENABLE_DENSE_MODELS)

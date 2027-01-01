@@ -104,6 +104,7 @@ class PleTier {
   std::atomic<uint64_t> fast_rows_{0};          // rows served lock-free from pinned_arena_
   uint64_t reuse_hits_ = 0, reuse_rows_ = 0;    // hits on rows read more than a window ago (the cache's reuse)
   std::unordered_map<int64_t, std::vector<uint8_t*>> direct_dst_;
+  mutable std::mutex gather_mu_;  // serializes concurrent gather() calls while allowing mu_ release during IOCP waits
   mutable std::mutex mu_;
   std::condition_variable cv_;
   std::thread th_;

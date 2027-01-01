@@ -283,7 +283,7 @@ std::string canonicalize_serve_option_key(std::string_view k) {
   if (k == "gpu-mode") return "parallel";
   if (k == "reasoning-budget-tokens") return "max-think-tokens";
   if (k == "kv-mode") return "kv";
-  if (k == "devices") return "stages";
+  if (k == "devices" || k == "gpus") return "stages";
   if (k == "max-slots") return "slots";
   if (k == "temp") return "temperature";
   if (k == "chat-template") return "template";
@@ -318,6 +318,7 @@ void canonicalize_serve_option_map(std::map<std::string, std::string>& opts,
   merge_alias("reasoning-budget-tokens", "max-think-tokens", true);
   merge_alias("kv-mode", "kv", true, /*is_kv_mode=*/true);
   merge_alias("devices", "stages", true);
+  merge_alias("gpus", "stages", true);
   merge_alias("max-slots", "slots", true);
   merge_alias("temp", "temperature", true);
   merge_alias("chat-template", "template", true);
@@ -2530,7 +2531,6 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           if (rollback_lora.empty()) rollback_args.opt.erase("lora");
           else rollback_args.opt["lora"] = std::move(rollback_lora);
           rt = build_runtime(rollback_args, nullptr, /*model_loaded=*/false);
-          cur_args = std::move(rollback_args);
           publish(rt->api.get());
           rollback_note = " (previous model restored)";
         } catch (const std::exception& rb_ex) {
@@ -5457,7 +5457,19 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
                     : std::format("{} directory does not contain a runnable model: {}", kind, raw);
       return false;
     }
-    if (!check_contained(b.model_path, /*require_regular=*/!b.is_ds41_dir)) return false;
+    std::error_code mec;
+    const bool model_is_dir = b.is_ds41_dir || fs::is_directory(b.model_path, mec);
+    if (!check_contained(b.model_path, /*require_regular=*/!model_is_dir)) return false;
+    if (model_is_dir && !b.is_ds41_dir && !swap_root.empty()) {
+      const fs::path mf_file = b.model_path / "fitq_manifest.json";
+      std::error_code fec;
+      if (fs::exists(mf_file, fec) && !check_contained(mf_file, /*require_regular=*/true)) return false;
+      for (const auto& ent : fs::directory_iterator(b.model_path, fec)) {
+        if (fec) break;
+        const std::string fn = to_lower_copy(path_to_utf8(ent.path().filename()));
+        if (fn.ends_with(".safetensors") && !check_contained(ent.path(), /*require_regular=*/true)) return false;
+      }
+    }
     for (const auto& sp : b.shard_paths) {
       if (!check_contained(sp, /*require_regular=*/true)) return false;
     }

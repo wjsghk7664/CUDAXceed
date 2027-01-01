@@ -3252,8 +3252,10 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
     if (v < 0 || v > std::numeric_limits<int32_t>::max()) {
       fail("mistral5: VX_KV_RAM_PAGES {}: expected >= 0", v);
     }
-    c.kv_ram_pages = static_cast<int32_t>(v);
-    c.kv_ram_pages_set = true;
+    if (v > 0) {
+      c.kv_ram_pages = static_cast<int32_t>(v);
+      c.kv_ram_pages_set = true;
+    }
   }
   if (const auto eb = platform::env_utf8("VX_KV_BUDGET_MB"); eb && !cli::trim_ascii(*eb).empty()) {
     const double mb = cli::parse_strict_double(*eb, "VX_KV_BUDGET_MB");

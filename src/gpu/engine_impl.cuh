@@ -3186,6 +3186,7 @@ struct Engine::Impl {
                            (std::string_view(env_gf16) == "0" || std::string_view(env_gf16) == "off" ||
                             std::string_view(env_gf16) == "false");
       if (default_non_repro && opt_gdn_fp16 && !env_off && n_gdn > 0 && D.kd == 128 && D.vd == 128 &&
+          D.v_heads > 0 && D.v_heads <= 64 && cfg.max_rows <= 16 && vx::kern::gdn_fuse_norm_mode() > 0 &&
           !cfg.track_opts.count("s2")) {
         P.gdn_state_f16 = dalloc<__half>(static_cast<size_t>(R) * n_gdn * D.v_heads * D.kd * D.vd, &pool_bytes);
       }

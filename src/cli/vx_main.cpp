@@ -636,8 +636,16 @@ int parse_dense_xq_kv_bits(std::string_view raw) {
 
 int cmd_plan(const Args& a_in) {
   Args a = a_in;
-  if (a.has("devices") && !a.has("stages")) a.opt["stages"] = a.opt["devices"];
-  if (a.has("kv-mode") && !a.has("kv")) {
+  for (const char* dk : {"devices", "gpus"}) {
+    if (a.has(dk)) {
+      if (a.has("stages") && a.opt["stages"] != a.opt[dk]) {
+        fail("conflicting options --stages and --{} (use only one)", dk);
+      }
+      a.opt["stages"] = a.opt[dk];
+      a.opt.erase(dk);
+    }
+  }
+  if (a.has("kv-mode")) {
     std::string kvm = a.opt["kv-mode"];
     for (char& ch : kvm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (kvm == "int8" || kvm == "q8" || kvm == "fp8") kvm = "i8";
@@ -646,9 +654,22 @@ int cmd_plan(const Args& a_in) {
              kvm == "nvfp4-fwht" || kvm == "nvfp4_fwht") {
       kvm = "q4";
     }
-    a.opt["kv"] = std::move(kvm);
+    if (a.has("kv")) {
+      std::string kv_cur = a.opt["kv"];
+      for (char& ch : kv_cur) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      if (kv_cur != kvm) fail("conflicting options --kv and --kv-mode (use only one)");
+    } else {
+      a.opt["kv"] = std::move(kvm);
+    }
+    a.opt.erase("kv-mode");
   }
-  if (a.has("max-slots") && !a.has("slots")) a.opt["slots"] = a.opt["max-slots"];
+  if (a.has("max-slots")) {
+    if (a.has("slots") && a.opt["slots"] != a.opt["max-slots"]) {
+      fail("conflicting options --slots and --max-slots (use only one)");
+    }
+    a.opt["slots"] = a.opt["max-slots"];
+    a.opt.erase("max-slots");
+  }
   if (a.pos.empty())
     fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
 #if defined(CX_ENABLE_DENSE_MODELS)

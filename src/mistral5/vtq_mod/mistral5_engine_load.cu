@@ -6209,12 +6209,15 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
       eff_pool_pages = std::max(0, std::atoi(e));
     }
   }
-  bool eff_ram_pages_set = cfg.kv_ram_pages_set;
-  int32_t eff_ram_pages = cfg.kv_ram_pages;
+  bool eff_ram_pages_set = cfg.kv_ram_pages_set && cfg.kv_ram_pages > 0;
+  int32_t eff_ram_pages = eff_ram_pages_set ? cfg.kv_ram_pages : 0;
   if (!eff_ram_pages_set) {
     if (const char* e = std::getenv("VX_KV_RAM_PAGES"); e && *e) {
-      eff_ram_pages_set = true;
-      eff_ram_pages = std::max(0, std::atoi(e));
+      const int32_t parsed = std::max(0, std::atoi(e));
+      if (parsed > 0) {
+        eff_ram_pages_set = true;
+        eff_ram_pages = parsed;
+      }
     }
   }
   int64_t eff_vram_mb = cfg.kv_vram_mb;
@@ -6297,6 +6300,8 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
   const uint64_t ram_reserve = std::max<uint64_t>(3ULL << 30, avail_ram / 4ULL);
   uint64_t host_kv_budget_total =
       (avail_ram > est_s3_host_exp_bytes + ram_reserve) ? (avail_ram - est_s3_host_exp_bytes - ram_reserve) : 0ULL;
+  const bool has_kv_ram_gb_cap =
+      (eff_kv_ram_gb == 0.0) || (std::isfinite(eff_kv_ram_gb) && eff_kv_ram_gb > 0.0);
   if (eff_kv_ram_gb == 0.0) {
     host_kv_budget_total = 0ULL;
   } else if (std::isfinite(eff_kv_ram_gb) && eff_kv_ram_gb > 0.0) {
@@ -6458,7 +6463,7 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
             (host_kv_budget_per_rank > sink_ram_extra * ram_page_b)
                 ? (host_kv_budget_per_rank / ram_page_b - sink_ram_extra)
                 : 0ULL;
-        if (eff_ram_pages_set) {
+        if (eff_ram_pages_set && !has_kv_ram_gb_cap) {
           usable_ram_pg = want_ram_pg;
         } else {
           usable_ram_pg = static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(want_ram_pg), max_fit_ram_pg));
@@ -6541,7 +6546,7 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
               (host_kv_budget_per_rank > sink_ram_extra * ram_page_b)
                   ? (host_kv_budget_per_rank / ram_page_b - sink_ram_extra)
                   : 0ULL;
-          usable_ram_pg = eff_ram_pages_set
+          usable_ram_pg = (eff_ram_pages_set && !has_kv_ram_gb_cap)
                               ? want_ram_pg
                               : static_cast<int32_t>(std::min<uint64_t>(static_cast<uint64_t>(want_ram_pg), max_fit_ram_pg));
           if (usable_ram_pg == 0 && !has_explicit_vram_override && usable_vram >= full_static_flat_b) {

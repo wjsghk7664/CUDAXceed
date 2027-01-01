@@ -141,8 +141,8 @@ int resolve_cuda_device_token(std::string_view raw_tok) {
 }
 
 std::vector<int> parse_devices(const Opt& o) {
-  std::string raw = opt_nonempty(o, "gpus",
-                                 opt_nonempty(o, "stages",
+  std::string raw = opt_nonempty(o, "stages",
+                                 opt_nonempty(o, "gpus",
                                               opt_nonempty(o, "devices",
                                                            opt_nonempty(o, "device", ""))));
   raw = trim_ws(raw);
@@ -781,8 +781,8 @@ int run_cli_run(const gguf::ModelFiles& mf,
   const int draft_nodes = backend->info().drafter ? backend->info().auto_draft_nodes : 0;
 
   std::vector<int32_t> prompt_ids;
-  const bool raw_prompt = opt_has(opt, "raw");
-  const bool no_think = opt_has(opt, "no-think");
+  const bool raw_prompt = opt_flag_on(opt, "raw");
+  const bool no_think = opt_flag_on(opt, "no-think");
   const std::string pfile = opt_get(opt, "prompt-file", opt_get(opt, "prompts", ""));
   if (!pfile.empty()) {
     const auto seqs = serve::load_cli_prompt_file(
