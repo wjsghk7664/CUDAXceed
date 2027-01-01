@@ -5093,6 +5093,152 @@ int run_gpu_kcheck(int device) {
                   ok_het ? "PASS" : "FAIL", max_dec_kl, pf_kl, dec_top_ok, htoks.size());
     }
 
+    // 7c) End-to-End SwiGLU MXFP4 & MXFP8 Full-VRAM HybridDenseEngine (exact_fp32=false, allow_imma=true) vs Golden CPU!
+    // Regression guard: verifies FFN `launch_glu_activate` writes valid FP32 `d_h_buf` for M<16 MXFP4/MXFP8 GEMV
+    // as well as M>=16 cuBLAS/TC prefill without stale buffer garbage.
+    for (uint32_t mx_tp : {static_cast<uint32_t>(vx::GgmlType::MXFP4), static_cast<uint32_t>(vx::GgmlType::MXFP8)}) {
+      const char* mx_name = (mx_tp == static_cast<uint32_t>(vx::GgmlType::MXFP4)) ? "MXFP4" : "MXFP8";
+      ref::RawDenseWeights rw;
+      auto& sp = rw.spec;
+      sp.name = std::string("synthetic-swiglu-") + mx_name;
+      sp.family = model::Family::GenericDense;
+      sp.act = model::ActKind::SwiGLU;
+      sp.norm_kind = model::NormKind::RMSNorm;
+      sp.n_layer = 2;
+      sp.n_embd = 256;
+      sp.n_vocab = 128;
+      sp.rms_eps = 1e-5f;
+      sp.embd_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);
+      sp.head_type = static_cast<uint32_t>(vx::GgmlType::Q8_0);
+      sp.attn_type = mx_tp;
+      sp.ffn_type = mx_tp;
+
+      auto make_mx_mat = [&](uint32_t tp, int rows, int cols) {
+        ref::RawTensor t;
+        t.type = tp;
+        t.nrows = rows;
+        t.ncols = cols;
+        const size_t rb = vx::quant::row_bytes(tp, cols);
+        t.owned.resize(static_cast<size_t>(rows) * rb);
+        for (uint8_t& b : t.owned) b = static_cast<uint8_t>(u8d(urng));
+        const auto ti = vx::ggml_type_info(tp);
+        const int nb = cols / static_cast<int>(ti->block_elems);
+        for (int r = 0; r < rows; ++r) {
+          for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = t.owned.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * ti->block_bytes;
+            if (tp == static_cast<uint32_t>(vx::GgmlType::Q8_0)) {
+              set_f16_le(blk, 0.002f + 0.002f * std::fabs(nd(urng)));
+            } else if (tp == static_cast<uint32_t>(vx::GgmlType::MXFP4)) {
+              blk[0] = static_cast<uint8_t>(120u + (u8d(urng) & 3u));  // 2^-7 .. 2^-4
+            } else if (tp == static_cast<uint32_t>(vx::GgmlType::MXFP8)) {
+              blk[0] = static_cast<uint8_t>(118u + (u8d(urng) & 3u));  // 2^-9 .. 2^-6
+              for (int j = 1; j < 33; ++j) {
+                const uint8_t v = blk[j];
+                blk[j] = static_cast<uint8_t>((v & 0x80u) | ((v & 0x7Fu) % 0x58u));  // finite E4M3FN
+              }
+            }
+          }
+        }
+        return t;
+      };
+      auto make_mx_vec = [&](int n, float base) {
+        std::vector<float> v(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = base + nd(urng) * 0.1f;
+        return v;
+      };
+
+      rw.token_embd = make_mx_mat(sp.embd_type, sp.n_vocab, sp.n_embd);
+      rw.output_norm = make_mx_vec(sp.n_embd, 1.0f);
+      rw.output_head = make_mx_mat(sp.head_type, sp.n_vocab, sp.n_embd);
+      sp.bytes_embd = rw.token_embd.owned.size();
+      sp.bytes_head = rw.output_head.owned.size();
+      sp.bytes_norms = static_cast<uint64_t>(sp.n_embd) * 4u;
+
+      for (int l = 0; l < sp.n_layer; ++l) {
+        model::LayerSpec ls;
+        ls.layer_idx = l;
+        ls.n_head = 4;
+        ls.n_head_kv = 2;
+        ls.head_dim = 64;
+        ls.rope_dim = 64;
+        ls.rope_base = 10000.0f;
+        ls.n_ff = 512;
+        ls.has_ffn_gate = true;
+        ls.layer_attn_type = mx_tp;
+        ls.wq_type = mx_tp;
+        ls.wk_type = mx_tp;
+        ls.wv_type = mx_tp;
+        ls.wo_type = mx_tp;
+        ls.layer_ffn_type = mx_tp;
+        ls.ffn_gate_type = mx_tp;
+        ls.ffn_up_type = mx_tp;
+        ls.ffn_down_type = mx_tp;
+
+        ref::RawLayerWeights lw;
+        lw.attn_norm = make_mx_vec(sp.n_embd, 1.0f);
+        lw.ffn_norm = make_mx_vec(sp.n_embd, 1.0f);
+        lw.wq = make_mx_mat(mx_tp, ls.q_dim(), sp.n_embd);
+        lw.wk = make_mx_mat(mx_tp, ls.kv_dim(), sp.n_embd);
+        lw.wv = make_mx_mat(mx_tp, ls.kv_dim(), sp.n_embd);
+        lw.wo = make_mx_mat(mx_tp, sp.n_embd, ls.q_dim());
+        lw.ffn_gate = make_mx_mat(mx_tp, ls.n_ff, sp.n_embd);
+        lw.ffn_up = make_mx_mat(mx_tp, ls.n_ff, sp.n_embd);
+        lw.ffn_down = make_mx_mat(mx_tp, sp.n_embd, ls.n_ff);
+
+        const uint64_t ab = lw.wq.owned.size() + lw.wk.owned.size() + lw.wv.owned.size() + lw.wo.owned.size();
+        const uint64_t fb = lw.ffn_gate.owned.size() + lw.ffn_up.owned.size() + lw.ffn_down.owned.size();
+        sp.layer_attn_bytes.push_back(ab);
+        sp.layer_ffn_bytes.push_back(fb);
+        sp.bytes_attn_total += ab;
+        sp.bytes_ffn_total += fb;
+        sp.layers.push_back(ls);
+        rw.layers.push_back(std::move(lw));
+      }
+
+      plan::SplitPlan mplan{};
+      mplan.attn_layers_in_vram = 2;
+      mplan.pinned_head_vram_bytes = sp.bytes_head + sp.bytes_norms;
+      mplan.layers.resize(2);
+      for (int l = 0; l < 2; ++l) {
+        mplan.layers[l].layer_idx = l;
+        mplan.layers[l].attn_in_vram = true;
+        mplan.layers[l].total_ffn_blocks128 = 4;
+        mplan.layers[l].vram_ffn_blocks128 = 4;
+      }
+
+      ref::GoldenCpuReference gold(rw, 64, /*kv_int8=*/false);
+      engine::EngineConfig mcfg;
+      mcfg.device = device;
+      mcfg.max_context = 64;
+      mcfg.cpu_threads = 2;
+      mcfg.exact_fp32_fitq = false;
+      mcfg.allow_imma = true;
+      engine::HybridDenseEngine meng(rw, mplan, mcfg);
+
+      const std::vector<int32_t> mtoks = {
+          3, 14, 29, 41, 62, 18, 85, 9, 101, 37, 12, 54, 93, 21, 5, 44, 78, 17, 58, 113
+      };
+      std::vector<float> r_lg(128), g_lg(128), pf_lg(128);
+      double max_dec_kl = 0.0;
+      int dec_top_ok = 0;
+      for (int32_t tk : mtoks) {
+        gold.forward_token(tk, r_lg.data());
+        const int32_t gt = meng.decode_one(tk, g_lg.data());
+        const int32_t rt = static_cast<int32_t>(std::max_element(r_lg.begin(), r_lg.end()) - r_lg.begin());
+        if (gt == rt) ++dec_top_ok;
+        max_dec_kl = std::max(max_dec_kl, kl_divergence_logits(r_lg.data(), g_lg.data(), 128));
+      }
+      meng.reset_kv();
+      const int32_t pf_top = meng.prefill(mtoks, pf_lg.data());
+      const int32_t last_rt = static_cast<int32_t>(std::max_element(r_lg.begin(), r_lg.end()) - r_lg.begin());
+      const double pf_kl = kl_divergence_logits(r_lg.data(), pf_lg.data(), 128);
+      const bool ok_mx = (max_dec_kl < 1e-3) && (pf_kl < 1e-3) &&
+                         (dec_top_ok >= static_cast<int>(mtoks.size()) - 1) && (pf_top == last_rt);
+      if (!ok_mx) ++failures;
+      std::printf(" [%s] End-to-End SwiGLU %s Full-VRAM HybridDenseEngine (M=1 decode + M=20 prefill): dec_KL=%.2e, pf_KL=%.2e, greedy=%d/%zu\n",
+                  ok_mx ? "PASS" : "FAIL", mx_name, max_dec_kl, pf_kl, dec_top_ok, mtoks.size());
+    }
+
     // ---- Suite 7: GPU Zero-Full-Vocab-D2H Exact SpecInfer Softmax Query & Residual Sampler Parity (M=16, V=202048, T=0.7) ----
     {
       const int M_sp = 16;

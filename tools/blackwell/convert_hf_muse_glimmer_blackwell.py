@@ -52,9 +52,41 @@ from convert_hf_muse_glimmer_vtq import (  # noqa: E402
     write_str,
 )
 
+GGML_Q8_0 = 8
 GGML_NVFP4 = 40  # 64 elems / 36 B: [4B UE4M3 scales][32B packed E2M1 nibbles]
-GGML_MXFP4 = 39  # 32 elems / 17 B
-GGML_MXFP8 = 70  # 32 elems / 33 B
+GGML_MXFP4 = 39  # 32 elems / 17 B: [1B UE8M0][16B SplitHalf32 E2M1]
+GGML_MXFP8 = 70  # 32 elems / 33 B: [1B UE8M0][32B E4M3FN]
+
+# XQ v4.0 native trellis codecs (`VXQ v2.1` ids 80..92, `ATXQ v2` ids 96..108):
+# tier_name -> (ggml_type, blk_bytes, family_id, family_name, tier_idx)
+XQ_TYPES = {
+    "VXQ_T0P5":  (80,  10, 0, "VXQ",   0),
+    "VXQ_T1":    (81,  18, 0, "VXQ",   1),
+    "VXQ_T1P5":  (82,  26, 0, "VXQ",   2),
+    "VXQ_T2":    (83,  34, 0, "VXQ",   3),
+    "VXQ_T2P5":  (84,  42, 0, "VXQ",   4),
+    "VXQ_T3":    (85,  50, 0, "VXQ",   5),
+    "VXQ_T3P5":  (86,  58, 0, "VXQ",   6),
+    "VXQ_T4":    (87,  66, 0, "VXQ",   7),
+    "VXQ_T4P5":  (88,  74, 0, "VXQ",   8),
+    "VXQ_T5":    (89,  82, 0, "VXQ",   9),
+    "VXQ_T5P5":  (90,  90, 0, "VXQ",  10),
+    "VXQ_T6":    (91,  98, 0, "VXQ",  11),
+    "VXQ_T4F":   (92,  66, 0, "VXQ",  12),
+    "ATXQ_T0P5": (96,  10, 1, "ATXQ",  0),
+    "ATXQ_T1":   (97,  18, 1, "ATXQ",  1),
+    "ATXQ_T1P5": (98,  26, 1, "ATXQ",  2),
+    "ATXQ_T2":   (99,  34, 1, "ATXQ",  3),
+    "ATXQ_T2P5": (100, 42, 1, "ATXQ",  4),
+    "ATXQ_T3":   (101, 50, 1, "ATXQ",  5),
+    "ATXQ_T3P5": (102, 58, 1, "ATXQ",  6),
+    "ATXQ_T4":   (103, 66, 1, "ATXQ",  7),
+    "ATXQ_T4P5": (104, 74, 1, "ATXQ",  8),
+    "ATXQ_T5":   (105, 82, 1, "ATXQ",  9),
+    "ATXQ_T5P5": (106, 90, 1, "ATXQ", 10),
+    "ATXQ_T6":   (107, 98, 1, "ATXQ", 11),
+    "ATXQ_T4F":  (108, 66, 1, "ATXQ", 12),
+}
 
 PRESETS = {
     "nvfp4": {
@@ -64,6 +96,46 @@ PRESETS = {
         "head": "NVFP4",
         "embd": "NVFP4",
         "desc": "Pure Official Meta QAT NVFP4 (4.50 bpw, ~13.89 GiB VRAM, RTX 5090 32GB / Linux 16GB)",
+    },
+    "bxq-mxfp8": {
+        "attn": "MXFP8",
+        "ffn": "MXFP8",
+        "global_ffn": "MXFP8",
+        "head": "Q8_0",
+        "embd": "Q8_0",
+        "desc": "Blackwell sm_120a Full-Rate MXFP8 (8.25 bpw, ~25.5 GiB VRAM, RTX 5090 2.00x unthrottled hack / RTX PRO / B200 / B300)",
+    },
+    "xq-win16g": {
+        "attn": "NVFP4",
+        "ffn": "ATXQ_T3P5",
+        "global_ffn": "ATXQ_T3P5",
+        "head": "NVFP4",
+        "embd": "NVFP4",
+        "desc": "XQ v4.0 Windows 16GB WDDM Sweet Spot (3.78 bpw, ~11.78 GiB VRAM, QAT NVFP4 Attn/Head + ATXQ_T3P5 FFN + DFlash-2 + 32K KV)",
+    },
+    "xq-win12g": {
+        "attn": "ATXQ_T3",
+        "ffn": "ATXQ_T3",
+        "global_ffn": "ATXQ_T3",
+        "head": "ATXQ_T3P5",
+        "embd": "NVFP4",
+        "desc": "XQ v4.0 Windows 12GB WDDM High-Q (3.15 bpw, ~9.72 GiB VRAM, ATXQ_T3P5 Head + ATXQ_T3 Attn/FFN + 32K KV)",
+    },
+    "xq-win12g-dflash": {
+        "attn": "ATXQ_T3",
+        "ffn": "ATXQ_T2P5",
+        "global_ffn": "ATXQ_T3",
+        "head": "ATXQ_T3P5",
+        "embd": "NVFP4",
+        "desc": "XQ v4.0 Windows 12GB WDDM + DFlash-2 (2.80 bpw, ~8.82 GiB VRAM, ATXQ_T3P5 Head + ATXQ_T3 Attn/GlobFFN + ATXQ_T2P5 LocFFN)",
+    },
+    "xq-t4f": {
+        "attn": "ATXQ_T4F",
+        "ffn": "ATXQ_T4F",
+        "global_ffn": "ATXQ_T4F",
+        "head": "ATXQ_T4F",
+        "embd": "Q8_0",
+        "desc": "XQ v4.0 Universal ATXQ_T4F (4.125 bpw, ~12.8 GiB VRAM, sm_75..sm_120a IMMA-native)",
     },
     "win16g": {
         "attn": "NVFP4",
@@ -218,6 +290,210 @@ def quantize_f32_to_ggml_nvfp4(arr_f32: np.ndarray) -> tuple[bytes, float]:
     return out.tobytes(), float(scale2)
 
 
+def quantize_f32_to_ggml_mxfp4(arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Quantize [M, K] (K % 32 == 0) into canonical GGML MXFP4 (id 39, 17 B / 32 elems, SplitHalf32)."""
+    nrows, ncols = arr_f32.shape
+    assert ncols % 32 == 0
+    x = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1, 32)
+    amax = np.max(np.abs(x), axis=-1)
+    target = np.maximum(amax / 6.0, 1e-38).astype(np.float32)
+    u = target.view(np.uint32)
+    exp = ((u >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) + (((u & np.uint32(0x7FFFFF)) != 0).astype(np.int32))
+    exp = np.where(amax > 0.0, np.clip(exp, 1, 254), 0).astype(np.uint8)
+    scales = np.where(exp > 0, (exp.astype(np.uint32) << np.uint32(23)).view(np.float32), 0.0).astype(np.float32)
+    inv = np.where(scales > 0.0, 1.0 / np.maximum(scales, 1e-38), 0.0).astype(np.float32)
+    scaled = x * inv[:, None]
+    sgn = (scaled < 0.0).astype(np.uint8) << np.uint8(3)
+    a = np.abs(scaled)
+    code = (
+        (a > 0.25).astype(np.uint8)
+        + (a >= 0.75).astype(np.uint8)
+        + (a > 1.25).astype(np.uint8)
+        + (a >= 1.75).astype(np.uint8)
+        + (a > 2.5).astype(np.uint8)
+        + (a >= 3.5).astype(np.uint8)
+        + (a > 5.0).astype(np.uint8)
+    )
+    q = (sgn | code).astype(np.uint8)
+    packed = (q[:, :16] & np.uint8(0x0F)) | ((q[:, 16:] & np.uint8(0x0F)) << np.uint8(4))
+    out = np.empty((x.shape[0], 17), dtype=np.uint8)
+    out[:, 0] = exp
+    out[:, 1:] = packed
+    rec = _E2M1_LUT[q] * scales[:, None]
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * np.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return out.tobytes(), float(sqnr)
+
+
+def quantize_f32_to_ggml_mxfp8(arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Quantize [M, K] (K % 32 == 0) into canonical Blackwell MXFP8 (id 70, 33 B / 32 elems: [1B UE8M0][32B E4M3FN])."""
+    nrows, ncols = arr_f32.shape
+    assert ncols % 32 == 0
+    x = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1, 32)
+    amax = np.max(np.abs(x), axis=-1)
+    target = np.maximum(amax / 448.0, 1e-38).astype(np.float32)
+    u = target.view(np.uint32)
+    exp = ((u >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) + (((u & np.uint32(0x7FFFFF)) != 0).astype(np.int32))
+    exp = np.where(amax > 0.0, np.clip(exp, 1, 254), 0).astype(np.uint8)
+    scales = np.where(exp > 0, (exp.astype(np.uint32) << np.uint32(23)).view(np.float32), 0.0).astype(np.float32)
+    inv = np.where(scales > 0.0, 1.0 / np.maximum(scales, 1e-38), 0.0).astype(np.float32)
+    scaled = x * inv[:, None]
+    sgn = (scaled < 0.0).astype(np.uint8) << np.uint8(7)
+    ax = np.clip(np.abs(scaled), 0.0, 448.0).astype(np.float32)
+    valid_lut = _UE4M3_LUT[:127]
+    idx = np.clip(np.searchsorted(valid_lut, ax, side="left"), 0, 126)
+    idx_lo = np.maximum(idx - 1, 0)
+    choose_lo = np.abs(valid_lut[idx_lo] - ax) <= np.abs(valid_lut[idx] - ax)
+    mag = np.where(choose_lo, idx_lo, idx).astype(np.uint8)
+    qs = (sgn | mag).astype(np.uint8)
+    out = np.empty((x.shape[0], 33), dtype=np.uint8)
+    out[:, 0] = exp
+    out[:, 1:] = qs
+    rec = np.where((qs & 0x80) != 0, -valid_lut[mag], valid_lut[mag]) * scales[:, None]
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * np.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return out.tobytes(), float(sqnr)
+
+
+def quantize_f32_to_q8_0(arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Quantize [M, K] (K % 32 == 0) into standard GGML Q8_0 (id 8, 34 B / 32 elems)."""
+    nrows, ncols = arr_f32.shape
+    assert ncols % 32 == 0
+    x = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1, 32)
+    amax = np.max(np.abs(x), axis=-1)
+    d = (amax / 127.0).astype(np.float16)
+    df = d.astype(np.float32)
+    inv = np.where(df > 0.0, 1.0 / np.maximum(df, 1e-30), 0.0).astype(np.float32)
+    qs = np.clip(np.rint(x * inv[:, None]), -127, 127).astype(np.int8)
+    out = np.empty((x.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d.view(np.uint8).reshape(x.shape[0], 2)
+    out[:, 2:] = qs.view(np.uint8)
+    rec = df[:, None] * qs.astype(np.float32)
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * np.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return out.tobytes(), float(sqnr)
+
+
+def _try_load_xq_lib(lib_hint: str = ""):
+    cands = []
+    if lib_hint:
+        cands.append(Path(lib_hint))
+    script_root = Path(__file__).resolve().parents[2]
+    for cand in (
+        script_root / "build-cuda" / "Release" / "xq_enc.dll",
+        script_root / "build" / "Release" / "xq_enc.dll",
+        script_root / "build-cuda" / "libxq_enc.so",
+        script_root / "build" / "libxq_enc.so",
+        script_root.parent / "quant-upgrades" / "XQ" / "build" / "libxq_enc.so",
+        script_root.parent / "quant-upgrades" / "XQ" / "build" / "Release" / "xq_enc.dll",
+    ):
+        cands.append(cand)
+    for p in cands:
+        if p.exists():
+            lib = ctypes.CDLL(str(p))
+            if hasattr(lib, "xq_encode_trellis_cuda"):
+                fn = lib.xq_encode_trellis_cuda
+                fn.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                ]
+                fn.restype = ctypes.c_int
+                return lib
+    return None
+
+
+def _import_xq_codecs(xq_repo: str = ""):
+    try:
+        from xq import codecs as xq_codecs
+        return xq_codecs
+    except ImportError:
+        pass
+    roots = []
+    if xq_repo:
+        roots.append(Path(xq_repo) / "python")
+    script_root = Path(__file__).resolve().parents[2]
+    roots.append(script_root.parent / "quant-upgrades" / "XQ" / "python")
+    for r in roots:
+        if (r / "xq" / "codecs.py").exists():
+            sys.path.insert(0, str(r))
+            from xq import codecs as xq_codecs
+            return xq_codecs
+    return None
+
+
+def encode_f32_to_xq(xq_lib, xq_codecs, gpu_id: int, tier_name: str, arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Encode [M, K] (K % 128 == 0) into native XQ v4.0 (`VXQ v2.1` 80..92 / `ATXQ v2` 96..108)."""
+    _, blk_bytes, family_id, family_name, tier_idx = XQ_TYPES[tier_name]
+    x = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    nrows, ncols = x.shape
+    assert ncols % 128 == 0
+    n_blocks = nrows * (ncols // 128)
+    scale_mode = 1  # xq_codecs.SCALE_BLK128_F16 (0=SCALE_ROW_F32, 1=SCALE_BLK128_F16)
+    if xq_lib is not None:
+        if hasattr(xq_lib, "cudaSetDevice"):
+            xq_lib.cudaSetDevice(int(gpu_id))
+        out = np.empty(n_blocks * blk_bytes, dtype=np.uint8)
+        rc = xq_lib.xq_encode_trellis_cuda(
+            x.ctypes.data, nrows, ncols, tier_idx, family_id, scale_mode, None, 128, out.ctypes.data
+        )
+        if rc != 0:
+            raise RuntimeError(f"xq_encode_trellis_cuda failed rc={rc}")
+        sqnr = 0.0
+        if xq_codecs is not None:
+            sm = min(nrows, 8)
+            rec = xq_codecs.decode_trellis_matrix(
+                out[: sm * (ncols // 128) * blk_bytes].tobytes(), sm, ncols, tier_idx,
+                family=family_name, scale_mode=scale_mode, rot_in=128,
+            )
+            sig = float(np.sum(x[:sm].astype(np.float64) ** 2))
+            err = float(np.sum((x[:sm].astype(np.float64) - rec.astype(np.float64)) ** 2))
+            sqnr = (10.0 * np.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+        return out.tobytes(), float(sqnr)
+    if xq_codecs is None:
+        raise RuntimeError(f"Tier {tier_name} requires libxq_enc.so (--xq-lib) or importable `xq.codecs` (--xq-repo)")
+    beam = int(os.environ.get("XQ_CPU_BEAM", "16"))
+    blob, _ = xq_codecs.encode_trellis_matrix(x, tier_idx, family=family_name, scale_mode=scale_mode, rot_in=128, beam=beam)
+    rec = xq_codecs.decode_trellis_matrix(blob, nrows, ncols, tier_idx, family=family_name, scale_mode=scale_mode, rot_in=128)
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * np.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return bytes(blob), float(sqnr)
+
+
+def self_test() -> None:
+    rng = np.random.default_rng(77)
+    x = rng.standard_normal((4, 128)).astype(np.float32) * 0.5
+    nv_b, s2 = quantize_f32_to_ggml_nvfp4(x)
+    assert len(nv_b) == 4 * 2 * 36 and s2 > 0.0
+    mx4_b, sq_mx4 = quantize_f32_to_ggml_mxfp4(x)
+    assert len(mx4_b) == 4 * 4 * 17 and sq_mx4 > 14.0
+    mx8_b, sq_mx8 = quantize_f32_to_ggml_mxfp8(x)
+    assert len(mx8_b) == 4 * 4 * 33 and sq_mx8 > 29.0, f"Unexpected MXFP8 SQNR={sq_mx8:.2f} dB"
+    q8_b, sq_q8 = quantize_f32_to_q8_0(x)
+    assert len(q8_b) == 4 * 4 * 34 and sq_q8 > 38.0
+    xq_c = _import_xq_codecs()
+    xq_msg = "skipped (xq.codecs not on path)"
+    if xq_c is not None:
+        old_b = os.environ.get("XQ_CPU_BEAM")
+        os.environ["XQ_CPU_BEAM"] = "4"
+        try:
+            ab, sq_at = encode_f32_to_xq(None, xq_c, 0, "ATXQ_T3P5", x)
+            assert len(ab) == 4 * 1 * 58 and sq_at > 15.0
+            xq_msg = f"ATXQ_T3P5={sq_at:.2f}dB"
+        finally:
+            if old_b is None:
+                os.environ.pop("XQ_CPU_BEAM", None)
+            else:
+                os.environ["XQ_CPU_BEAM"] = old_b
+    print(
+        f"PASS convert_hf_muse_glimmer_blackwell self-test: "
+        f"MXFP4={sq_mx4:.2f}dB, MXFP8={sq_mx8:.2f}dB, Q8_0={sq_q8:.2f}dB, {xq_msg}"
+    )
+
+
 def encode_f32_to_vtq(enc_lib, gpu_id: int, dst_type: int, blk_bytes: int, arr_f32: np.ndarray) -> tuple[bytes, float]:
     flat = np.ascontiguousarray(arr_f32, dtype=np.float32)
     n_elems = int(flat.size)
@@ -243,17 +519,26 @@ def encode_f32_to_vtq(enc_lib, gpu_id: int, dst_type: int, blk_bytes: int, arr_f
 
 def main():
     ap = argparse.ArgumentParser(description="BlackwellXceed-Dense Muse-Glimmer-1.5-30B Windows/Linux Blackwell Converter")
-    ap.add_argument("hf_dir", help="Input HF directory (meta-models/Muse-Glimmer-1.5-30B-NVFP4 or BF16)")
-    ap.add_argument("out_gguf", help="Output GGUF file path")
+    ap.add_argument("hf_dir", nargs="?", default="", help="Input HF directory (meta-models/Muse-Glimmer-1.5-30B-NVFP4 or BF16)")
+    ap.add_argument("out_gguf", nargs="?", default="", help="Output GGUF file path")
     ap.add_argument("--preset", default="win16g", choices=list(PRESETS.keys()), help="Target VRAM preset")
-    ap.add_argument("--attn-type", default="", help="Override attention quant (NVFP4 or VTQ_T2..T5)")
-    ap.add_argument("--ffn-type", default="", help="Override local FFN quant (NVFP4 or VTQ_T2..T5)")
-    ap.add_argument("--global-ffn-type", default="", help="Override global FFN quant (NVFP4 or VTQ_T2..T5)")
-    ap.add_argument("--head-type", default="", help="Override lm_head quant (NVFP4 or VTQ_T2..T5)")
-    ap.add_argument("--embd-type", default="", help="Override embed_tokens quant (NVFP4 or VTQ_T2..T5)")
+    ap.add_argument("--attn-type", default="", help="Override attention quant (NVFP4, MXFP4, MXFP8, Q8_0, VTQ_*, VXQ_*, ATXQ_*)")
+    ap.add_argument("--ffn-type", default="", help="Override local FFN quant")
+    ap.add_argument("--global-ffn-type", default="", help="Override global FFN quant")
+    ap.add_argument("--head-type", default="", help="Override lm_head quant")
+    ap.add_argument("--embd-type", default="", help="Override embed_tokens quant")
     ap.add_argument("--lib", "--dll", dest="lib", default="", help="Path to libvtq_encoder.so / vtq_encoder.dll")
-    ap.add_argument("--device", type=int, default=0, help="CUDA device ID for VTQ GPU encoding")
+    ap.add_argument("--xq-lib", default="", help="Path to libxq_enc.so / xq_enc.dll (for VXQ/ATXQ presets)")
+    ap.add_argument("--xq-repo", default="", help="Path to XQ repo root for pure-NumPy xq.codecs fallback")
+    ap.add_argument("--device", type=int, default=0, help="CUDA device ID for VTQ/XQ GPU encoding")
+    ap.add_argument("--self-test", action="store_true", help="Run codec round-trip self-test and exit")
     args = ap.parse_args()
+
+    if args.self_test:
+        self_test()
+        return
+    if not args.hf_dir or not args.out_gguf:
+        ap.error("hf_dir and out_gguf are required unless --self-test is passed")
 
     pr = PRESETS[args.preset]
     attn_t = args.attn_type or pr["attn"]
@@ -264,7 +549,10 @@ def main():
 
     used_tiers = {attn_t, ffn_t, gffn_t, head_t, embd_t}
     need_vtq = any(t in VTQ_TYPES for t in used_tiers)
+    need_xq = any(t in XQ_TYPES for t in used_tiers)
     enc_lib = None
+    xq_lib = None
+    xq_codecs = None
     if need_vtq:
         lib_path = args.lib
         if not lib_path:
@@ -284,6 +572,11 @@ def main():
         if not lib_path:
             raise FileNotFoundError("VTQ tier requested but libvtq_encoder.so not found; pass --lib <path>")
         enc_lib = load_vtq_encoder_lib(lib_path)
+    if need_xq:
+        xq_lib = _try_load_xq_lib(args.xq_lib)
+        xq_codecs = _import_xq_codecs(args.xq_repo)
+        if xq_lib is None and xq_codecs is None:
+            raise FileNotFoundError("VXQ/ATXQ tier requested but neither libxq_enc.so (--xq-lib) nor xq.codecs (--xq-repo) found")
 
     model_dir = Path(args.hf_dir)
     out_path = Path(args.out_gguf)
@@ -409,9 +702,34 @@ def main():
                     "dst_type": GGML_F32,
                     "dst_nbytes": 4,
                 })
-        elif target_tier in VTQ_TYPES:
-            assert ncols % 128 == 0, f"VTQ requires ncols%128==0, got {ncols} for {hf_name}"
-            dst_type, blk_bytes = VTQ_TYPES[target_tier]
+        elif target_tier in ("MXFP4", "MXFP8", "Q8_0"):
+            assert ncols % 32 == 0, f"{target_tier} requires ncols%32==0, got {ncols} for {hf_name}"
+            dst_type, blk_bytes = {
+                "MXFP4": (GGML_MXFP4, 17),
+                "MXFP8": (GGML_MXFP8, 33),
+                "Q8_0":  (GGML_Q8_0,  34),
+            }[target_tier]
+            plan.append({
+                "kind": "weight",
+                "hf_name": hf_name,
+                "gguf_name": gguf_name,
+                "gguf_shape": [ncols, nrows],
+                "nrows": nrows,
+                "ncols": ncols,
+                "src_is_nvfp4": src_is_nvfp4,
+                "sc_key": sc_key if src_is_nvfp4 else "",
+                "sc2_key": sc2_key if src_is_nvfp4 else "",
+                "target_tier": target_tier,
+                "dst_type": dst_type,
+                "blk_bytes": blk_bytes,
+                "dst_nbytes": (n_elems // 32) * blk_bytes,
+            })
+        elif target_tier in VTQ_TYPES or target_tier in XQ_TYPES:
+            assert ncols % 128 == 0, f"{target_tier} requires ncols%128==0, got {ncols} for {hf_name}"
+            if target_tier in VTQ_TYPES:
+                dst_type, blk_bytes = VTQ_TYPES[target_tier]
+            else:
+                dst_type, blk_bytes = XQ_TYPES[target_tier][0], XQ_TYPES[target_tier][1]
             dst_nbytes = (n_elems // 128) * blk_bytes
             plan.append({
                 "kind": "weight",
@@ -550,7 +868,7 @@ def main():
                             data, s2 = quantize_f32_to_ggml_nvfp4(arr)
                             p["resolved_scale2"] = s2
                     else:
-                        # Target is VTQ_T2..T5
+                        # Target is MXFP4 / MXFP8 / Q8_0 / VTQ / VXQ / ATXQ
                         if p["src_is_nvfp4"]:
                             w_raw, _, _ = read_raw(tensors, p["hf_name"], file_cache)
                             sc_raw, _, _ = read_raw(tensors, p["sc_key"], file_cache)
@@ -565,7 +883,17 @@ def main():
                                 arr = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(nrows, ncols)
                             else:
                                 arr = np.frombuffer(raw, dtype="<f4").reshape(nrows, ncols)
-                        data, sqnr = encode_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr)
+                        tt = p["target_tier"]
+                        if tt == "MXFP4":
+                            data, sqnr = quantize_f32_to_ggml_mxfp4(arr)
+                        elif tt == "MXFP8":
+                            data, sqnr = quantize_f32_to_ggml_mxfp8(arr)
+                        elif tt == "Q8_0":
+                            data, sqnr = quantize_f32_to_q8_0(arr)
+                        elif tt in XQ_TYPES:
+                            data, sqnr = encode_f32_to_xq(xq_lib, xq_codecs, args.device, tt, arr)
+                        else:
+                            data, sqnr = encode_f32_to_vtq(enc_lib, args.device, p["dst_type"], p["blk_bytes"], arr)
                         vtq_sqnr_sum += sqnr
                         vtq_count += 1
                 else:

@@ -48,6 +48,23 @@ GGML_VTQ_T4 = 68
 GGML_VTQ_T5 = 69
 GGML_MXFP8 = 70
 
+# XQ v4.0 native trellis codecs (`VXQ v2.1` ids 80..92, `ATXQ v2` ids 96..108):
+GGML_VXQ_T2 = 83
+GGML_VXQ_T2P5 = 84
+GGML_VXQ_T3 = 85
+GGML_VXQ_T3P5 = 86
+GGML_VXQ_T4 = 87
+GGML_VXQ_T5 = 89
+GGML_VXQ_T4F = 92
+
+GGML_ATXQ_T2 = 99
+GGML_ATXQ_T2P5 = 100
+GGML_ATXQ_T3 = 101
+GGML_ATXQ_T3P5 = 102
+GGML_ATXQ_T4 = 103
+GGML_ATXQ_T5 = 105
+GGML_ATXQ_T4F = 108
+
 TYPE_BPW: Dict[int, float] = {
     GGML_F32: 32.0,
     GGML_F16: 16.0,
@@ -62,6 +79,20 @@ TYPE_BPW: Dict[int, float] = {
     GGML_VTQ_T3: 3.125,
     GGML_VTQ_T2P5: 2.625,
     GGML_VTQ_T2: 2.125,
+    GGML_VXQ_T2: 2.125,
+    GGML_VXQ_T2P5: 2.625,
+    GGML_VXQ_T3: 3.125,
+    GGML_VXQ_T3P5: 3.625,
+    GGML_VXQ_T4: 4.125,
+    GGML_VXQ_T4F: 4.125,
+    GGML_VXQ_T5: 5.125,
+    GGML_ATXQ_T2: 2.125,
+    GGML_ATXQ_T2P5: 2.625,
+    GGML_ATXQ_T3: 3.125,
+    GGML_ATXQ_T3P5: 3.625,
+    GGML_ATXQ_T4: 4.125,
+    GGML_ATXQ_T4F: 4.125,
+    GGML_ATXQ_T5: 5.125,
 }
 
 TYPE_NAMES: Dict[int, str] = {
@@ -76,6 +107,20 @@ TYPE_NAMES: Dict[int, str] = {
     GGML_VTQ_T3P5: "VTQ_T3P5",
     GGML_VTQ_T4: "VTQ_T4",
     GGML_VTQ_T5: "VTQ_T5",
+    GGML_VXQ_T2: "VXQ_T2",
+    GGML_VXQ_T2P5: "VXQ_T2P5",
+    GGML_VXQ_T3: "VXQ_T3",
+    GGML_VXQ_T3P5: "VXQ_T3P5",
+    GGML_VXQ_T4: "VXQ_T4",
+    GGML_VXQ_T4F: "VXQ_T4F",
+    GGML_VXQ_T5: "VXQ_T5",
+    GGML_ATXQ_T2: "ATXQ_T2",
+    GGML_ATXQ_T2P5: "ATXQ_T2P5",
+    GGML_ATXQ_T3: "ATXQ_T3",
+    GGML_ATXQ_T3P5: "ATXQ_T3P5",
+    GGML_ATXQ_T4: "ATXQ_T4",
+    GGML_ATXQ_T4F: "ATXQ_T4F",
+    GGML_ATXQ_T5: "ATXQ_T5",
 }
 
 VTQ_BLOCK_BYTES: Dict[int, int] = {
@@ -85,6 +130,13 @@ VTQ_BLOCK_BYTES: Dict[int, int] = {
     GGML_VTQ_T3P5: 58,
     GGML_VTQ_T4: 66,
     GGML_VTQ_T5: 82,
+}
+
+XQ_BLOCK_BYTES: Dict[int, int] = {
+    GGML_VXQ_T2: 34, GGML_VXQ_T2P5: 42, GGML_VXQ_T3: 50, GGML_VXQ_T3P5: 58,
+    GGML_VXQ_T4: 66, GGML_VXQ_T4F: 66, GGML_VXQ_T5: 82,
+    GGML_ATXQ_T2: 34, GGML_ATXQ_T2P5: 42, GGML_ATXQ_T3: 50, GGML_ATXQ_T3P5: 58,
+    GGML_ATXQ_T4: 66, GGML_ATXQ_T4F: 66, GGML_ATXQ_T5: 82,
 }
 
 PRESETS: Dict[str, Dict[str, int]] = {
@@ -101,6 +153,41 @@ PRESETS: Dict[str, Dict[str, int]] = {
         "attn": GGML_NVFP4,
         "head": GGML_Q8_0,
         "embd": GGML_MXFP4,
+    },
+    "bxq-mxfp8": {
+        "routed": GGML_MXFP8,
+        "shared": GGML_MXFP8,
+        "attn": GGML_MXFP8,
+        "head": GGML_Q8_0,
+        "embd": GGML_Q8_0,
+    },
+    "xq-win16g": {
+        "routed": GGML_ATXQ_T2P5,
+        "shared": GGML_NVFP4,
+        "attn": GGML_NVFP4,
+        "head": GGML_NVFP4,
+        "embd": GGML_NVFP4,
+    },
+    "xq-win12g": {
+        "routed": GGML_ATXQ_T2,
+        "shared": GGML_NVFP4,
+        "attn": GGML_NVFP4,
+        "head": GGML_ATXQ_T3P5,
+        "embd": GGML_NVFP4,
+    },
+    "xq-2x5090": {
+        "routed": GGML_ATXQ_T3P5,
+        "shared": GGML_NVFP4,
+        "attn": GGML_NVFP4,
+        "head": GGML_Q8_0,
+        "embd": GGML_NVFP4,
+    },
+    "xq-spark-fast": {
+        "routed": GGML_ATXQ_T3,
+        "shared": GGML_NVFP4,
+        "attn": GGML_NVFP4,
+        "head": GGML_NVFP4,
+        "embd": GGML_NVFP4,
     },
     "win16g": {
         "routed": GGML_VTQ_T2P5,
@@ -432,17 +519,24 @@ def self_test() -> None:
     abs_err = float(np.max(np.abs(y_ref - y_abs)))
     assert abs_err < 1e-4, f"Constant-RMS norm absorption mismatch: {abs_err}"
 
-    # Verify VRAM tier estimates
+    # Verify VRAM tier estimates (legacy VTQ + XQ v4.0 ATXQ + BXQ-MXFP8)
     q4_35b_cfg = {"num_hidden_layers": 40, "hidden_size": 2048, "num_experts": 256, "moe_intermediate_size": 512, "vocab_size": 248320}
     est16 = estimate_qwen4exp_vram_gib(q4_35b_cfg, "win16g")
     est12 = estimate_qwen4exp_vram_gib(q4_35b_cfg, "win12g")
+    est_xq16 = estimate_qwen4exp_vram_gib(q4_35b_cfg, "xq-win16g")
+    est_xq12 = estimate_qwen4exp_vram_gib(q4_35b_cfg, "xq-win12g")
+    est_mx8 = estimate_qwen4exp_vram_gib(q4_35b_cfg, "bxq-mxfp8")
     assert 10.0 < est16["total_vram_gib"] < 13.0, f"Unexpected Qwen4-35B win16g size: {est16}"
     assert 8.0 < est12["total_vram_gib"] < 11.0, f"Unexpected Qwen4-35B win12g size: {est12}"
+    assert abs(est_xq16["total_vram_gib"] - est16["total_vram_gib"]) < 1e-6
+    assert abs(est_xq12["total_vram_gib"] - est12["total_vram_gib"]) < 1e-6
+    assert 30.0 < est_mx8["total_vram_gib"] < 36.0, f"Unexpected Qwen4-35B bxq-mxfp8 size: {est_mx8}"
 
     print(
         f"PASS convert_hf_qwen4exp_blackwell self-test: "
         f"NVFP4={rel_l2:.4f}, MXFP4={rel_l2_mx:.4f}, MXFP8={rel_l2_mx8:.4f}, "
-        f"NormAbsorb={abs_err:.2e}, win16g={est16['total_vram_gib']:.2f}GiB, win12g={est12['total_vram_gib']:.2f}GiB"
+        f"NormAbsorb={abs_err:.2e}, xq-win16g={est_xq16['total_vram_gib']:.2f}GiB, "
+        f"xq-win12g={est_xq12['total_vram_gib']:.2f}GiB, bxq-mxfp8={est_mx8['total_vram_gib']:.2f}GiB"
     )
 
 

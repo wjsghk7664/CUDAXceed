@@ -421,12 +421,12 @@ CATALOG_GROUPS: List[Dict[str, Any]] = [
             "ja": "Qwen4-35B-A3B",
         },
         "subtitle": {
-            "en": "MoE (`qwen4exp`, 35B / 3B active — KO & Uncensored across `FITQ 2.0`, `VTQ`, `FITQ-128`, `FITQ 1.0`, `Q8_0` & `DFlash2`/`DMTP` Drafters)",
-            "ko": "MoE (`qwen4exp`, 35B / 활성 3B — KO 및 Uncensored, `FITQ 2.0`·`VTQ`·`FITQ-128`·`FITQ 1.0`·`Q8_0` 및 `DFlash2`/`DMTP` 드래프터)",
-            "zh-CN": "MoE（`qwen4exp`，35B / 3B 激活 —— KO 与 Uncensored，覆盖 `FITQ 2.0`、`VTQ`、`FITQ-128`、`FITQ 1.0`、`Q8_0` 及 `DFlash2`/`DMTP` 草稿模型）",
-            "ja": "MoE（`qwen4exp`、35B / 3B 活性 — KO・Uncensored、`FITQ 2.0`・`VTQ`・`FITQ-128`・`FITQ 1.0`・`Q8_0`・`DFlash2`/`DMTP` ドラフター）",
+            "en": "MoE (`qwen4exp`, 35B / 3B active — Standard, KO & Uncensored across `XQ v4.0` (`VXQ`/`ATXQ`/`BXQ`), `FITQ 2.0`, `VTQ`, `FITQ-128`, `FITQ 1.0`, `Q8_0` & `DFlash2`/`DMTP` Drafters)",
+            "ko": "MoE (`qwen4exp`, 35B / 활성 3B — Standard, KO 및 Uncensored, `XQ v4.0` (`VXQ`·`ATXQ`·`BXQ`)·`FITQ 2.0`·`VTQ`·`FITQ-128`·`FITQ 1.0`·`Q8_0` 및 `DFlash2`/`DMTP` 드래프터)",
+            "zh-CN": "MoE（`qwen4exp`，35B / 3B 激活 —— Standard、KO 与 Uncensored，覆盖 `XQ v4.0`（`VXQ`/`ATXQ`/`BXQ`）、`FITQ 2.0`、`VTQ`、`FITQ-128`、`FITQ 1.0`、`Q8_0` 及 `DFlash2`/`DMTP` 草稿模型）",
+            "ja": "MoE（`qwen4exp`、35B / 3B 活性 — Standard・KO・Uncensored、`XQ v4.0`（`VXQ`・`ATXQ`・`BXQ`）・`FITQ 2.0`・`VTQ`・`FITQ-128`・`FITQ 1.0`・`Q8_0`・`DFlash2`/`DMTP` ドラフター）",
         },
-        "formats_short": "`FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP`",
+        "formats_short": "`XQ v4.0`, `FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP`",
         "anchor": "6-qwen4-35b-a3b",
     },
     {
@@ -468,12 +468,12 @@ CATALOG_GROUPS: List[Dict[str, Any]] = [
             "ja": "汎用 Dense & VLM",
         },
         "subtitle": {
-            "en": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — Standard & Uncensored across `FITQ 2.0`, `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G`",
-            "ko": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — `FITQ 2.0`, `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G` (Standard 및 Uncensored)",
-            "zh-CN": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` —— 覆盖 `FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard 与 Uncensored）",
-            "ja": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` — `FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard・Uncensored）",
+            "en": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — Standard & Uncensored across `XQ v4.0` (`VXQ`/`ATXQ`/`BXQ`), `FITQ 2.0`, `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G`",
+            "ko": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — `XQ v4.0` (`VXQ`·`ATXQ`·`BXQ`), `FITQ 2.0`, `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G` (Standard 및 Uncensored)",
+            "zh-CN": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` —— 覆盖 `XQ v4.0`（`VXQ`/`ATXQ`/`BXQ`）、`FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard 与 Uncensored）",
+            "ja": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` — `XQ v4.0`（`VXQ`・`ATXQ`・`BXQ`）、`FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard・Uncensored）",
         },
-        "formats_short": "`FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ`",
+        "formats_short": "`XQ v4.0`, `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ`",
         "anchor": "8-universal-dense--vlm",
     },
 ]
@@ -1031,7 +1031,45 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
         primary = ["CUDAXceed"] + list(MOE_FORKS)
         compat: List[str] = []
     elif scope == "dense":
-        if name.startswith("AX-Muse-") and "nvfp4" in nl:
+        if name.startswith("XQ-"):
+            quantizers = ["VTQ"]
+            if "-vxq-" in nl:
+                qfmt = "XQ v4.0 VXQ (Volta Specialized GGUF)"
+                primary = ["CUDAXceed", "VoltaXceed-Dense"]
+                compat = [
+                    "TuringXceed-Dense", "AmpereXceed-Dense", "AdaXceed-Dense",
+                    "HopperXceed-Dense", "BlackwellXceed-Dense",
+                    "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed",
+                    "HopperXceed", "BlackwellXceed",
+                ]
+            elif "-atxq-" in nl:
+                qfmt = "XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)"
+                primary = [
+                    "CUDAXceed", "TuringXceed-Dense", "AmpereXceed-Dense",
+                    "AdaXceed-Dense", "HopperXceed-Dense", "BlackwellXceed-Dense",
+                ]
+                compat = [
+                    "VoltaXceed-Dense",
+                    "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed",
+                    "HopperXceed", "BlackwellXceed",
+                ]
+            elif "-bxq-" in nl:
+                if "mxfp8" in nl:
+                    qfmt = "XQ v4.0 BXQ-MXFP8 (GGUF)"
+                elif "nvfp4" in nl:
+                    qfmt = "XQ v4.0 BXQ-NVFP4 (GGUF)"
+                else:
+                    qfmt = "XQ v4.0 BXQ-MXFP4 (GGUF)"
+                primary = ["CUDAXceed", "BlackwellXceed-Dense", "HopperXceed-Dense"]
+                compat = [
+                    "AdaXceed-Dense", "AmpereXceed-Dense", "TuringXceed-Dense", "VoltaXceed-Dense",
+                    "BlackwellXceed", "HopperXceed", "AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed",
+                ]
+            else:
+                qfmt = "XQ v4.0 (GGUF)"
+                primary = ["CUDAXceed"] + list(DENSE_FORKS)
+                compat = list(MOE_FORKS)
+        elif name.startswith("AX-Muse-") and "nvfp4" in nl:
             qfmt = "NVFP4 (Pure QAT GGUF)"
             primary = ["CUDAXceed", "AdaXceed-Dense"]
             compat = [
@@ -1098,7 +1136,31 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
             primary = ["CUDAXceed"] + list(DENSE_FORKS)
             compat = list(MOE_FORKS)
     else:
-        if "mxfp4" in nl and name.startswith("BX-"):
+        if name.startswith("XQ-"):
+            quantizers = ["VTQ"]
+            if "-vxq-" in nl:
+                qfmt = "XQ v4.0 VXQ (Volta Specialized GGUF)"
+                primary = ["CUDAXceed", "VoltaXceed"]
+                compat = ["TuringXceed", "AmpereXceed", "AdaXceed", "HopperXceed", "BlackwellXceed"]
+            elif "-atxq-" in nl:
+                qfmt = "XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)"
+                primary = ["CUDAXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "HopperXceed", "BlackwellXceed"]
+                compat = ["VoltaXceed"]
+            elif "-bxq-" in nl:
+                if "mxfp8" in nl:
+                    qfmt = "XQ v4.0 BXQ-MXFP8 (GGUF)"
+                elif "nvfp4" in nl:
+                    qfmt = "XQ v4.0 BXQ-NVFP4 (GGUF)"
+                else:
+                    qfmt = "XQ v4.0 BXQ-MXFP4 (GGUF)"
+                primary = ["CUDAXceed", "BlackwellXceed", "HopperXceed"]
+                compat = ["AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed"]
+                force_portable = {"AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed"}
+            else:
+                qfmt = "XQ v4.0 (GGUF)"
+                primary = ["CUDAXceed"] + list(MOE_FORKS)
+                compat = []
+        elif "mxfp4" in nl and name.startswith("BX-"):
             qfmt = "MXFP4 MoE + Q8_0 Dense (GGUF)"
             primary = ["CUDAXceed", "BlackwellXceed"]
             compat = ["HopperXceed", "AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed"]
@@ -1150,8 +1212,8 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
             compat = []
 
     m = re.search(
-        r"(\d+(?:\.\d+)?bpw(?:-tp\d+)?|mixed-160g|Win12G|Win16G|12G-Full|16G-32k|80G-256k-bf16kv|sm70-16G-32k|"
-        r"NL3-CNY256|NL3-XXS|NL4|Q8_0|T4-IQ4XS-IQ4NL|T5-Q5K-Q51|T6-Q6K-Q80|VTQ-T3|MXFP4|NVFP4-VTQ|"
+        r"((?:VXQ|ATXQ|BXQ)-[A-Za-z0-9._-]+|\d+(?:\.\d+)?bpw(?:-tp\d+)?|mixed-160g|Win12G|Win16G|12G-Full|16G-32k|80G-256k-bf16kv|sm70-16G-32k|"
+        r"NL3-CNY256|NL3-XXS|NL4|Q8_0|T4-IQ4XS-IQ4NL|T5-Q5K-Q51|T6-Q6K-Q80|VTQ-T3|MXFP8|MXFP4|NVFP4-VTQ|"
         r"NVFP4|Shared|DFlash2-B16|DMTP-B16|DMTP-v3|DMTP-v4|dflash2-gen3|dmtp-b16|dmtp)",
         name,
         re.I,
@@ -1496,6 +1558,10 @@ def short_label_for_repo(repo: Dict[str, Any]) -> str:
         return name
 
     if fam == "Qwen4-35B-A3B":
+        if name.startswith("XQ-"):
+            m_xq = re.search(r"-((?:VXQ|ATXQ|BXQ)-[A-Za-z0-9._-]+)$", name, re.I)
+            if m_xq:
+                return f"XQ {m_xq.group(1)}"
         if repo["variant"] == "drafter":
             m = re.search(r"(DFlash2-B16|DMTP-B16|DMTP-v\d+)", name, re.I)
             return m.group(1) if m else name
@@ -1519,6 +1585,10 @@ def short_label_for_repo(repo: Dict[str, Any]) -> str:
 
     # Dense families
     if fam == "Muse-Glimmer-1.5-30B":
+        if name.startswith("XQ-"):
+            m_xq = re.search(r"-((?:VXQ|ATXQ|BXQ)-[A-Za-z0-9._-]+)$", name, re.I)
+            if m_xq:
+                return f"XQ {m_xq.group(1)}"
         if name.startswith("AX-Muse-") and "nvfp4" in nl:
             return "AX-NVFP4"
         if "win12g" in nl:

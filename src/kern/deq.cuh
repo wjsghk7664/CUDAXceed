@@ -26,6 +26,7 @@ enum : int {
   T_NVFP4 = 54, T_NVFP3 = 55,
   T_FITQ_T2 = 58, T_FITQ_T2P5 = 59, T_FITQ_T3 = 60, T_FITQ_T3P5 = 61, T_FITQ_T4 = 62, T_FITQ_T5 = 63,
   T_VTQ_T2 = 64, T_VTQ_T2P5 = 65, T_VTQ_T3 = 66, T_VTQ_T3P5 = 67, T_VTQ_T4 = 68, T_VTQ_T5 = 69,
+  T_MXFP8 = 70,
   T_VXQ_T0P5 = 80, T_VXQ_T1 = 81, T_VXQ_T1P5 = 82, T_VXQ_T2 = 83, T_VXQ_T2P5 = 84, T_VXQ_T3 = 85, T_VXQ_T3P5 = 86,
   T_VXQ_T4 = 87, T_VXQ_T4P5 = 88, T_VXQ_T5 = 89, T_VXQ_T5P5 = 90, T_VXQ_T6 = 91, T_VXQ_T4F = 92,
   T_ATXQ_T0P5 = 96, T_ATXQ_T1 = 97, T_ATXQ_T1P5 = 98, T_ATXQ_T2 = 99, T_ATXQ_T2P5 = 100, T_ATXQ_T3 = 101,
@@ -67,6 +68,7 @@ template <> struct Fmt<T_IQ3_S> { static constexpr int BE = 256, BB = 110; };
 template <> struct Fmt<T_TQ1_0> { static constexpr int BE = 256, BB = 54; };
 template <> struct Fmt<T_TQ2_0> { static constexpr int BE = 256, BB = 66; };
 template <> struct Fmt<T_MXFP4> { static constexpr int BE = 32, BB = 17; };
+template <> struct Fmt<T_MXFP8> { static constexpr int BE = 32, BB = 33; };
 template <> struct Fmt<T_NVFP4> { static constexpr int BE = 32, BB = 18; };
 template <> struct Fmt<T_NVFP3> { static constexpr int BE = 32, BB = 14; };
 template <> struct Fmt<T_FITQ_T2> { static constexpr int BE = 128, BB = 34; };
@@ -231,6 +233,21 @@ template <> __device__ __forceinline__ void deq32<T_MXFP4>(const uint8_t* b, int
     const uint32_t q = w.byte(j);
     y[j] = fm(static_cast<float>(mxfp4_val2_dev(q & 0xfu)), d);
     y[j + 16] = fm(static_cast<float>(mxfp4_val2_dev(q >> 4)), d);
+  }
+}
+
+template <> __device__ __forceinline__ void deq32<T_MXFP8>(const uint8_t* b, int, float (&y)[32]) {
+  const uint8_t eb = b[0];
+  const float d = (eb == 0xffu) ? 0.0f
+                : ((eb == 0u) ? __uint_as_float(0x00400000u)
+                              : __uint_as_float(static_cast<uint32_t>(eb) << 23));
+  Words<8> w;
+  w.load(b + 1);
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const uint8_t qb = static_cast<uint8_t>(w.byte(j));
+    const float f = ((qb & 0x7fu) == 0x7fu) ? 0.0f : quant::nvfp::e4m3_to_f32(qb);
+    y[j] = fm(f, d);
   }
 }
 
@@ -812,7 +829,7 @@ __device__ __forceinline__ void deq32_rt(int type, const uint8_t* row, int g, fl
     VX_DEQ_CASE(T_IQ3_XXS) VX_DEQ_CASE(T_IQ3_S)
     VX_DEQ_CASE(T_IQ4_NL) VX_DEQ_CASE(T_IQ4_XS)
     VX_DEQ_CASE(T_TQ1_0) VX_DEQ_CASE(T_TQ2_0)
-    VX_DEQ_CASE(T_MXFP4) VX_DEQ_CASE(T_GGML_NVFP4) VX_DEQ_CASE(T_NVFP4) VX_DEQ_CASE(T_NVFP3)
+    VX_DEQ_CASE(T_MXFP4) VX_DEQ_CASE(T_MXFP8) VX_DEQ_CASE(T_GGML_NVFP4) VX_DEQ_CASE(T_NVFP4) VX_DEQ_CASE(T_NVFP3)
     VX_DEQ_CASE(T_FITQ_T2) VX_DEQ_CASE(T_FITQ_T2P5) VX_DEQ_CASE(T_FITQ_T3)
     VX_DEQ_CASE(T_FITQ_T3P5) VX_DEQ_CASE(T_FITQ_T4) VX_DEQ_CASE(T_FITQ_T5)
     VX_DEQ_CASE(T_VTQ_T2) VX_DEQ_CASE(T_VTQ_T2P5) VX_DEQ_CASE(T_VTQ_T3)

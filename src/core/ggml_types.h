@@ -92,7 +92,7 @@ std::optional<uint64_t> ggml_tensor_bytes(uint32_t id, uint64_t n_elems);
   X(64, VTQ_T2) X(65, VTQ_T2P5) X(66, VTQ_T3) X(67, VTQ_T3P5) X(68, VTQ_T4) X(69, VTQ_T5)
 
 #define VX_ALL_FORMATS(X) \
-  VX_ALL_30_FORMATS(X) X(40, GGML_NVFP4) X(41, Q1_0) VX_FITQ_FORMATS(X) VX_VTQ_FORMATS(X)
+  VX_ALL_30_FORMATS(X) X(40, GGML_NVFP4) X(41, Q1_0) VX_FITQ_FORMATS(X) VX_VTQ_FORMATS(X) X(70, MXFP8)
 
 #define VX_ALL_30_FORMAT_IDS(X) \
   X(0)  X(1)  X(2)  X(3)  X(6)  X(7)  X(8)  X(9)  X(10) X(11) \
@@ -106,7 +106,7 @@ std::optional<uint64_t> ggml_tensor_bytes(uint32_t id, uint64_t n_elems);
   X(64) X(65) X(66) X(67) X(68) X(69)
 
 #define VX_ALL_FORMAT_IDS(X) \
-  VX_ALL_30_FORMAT_IDS(X) X(40) X(41) VX_FITQ_FORMAT_IDS(X) VX_VTQ_FORMAT_IDS(X)
+  VX_ALL_30_FORMAT_IDS(X) X(40) X(41) VX_FITQ_FORMAT_IDS(X) VX_VTQ_FORMAT_IDS(X) X(70)
 
 inline constexpr uint32_t kAll30Formats[30] = {
 #define VX_FMT_ID_ITEM(id, name) static_cast<uint32_t>(id),
@@ -114,7 +114,7 @@ inline constexpr uint32_t kAll30Formats[30] = {
 #undef VX_FMT_ID_ITEM
 };
 
-inline constexpr uint32_t kAllFormats[44] = {
+inline constexpr uint32_t kAllFormats[45] = {
 #define VX_FMT_ID_ITEM(id, name) static_cast<uint32_t>(id),
   VX_ALL_FORMATS(VX_FMT_ID_ITEM)
 #undef VX_FMT_ID_ITEM

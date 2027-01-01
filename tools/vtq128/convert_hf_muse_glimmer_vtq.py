@@ -247,6 +247,11 @@ def build_muse_tokenizer_kvs(model_dir: Path, tcfg: dict, cfg_raw: dict | None =
         kv_bool("tokenizer.ggml.add_bos_token", True),
         kv_bool("tokenizer.ggml.add_space_prefix", False),
     ]
+    ct_path = model_dir / "chat_template.jinja"
+    if ct_path.is_file():
+        ct_txt = ct_path.read_text(encoding="utf-8")
+        if ct_txt:
+            kvs.append(kv_str("tokenizer.chat_template", ct_txt))
     print(f"[Tokenizer] Ready: model=gpt2 (o200k), vocab={len(tokens)}, merges={len(merges)}, bos={bos_id}, eos={eos_id}", flush=True)
     return kvs
 

@@ -3237,6 +3237,9 @@ struct GgufEngineImpl {
   __half* pre_cast_f16_buf_for(uint32_t type, int M, int K) const {
     if (cfg.exact_fp32_fitq || !cfg.allow_imma || !is_raw_f16_act_type(type)) return nullptr;
     const bool is_q8_0_t = (type == static_cast<uint32_t>(vx::GgmlType::Q8_0));
+    const bool is_mxfp_t = (type == static_cast<uint32_t>(vx::GgmlType::MXFP4)) ||
+                           (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
+    if (is_mxfp_t && M < 16 && kern::gpu::current_device_cc() != 90) return nullptr;
     if (is_q8_0_t) {
       const int cur_cc = kern::gpu::current_device_cc();
       const bool q8_fused_tc_arch =
@@ -3293,8 +3296,10 @@ struct GgufEngineImpl {
     bool act_f16_unrotated = false;
     const bool is_nvfp4_t = vx::quant::nvfp4::is_nvfp4(static_cast<int>(type));
     const bool is_mxfp8_t = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
-    const bool needs_raw_f16 = is_nvfp4_t || is_mxfp8_t ||
-                               (type == static_cast<uint32_t>(vx::GgmlType::MXFP4));
+    const bool is_mxfp4_t = (type == static_cast<uint32_t>(vx::GgmlType::MXFP4));
+    const bool needs_raw_f16 = is_nvfp4_t ||
+                               ((is_mxfp8_t || is_mxfp4_t) &&
+                                (M >= 16 || kern::gpu::current_device_cc() == 90));
     if (needs_raw_f16) {
       act_f16 = nullptr;
       if (!cfg.exact_fp32_fitq && cfg.allow_imma) {
@@ -3591,6 +3596,8 @@ struct GgufEngineImpl {
         h_f16 = (!is_fq_down) ? pre_cast_f16_buf_for(rt.ffn_down_type, M, rt.n_vram) : nullptr;
         const bool need_h_f32 = is_fq_down || (h_f16 == nullptr) || rt.has_ffn_dn_lora ||
                                 (rt.ffn_down_type == static_cast<uint32_t>(vx::GgmlType::Q8_0)) ||
+                                (rt.ffn_down_type == static_cast<uint32_t>(vx::GgmlType::MXFP4)) ||
+                                (rt.ffn_down_type == static_cast<uint32_t>(vx::GgmlType::MXFP8)) ||
                                 cfg.exact_fp32_fitq || !cfg.allow_imma || ((rt.n_vram & 63) != 0);
         kern::gpu::launch_glu_activate(
             compute_stream, d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU,
@@ -5205,6 +5212,8 @@ struct GgufEngineImpl {
                 h_f16 = (!is_fq_down) ? pre_cast_f16_buf_for(rt.ffn_down_type, M, rt.n_vram) : nullptr;
                 const bool need_h_f32 = is_fq_down || (h_f16 == nullptr) || rt.has_ffn_dn_lora ||
                                         (rt.ffn_down_type == static_cast<uint32_t>(vx::GgmlType::Q8_0)) ||
+                                        (rt.ffn_down_type == static_cast<uint32_t>(vx::GgmlType::MXFP4)) ||
+                                        (rt.ffn_down_type == static_cast<uint32_t>(vx::GgmlType::MXFP8)) ||
                                         cfg.exact_fp32_fitq || !cfg.allow_imma || ((rt.n_vram & 63) != 0);
                 kern::gpu::launch_glu_activate(
                     compute_stream, d_gate_buf, d_up_buf, tot, spec.act == model::ActKind::GeGLU,
