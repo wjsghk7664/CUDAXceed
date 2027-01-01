@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.2.3.ko.md"><img src="https://img.shields.io/badge/Version-v1.2.3-10B981.svg" alt="Version: v1.2.3" /></a>
+  <a href="docs/RELEASE_NOTES_v1.2.4.ko.md"><img src="https://img.shields.io/badge/Version-v1.2.4-10B981.svg" alt="Version: v1.2.4" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="인터랙티브 셋업 허브" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 웹 앱" /></a>
   <a href="#아키텍처--모델-지원-매트릭스"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>

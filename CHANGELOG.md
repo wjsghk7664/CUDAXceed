@@ -6,6 +6,73 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.2.4] - 2027-01-01 — Comprehensive 5-Domain Bug Hardening (51 Verified Fixes: 6 P0, 26 P1, 19 P2)
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.2.4.md](docs/RELEASE_NOTES_v1.2.4.md)** ([한국어](docs/RELEASE_NOTES_v1.2.4.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.2.4.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.2.4.ja.md))
+
+### English
+
+- **6 P0 Critical Fixes (GPU OOB, Heap UAF, Data Race & Vision KV Isolation)**:
+  - Fixed multi-GPU TP+EP `--mode exact` (`w.exp_tp`) prefill GPU OOB & FITQ IMMA workspace crash (`eff_ff` & `ep_slice_lo/hi` across `src/prefill/pf_engine.cuh`, `!lw.exp_tp` in `all_layers_fitq()`).
+  - Fixed DeepSeek 4.1 Serial-PP sharded `lm_head` (`pp_sharded_head_`) GPU OOB in `forward_single_node` and `run_super_chunk_prefill` (`src/ds41/ds41_engine.cu`).
+  - Fixed DeepSeek 4.1 FITQ 2.0 `k_ds41f2_mhc_pre` 20-CTA global `comb_out` data race and missing `rsqrt(mean(h^2)+eps)` normalization (`src/ds41/ds41_fitq2_engine.cu`).
+  - Fixed Dense `JsonSchemaGrammar::allowed_bitset()` heap use-after-free during speculative GPU verification (`allowed_bitset_shared()` owning `shared_ptr` cache in `src/dense/spec/json_grammar.{h,cpp}`, `speculative.cpp`, `batch_scheduler.cpp`).
+  - Fixed Dense GGUF TP=2/4 (`src/dense/engine/tp2_engine.cu`) multimodal Vision KV `mm_tag=0` cross-image overwrite (`slot_had_mm` guards in `commit_slot_kv_tokens`, `prepare_slot_prefix`, and `can_reuse_slot_kv_prefix`).
+- **26 P1 High-Impact Fixes (`v1.2.3` PLE/KV-RAM, Serving Security, Multi-Backend & Dense)**:
+  - Fixed multi-slot `vx serve` pinned `--ctx` + `KvTier::Ram` allocating 0 RAM pages (`plan_kv_ram_overflow()` in `src/gpu/kv_page_pool.h` & `src/gpu/engine_impl.cuh`), Windows IOCP `PleTier` short-lived prefill thread permanent `-995` fault (`src/tier/ssd_io.{h,cpp}`, `src/tier/ple_tier.{h,cpp}`), TP+EP rank-0 `mapped(auto)` + `--ple-lock` peer propagation (`src/multi/multi_engine.cpp`), `vx-spec` bare `--kv-ram`, `--kv q4` 1-bit QJL prefill QSA bypass, Ampere+ decode LoRA `lora_slot < 0` guards, `--opt-in gdn-fp16` `state_out`/`state_in` sync, and `VX_PF_MOE_ZEROSYNC=0` short-prompt FITQ crash.
+  - Fixed `remote_image.cpp` chunked `size_t` overflow DoS, dynamic `POST /v1/lora` hot-swap rollback permanent HTTP 503 (`src/serve/cli.cpp`), pre-depth-check JSON parsing in `HttpServer::acquire_api_for_request` (`src/serve/http_server.cpp`), and DS4.1/HY4 CLI flag registration (`--vision`, `--engram`, `--dfly`, `--draft-depth`, `--gpus`, `--cpu-threads`, etc.).
+  - Fixed Gemma 4 multi-wave GGUF MoE H2D sync & multi-GPU (`world > 1`) vision cross-device `cudaEventRecord` crash (`src/gemma4/gemma4_engine.cu`), Mistral 5 DSA `scores_stride` OOB / premature `mtp_kv_pos` mutation / `--kv-ram-gb` enforcement (`src/mistral5/vtq_mod/`), HY4 sharded `lm_head` `T > 0` verify / per-slot `slot_last_h_t_dev_` / DFly context clamp (`src/hy4/`), `vxds_format.cpp` unchecked `uint64_t` overflows, Dense `Tokenizer::encode()` `add_bos_override=false`, `PipelineEngineBackend::extract_embedding()` `max_batch`/`ensure_capacity()`, `fitq_dense_model.cpp` null-safe HF `config.json` parsing, and GGUF TP=2/4 Gemma 4 bidirectional vision attention (`d_vision_block_id`).
+- **19 P2 Fixes, Suite #13 Regression Gate & 12-Fork Alignment**:
+  - Fixed `MoeStage` `Scheduler::rb_` race, `vx stage-plan` `--ple-map`/`VX_PLE_RAM_GB` parity, CLI-over-Env precedence (`VX_PLE_DIRECT`, `--ple-ram-gb auto`, `--kv-ram-gb auto`), `PleTier::ht_find()` sentinel order & shared `io_report()`, `vx run`/`vx plan`/`vx bench`/`vx chat --url`/`vx ctl swap` CLI gaps, `DenseBackend::lora_json()`, Qwen4 `const` tool fallback, Mistral 5 `pp_multi` null `d_emb`, HY4 `io_uring` `intra` short-read check, direct `fitq_manifest.json` path loading, `--dsampler 0` wiring, `TuringXceed-Dense` `arch-matrix`, Linux release `-static-libstdc++` on `lib*.so`, Dense `vision_image.cpp` decompression-bomb guard, and 48 fork README/doc syncing (`scripts/export_fork.py`, `scripts/install.ps1`). Added Suite #13 (`209/209` checks) and aligned all 12 fork profiles to `1.2.4`.
+
+### 한국어
+
+- **치명 결함 P0 6건 수정 (GPU OOB · 힙 UAF · 데이터 레이스 · 비전 KV 교차 오염)**:
+  - 멀티-GPU TP+EP `--mode exact` (`w.exp_tp`) 프리필 GPU OOB 및 FITQ IMMA 크래시 수정 (`src/prefill/pf_engine.cuh` `eff_ff`·`ep_slice_lo/hi`·`!lw.exp_tp`).
+  - DeepSeek 4.1 Serial-PP 분할 `lm_head`(`pp_sharded_head_`)의 `forward_single_node`·`run_super_chunk_prefill` GPU OOB 수정 (`src/ds41/ds41_engine.cu`).
+  - DeepSeek 4.1 FITQ 2.0 `k_ds41f2_mhc_pre` 20-CTA 전역 `comb_out` 데이터 레이스 및 필수 `rsqrt(mean(h^2)+eps)` 정규화 누락 수정 (`src/ds41/ds41_fitq2_engine.cu`).
+  - Dense `JsonSchemaGrammar::allowed_bitset()` 추측 검증 중 힙 UAF 수정 (`allowed_bitset_shared()` 소유 `shared_ptr` 캐시, `src/dense/spec/json_grammar.{h,cpp}`, `speculative.cpp`, `batch_scheduler.cpp`).
+  - Dense GGUF TP=2/4(`src/dense/engine/tp2_engine.cu`) 멀티모달 비전 KV `mm_tag=0` 이미지 교차 오염 수정 (`commit_slot_kv_tokens`/`prepare_slot_prefix`/`can_reuse_slot_kv_prefix` `slot_had_mm` 가드).
+- **고영향 P1 26건 수정 (`v1.2.3` PLE/KV-RAM · 서빙 보안 · 멀티 백엔드 · Dense)**:
+  - 멀티슬롯 `vx serve` 고정 `--ctx` + `KvTier::Ram` RAM 0페이지 수정(`plan_kv_ram_overflow()`), Windows IOCP `PleTier` 단명 프리필 스레드 영구 `-995` 오류 차단, TP+EP rank 0 `mapped(auto)+--ple-lock` 피어 전파, `vx-spec` 단독 `--kv-ram`, `--kv q4` 1-bit QJL 프리필 QSA 우회, Ampere+ 디코드 LoRA `lora_slot < 0` 가드, `--opt-in gdn-fp16` `state_out`/`state_in` 동기화, `VX_PF_MOE_ZEROSYNC=0` 짧은 프롬프트 FITQ 크래시 수정.
+  - `remote_image.cpp` chunked `size_t` 오버플로 DoS, 동적 `POST /v1/lora` 핫스왑 롤백 영구 503, `HttpServer::acquire_api_for_request` 선행 JSON 파싱 DoS, DS4.1/HY4 CLI 플래그(`--vision`, `--engram`, `--dfly`, `--draft-depth`, `--gpus`, `--cpu-threads` 등) 등록.
+  - Gemma 4 멀티웨이브 GGUF MoE H2D 동기화 및 멀티-GPU(`world > 1`) 비전 교차 디바이스 이벤트 크래시, Mistral 5 DSA `scores_stride` OOB·선행 `mtp_kv_pos` 변조·`--kv-ram-gb` 적용, HY4 분할 `lm_head` `T>0` 검증·슬롯별 `slot_last_h_t_dev_`·DFly 컨텍스트 클램프, `vxds_format.cpp` 정수 오버플로, Dense `Tokenizer::encode()` `add_bos_override=false`·`PipelineEngineBackend::extract_embedding()` `max_batch`/`ensure_capacity()`·`fitq_dense_model.cpp` null 안전 HF `config.json` 파싱·GGUF TP=2/4 Gemma 4 양방향 비전 어텐션(`d_vision_block_id`) 수정.
+- **P2 19건, 스위트 #13 회귀 게이트 및 12-포크 정렬**:
+  - `MoeStage` `Scheduler::rb_` 레이스, `vx stage-plan` `--ple-map`/`VX_PLE_RAM_GB` 정합, CLI > Env 우선순위(`VX_PLE_DIRECT`, `--ple-ram-gb auto`, `--kv-ram-gb auto`), `PleTier::ht_find()` 센티넬 순서·공유 `io_report()`, `vx run`/`vx plan`/`vx bench`/`vx chat --url`/`vx ctl swap` CLI 보강, `DenseBackend::lora_json()`, Qwen4 `const` 툴콜 폴백, Mistral 5 `pp_multi` null `d_emb`, HY4 `io_uring` `intra` short-read, 직접 `fitq_manifest.json` 경로, `--dsampler 0` 연동, `TuringXceed-Dense` `arch-matrix`, Linux 릴리즈 `lib*.so` `-static-libstdc++`, Dense `vision_image.cpp` 디컴프레션 폭탄 차단 및 48개 포크 README/문서 동기화(`scripts/export_fork.py`, `scripts/install.ps1`). 스위트 #13(`209/209`) 추가 및 12개 포크 `1.2.4` 정렬 완료.
+
+### 简体中文
+
+- **6 项 P0 严重缺陷修复（GPU 越界 · 堆 UAF · 数据竞争 · 视觉 KV 覆盖）**：
+  - 修复多卡 TP+EP `--mode exact`（`w.exp_tp`）预填充 GPU 越界与 FITQ IMMA 工作区崩溃（`src/prefill/pf_engine.cuh` `eff_ff`、`ep_slice_lo/hi`、`!lw.exp_tp`）。
+  - 修复 DeepSeek 4.1 Serial-PP 分片 `lm_head`（`pp_sharded_head_`）在 `forward_single_node` 与 `run_super_chunk_prefill` 中的 GPU 越界（`src/ds41/ds41_engine.cu`）。
+  - 修复 DeepSeek 4.1 FITQ 2.0 `k_ds41f2_mhc_pre` 20-CTA 全局 `comb_out` 数据竞争及缺失 `rsqrt(mean(h^2)+eps)` 归一化（`src/ds41/ds41_fitq2_engine.cu`）。
+  - 修复 Dense `JsonSchemaGrammar::allowed_bitset()` 投机 GPU 验证堆 UAF（`allowed_bitset_shared()` 所有权 `shared_ptr` 缓存，`src/dense/spec/json_grammar.{h,cpp}`、`speculative.cpp`、`batch_scheduler.cpp`）。
+  - 修复 Dense GGUF TP=2/4（`src/dense/engine/tp2_engine.cu`）多模态视觉 KV `mm_tag=0` 跨图覆盖（`slot_had_mm` 守卫）。
+- **26 项 P1 高影响修复（`v1.2.3` PLE/KV-RAM · 服务安全 · 多后端 · Dense）**：
+  - 修复多槽 `vx serve` 固定 `--ctx` + `KvTier::Ram` 分配 0 内存页（`plan_kv_ram_overflow()`）、Windows IOCP `PleTier` 短命预填充线程永久 `-995` 故障、TP+EP rank 0 `mapped(auto)+--ple-lock` 对端传播、`vx-spec` 独立 `--kv-ram`、`--kv q4` 1-bit QJL 预填充绕过、Ampere+ 解码 LoRA `lora_slot < 0` 守卫、`--opt-in gdn-fp16` `state_out`/`state_in` 同步及 `VX_PF_MOE_ZEROSYNC=0` 短提示词 FITQ 崩溃。
+  - 修复 `remote_image.cpp` chunked `size_t` 溢出 DoS、动态 `POST /v1/lora` 热切换回滚永久 503、`HttpServer::acquire_api_for_request` 未限深 JSON 解析及 DS4.1/HY4 CLI 参数注册（`--vision`、`--engram`、`--dfly`、`--draft-depth`、`--gpus`、`--cpu-threads` 等）。
+  - 修复 Gemma 4 多波次 GGUF MoE H2D 同步与多卡视觉跨设备事件崩溃、Mistral 5 DSA `scores_stride` 越界 / 提前修改 `mtp_kv_pos` / `--kv-ram-gb` 上限、HY4 分片 `lm_head` `T>0` 验证 / 按槽位 `slot_last_h_t_dev_` / DFly 上下文截断、`vxds_format.cpp` 整数溢出、Dense `Tokenizer::encode()` `add_bos_override=false`、`PipelineEngineBackend::extract_embedding()` `max_batch`/`ensure_capacity()`、`fitq_dense_model.cpp` null 安全 HF `config.json` 解析及 GGUF TP=2/4 Gemma 4 双向视觉注意力（`d_vision_block_id`）。
+- **19 项 P2 修复、套件 #13 回归门禁与 12 分支对齐**：
+  - 修复 `MoeStage` `Scheduler::rb_` 竞争、`vx stage-plan` `--ple-map`/`VX_PLE_RAM_GB` 对齐、CLI 优先于环境变量（`VX_PLE_DIRECT`、`--ple-ram-gb auto`、`--kv-ram-gb auto`）、`PleTier::ht_find()` 哨兵顺序与共享 `io_report()`、`vx run`/`vx plan`/`vx bench`/`vx chat --url`/`vx ctl swap` CLI 缺口、`DenseBackend::lora_json()`、Qwen4 `const` 工具回退、Mistral 5 `pp_multi` 空 `d_emb`、HY4 `io_uring` `intra` 短读、直接 `fitq_manifest.json` 路径、`--dsampler 0` 接入、`TuringXceed-Dense` `arch-matrix`、Linux 发布 `lib*.so` `-static-libstdc++`、Dense `vision_image.cpp` 解压炸弹防护及 48 份分支 README/文档同步（`scripts/export_fork.py`、`scripts/install.ps1`）。新增套件 #13（`209/209`）并同步全部 12 分支至 `1.2.4`。
+
+### 日本語
+
+- **致命不具合 P0 6 件修正（GPU OOB・ヒープ UAF・データ競合・Vision KV 上書き）**：
+  - マルチ GPU TP+EP `--mode exact`（`w.exp_tp`）プリフィル GPU OOB および FITQ IMMA クラッシュを修正（`src/prefill/pf_engine.cuh` `eff_ff`・`ep_slice_lo/hi`・`!lw.exp_tp`）。
+  - DeepSeek 4.1 Serial-PP 分割 `lm_head`（`pp_sharded_head_`）の `forward_single_node`・`run_super_chunk_prefill` GPU OOB を修正（`src/ds41/ds41_engine.cu`）。
+  - DeepSeek 4.1 FITQ 2.0 `k_ds41f2_mhc_pre` の 20-CTA グローバル `comb_out` 競合および `rsqrt(mean(h^2)+eps)` 正規化欠落を修正（`src/ds41/ds41_fitq2_engine.cu`）。
+  - Dense `JsonSchemaGrammar::allowed_bitset()` 投機 GPU 検証中のヒープ UAF を修正（`allowed_bitset_shared()` 所有 `shared_ptr` キャッシュ、`src/dense/spec/json_grammar.{h,cpp}`、`speculative.cpp`、`batch_scheduler.cpp`）。
+  - Dense GGUF TP=2/4（`src/dense/engine/tp2_engine.cu`）マルチモーダル Vision KV `mm_tag=0` 画像交差汚染を修正（`slot_had_mm` ガード）。
+- **高影響 P1 26 件修正（`v1.2.3` PLE/KV-RAM・サービングセキュリティ・マルチバックエンド・Dense）**：
+  - マルチスロット `vx serve` 固定 `--ctx` + `KvTier::Ram` の RAM 0 ページ割当て（`plan_kv_ram_overflow()`）、Windows IOCP `PleTier` 短命プリフィルスレッド恒久 `-995` 障害、TP+EP rank 0 `mapped(auto)+--ple-lock` ピア伝播、`vx-spec` 単独 `--kv-ram`、`--kv q4` 1-bit QJL プリフィルバイパス、Ampere+ デコード LoRA `lora_slot < 0` ガード、`--opt-in gdn-fp16` `state_out`/`state_in` 同期、`VX_PF_MOE_ZEROSYNC=0` 短プロンプト FITQ クラッシュを修正。
+  - `remote_image.cpp` chunked `size_t` オーバーフロー DoS、動的 `POST /v1/lora` ホットスワップロールバック恒久 503、`HttpServer::acquire_api_for_request` 深さ未検証 JSON パース、DS4.1/HY4 CLI オプション登録（`--vision`、`--engram`、`--dfly`、`--draft-depth`、`--gpus`、`--cpu-threads` など）を修正。
+  - Gemma 4 マルチウェーブ GGUF MoE H2D 同期とマルチ GPU ビジョン異デバイスイベントクラッシュ、Mistral 5 DSA `scores_stride` OOB・先行 `mtp_kv_pos` 更新・`--kv-ram-gb` 適用、HY4 分割 `lm_head` `T>0` 検証・スロット別 `slot_last_h_t_dev_`・DFly コンテキストクランプ、`vxds_format.cpp` 整数オーバーフロー、Dense `Tokenizer::encode()` `add_bos_override=false`・`PipelineEngineBackend::extract_embedding()` `max_batch`/`ensure_capacity()`・`fitq_dense_model.cpp` null 安全 HF `config.json` パース・GGUF TP=2/4 Gemma 4 双方向ビジョン注意（`d_vision_block_id`）を修正。
+- **P2 19 件・スイート #13 回帰ゲートおよび 12 フォーク整合**：
+  - `MoeStage` `Scheduler::rb_` 競合、`vx stage-plan` `--ple-map`/`VX_PLE_RAM_GB` 整合、CLI > Env 優先順位（`VX_PLE_DIRECT`・`--ple-ram-gb auto`・`--kv-ram-gb auto`）、`PleTier::ht_find()` 番兵順序と共有 `io_report()`、`vx run`/`vx plan`/`vx bench`/`vx chat --url`/`vx ctl swap` CLI 欠落、`DenseBackend::lora_json()`、Qwen4 `const` ツールフォールバック、Mistral 5 `pp_multi` null `d_emb`、HY4 `io_uring` `intra` 短読込、直接 `fitq_manifest.json` パス、`--dsampler 0` 接続、`TuringXceed-Dense` `arch-matrix`、Linux リリース `lib*.so` `-static-libstdc++`、Dense `vision_image.cpp` 展開爆弾対策および 48 フォーク README/ドキュメント同期（`scripts/export_fork.py`、`scripts/install.ps1`）を修正。スイート #13（`209/209`）追加および全 12 フォーク `1.2.4` 統一完了。
+
+---
+
 ## [1.2.3] - 2027-01-01 — Low-RAM Partial PLE Head Pinning, Shared TP+EP `PleTier`, TP+EP `KvTier::Ram` Decoupling (`VoltaXceed#73`), & Community PRs (`#40`, `#41`)
 
 > Full 4-language release notes:

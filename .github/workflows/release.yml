@@ -44,6 +44,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=OFF \
             -DVX_WERROR=ON \
             -DVX_GIT_SHA="${SHORT_SHA}"
@@ -52,17 +53,20 @@ jobs:
 
       - name: Verify GLIBC <= 2.35, Static libstdc++ & Multicall Symlinks
         run: |
-          echo "=== Dynamic deps of build-host/vx ==="
-          ldd build-host/vx
-          if ldd build-host/vx | grep -q 'libstdc++\.so'; then
-            echo "ERROR: build-host/vx dynamically links libstdc++.so" >&2
-            exit 1
-          fi
-          BAD_GLIBC="$(readelf --version-info -W build-host/vx | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
-          if [ -n "$BAD_GLIBC" ]; then
-            echo "ERROR: build-host/vx requires glibc > 2.35: $BAD_GLIBC" >&2
-            exit 1
-          fi
+          for bin in build-host/vx build-host/lib*.so; do
+            test -f "$bin" || continue
+            echo "=== Dynamic deps of $bin ==="
+            ldd "$bin"
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
           for link in vx-serve vx-spec; do
             test -L "build-host/$link" || { echo "ERROR: build-host/$link is not a symlink" >&2; exit 1; }
             test "$(readlink "build-host/$link")" = "vx" || { echo "ERROR: build-host/$link does not point to vx" >&2; exit 1; }
@@ -121,6 +125,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
             -DVX_CUDA_ARCH="70-real;75-real;80-real;86-real;89-real;90a-real;120a-real" \
             -DVX_CUDA_FATBIN_COMPRESS=ON \
@@ -183,6 +188,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DVX_CUDA=ON \
             -DVX_CUDA_ARCH="70-real;75-real;80-real;86-real;89-real;90a-real;120a-real" \
             -DVX_CUDA_FATBIN_COMPRESS=ON \
@@ -200,17 +206,20 @@ jobs:
 
       - name: Verify GLIBC <= 2.35, Static libstdc++, 7-Arch ELF & Multicall Symlinks
         run: |
-          echo "=== Dynamic deps of build-cuda/vx ==="
-          ldd build-cuda/vx
-          if ldd build-cuda/vx | grep -q 'libstdc++\.so'; then
-            echo "ERROR: build-cuda/vx dynamically links libstdc++.so" >&2
-            exit 1
-          fi
-          BAD_GLIBC="$(readelf --version-info -W build-cuda/vx | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
-          if [ -n "$BAD_GLIBC" ]; then
-            echo "ERROR: build-cuda/vx requires glibc > 2.35: $BAD_GLIBC" >&2
-            exit 1
-          fi
+          for bin in build-cuda/vx build-cuda/lib*.so; do
+            test -f "$bin" || continue
+            echo "=== Dynamic deps of $bin ==="
+            ldd "$bin"
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
           EMBEDDED_SMS="$(cuobjdump --list-elf build-cuda/vx | grep -oE 'sm_[0-9]+a?' | sort -u | tr '\n' ' ')"
           echo "Embedded SASS SMs in vx: ${EMBEDDED_SMS}"
           for req_sm in sm_70 sm_75 sm_80 sm_86 sm_89 sm_90a sm_120a; do
