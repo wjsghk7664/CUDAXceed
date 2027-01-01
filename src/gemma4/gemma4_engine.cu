@@ -132,7 +132,6 @@ struct DevMat {
   // FITQ 1.0 metadata (when is_fitq1 == true)
   bool is_fitq1 = false;
   bool fitq1_plain8 = false;
-  bool fitq1_force_a16 = false;
   uint8_t fitq1_code = 0;
   uint16_t* d_s_row = nullptr;
   uint32_t* d_out_signs = nullptr;
@@ -579,7 +578,6 @@ DevMat upload_fitq1_col_slice(const fitq::FitqFile& ff, const std::string& name,
     m.ncols = nc;
     m.is_fitq1 = true;
     m.fitq1_plain8 = !is_packed;
-    m.fitq1_force_a16 = true;  // K-sharded TP linear: use associative FP32 activations (avoid per-rank local A8 amax drift)
     m.fitq1_rot_in = rec.rot_in;
     m.fitq1_rot_out = rec.rot_out;
     try {
@@ -1198,8 +1196,7 @@ struct Gemma4Engine::Impl {
       return;
     }
     // FORMAT.md §9.2: matrices with rot_in == 1 (or meta.activation_route == "a16") MUST use A16 (FP32).
-    // K-sharded TP matrices (m.fitq1_force_a16) also use A16 so partial sums across GPUs are associative.
-    const bool use_a16 = cfg.exact_mode || fitq1_force_a16 || m.fitq1_force_a16 || (m.fitq1_rot_in <= 1);
+    const bool use_a16 = cfg.exact_mode || fitq1_force_a16 || (m.fitq1_rot_in <= 1);
     if (use_a16) {
       const float* x_f32 = X;
       if (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr) {
@@ -1242,6 +1239,116 @@ struct Gemma4Engine::Impl {
   void run_linear(RankCtx& rc, const DevMat& m, const float* X, float* Y,
                   int R, int ld_x, int ld_y, bool add_to_y) {
     run_linear_on_stream(rc, m, X, Y, R, ld_x, ld_y, add_to_y, rc.stream);
+  }
+
+  // Execute a K-sharded linear across all TP ranks (o_proj or shared down_proj).
+  // On world > 1 with FITQ 1.0 A8 activations, rotates each local K-slice and MAX-AllReduces per-row amax
+  // across ranks so every GPU quantizes with the exact same global A8 scale as single-GPU execution.
+  template <typename GetMat, typename GetX, typename GetY, typename GetActive>
+  void run_linear_tp_ksharded(int R, int out_cols, GetMat&& get_m, GetX&& get_x, GetY&& get_y, GetActive&& is_active) {
+    if (world <= 1) {
+      auto& rc = ranks[0];
+      G4_CK(cudaSetDevice(rc.dev));
+      if (is_active(0)) {
+        const DevMat& m = get_m(0);
+        run_linear(rc, m, get_x(0), get_y(0), R, m.ncols, out_cols, false);
+      } else {
+        G4_CK(cudaMemsetAsync(get_y(0), 0, static_cast<size_t>(R) * out_cols * sizeof(float), rc.stream));
+      }
+      return;
+    }
+
+    bool any_a8 = false;
+    std::vector<uint8_t> rank_a8(static_cast<size_t>(world), 0u);
+    for (int rk = 0; rk < world; ++rk) {
+      if (!is_active(rk)) continue;
+      const DevMat& m = get_m(rk);
+      if (m.is_fitq1 && !(cfg.exact_mode || fitq1_force_a16 || m.fitq1_rot_in <= 1)) {
+        rank_a8[static_cast<size_t>(rk)] = 1u;
+        any_a8 = true;
+      }
+    }
+    if (!any_a8) {
+      for (int rk = 0; rk < world; ++rk) {
+        auto& rc = ranks[static_cast<size_t>(rk)];
+        G4_CK(cudaSetDevice(rc.dev));
+        if (is_active(rk)) {
+          const DevMat& m = get_m(rk);
+          run_linear(rc, m, get_x(rk), get_y(rk), R, m.ncols, out_cols, false);
+        } else {
+          G4_CK(cudaMemsetAsync(get_y(rk), 0, static_cast<size_t>(R) * out_cols * sizeof(float), rc.stream));
+        }
+      }
+      return;
+    }
+
+    // Phase 1: rotate local K-slices in FP32 and compute per-rank row amax[R] (plus non-A8 ranks normally)
+    std::vector<std::vector<float>> h_amax(static_cast<size_t>(world));
+    for (int rk = 0; rk < world; ++rk) {
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      G4_CK(cudaSetDevice(rc.dev));
+      if (!is_active(rk)) {
+        G4_CK(cudaMemsetAsync(get_y(rk), 0, static_cast<size_t>(R) * out_cols * sizeof(float), rc.stream));
+        continue;
+      }
+      const DevMat& m = get_m(rk);
+      if (!rank_a8[static_cast<size_t>(rk)]) {
+        run_linear(rc, m, get_x(rk), get_y(rk), R, m.ncols, out_cols, false);
+        continue;
+      }
+      const float* x_f32 = get_x(rk);
+      if (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr) {
+        mistral5::fitq1::launch_m5_fitq1_rot_f32(
+            x_f32, m.d_sign_in, R, m.ncols, m.fitq1_rot_in, false, 0.0f, rc.fitq1_scratch.x_rot_f32, rc.stream);
+        x_f32 = rc.fitq1_scratch.x_rot_f32;
+      }
+      kern::launch_g4_row_amax_f32(x_f32, rc.fitq1_scratch.x_scale, R, m.ncols, rc.stream);
+      h_amax[static_cast<size_t>(rk)].resize(static_cast<size_t>(R));
+      G4_CK(cudaMemcpyAsync(h_amax[static_cast<size_t>(rk)].data(), rc.fitq1_scratch.x_scale,
+                            static_cast<size_t>(R) * sizeof(float), cudaMemcpyDeviceToHost, rc.stream));
+    }
+
+    // Phase 2: MAX-AllReduce row amax[R] across active A8 ranks
+    std::vector<float> g_amax(static_cast<size_t>(R), 1e-8f);
+    for (int rk = 0; rk < world; ++rk) {
+      if (!rank_a8[static_cast<size_t>(rk)]) continue;
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      G4_CK(cudaSetDevice(rc.dev));
+      G4_CK(cudaStreamSynchronize(rc.stream));
+      const auto& loc = h_amax[static_cast<size_t>(rk)];
+      for (int r = 0; r < R; ++r) {
+        g_amax[static_cast<size_t>(r)] = std::max(g_amax[static_cast<size_t>(r)], loc[static_cast<size_t>(r)]);
+      }
+    }
+
+    // Phase 3: quantize with global amax[R] and run FITQ1 A8 GEMM on each rank
+    for (int rk = 0; rk < world; ++rk) {
+      if (!rank_a8[static_cast<size_t>(rk)]) continue;
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      const DevMat& m = get_m(rk);
+      G4_CK(cudaSetDevice(rc.dev));
+      G4_CK(cudaMemcpy(rc.fitq1_scratch.x_scale, g_amax.data(),
+                       static_cast<size_t>(R) * sizeof(float), cudaMemcpyHostToDevice));
+      const float* x_f32 = (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr)
+                               ? rc.fitq1_scratch.x_rot_f32
+                               : get_x(rk);
+      kern::launch_g4_quantize_a8_with_amax(
+          x_f32, rc.fitq1_scratch.x_scale,
+          rc.fitq1_scratch.x_i8, rc.fitq1_scratch.x_scale, rc.fitq1_scratch.x_sum,
+          R, m.ncols, rc.stream);
+      if (m.fitq1_plain8) {
+        mistral5::fitq1::launch_m5_fitq1_plain8_linear(
+            m.d_ptr, m.d_s_row, m.d_out_signs, m.fitq1_rot_out,
+            rc.fitq1_scratch.x_i8, rc.fitq1_scratch.x_scale, rc.fitq1_scratch.x_sum, nullptr,
+            R, m.nrows, m.ncols, out_cols, false, false, det_mode, get_y(rk), rc.fitq1_scratch.y_tmp, rc.stream);
+      } else {
+        mistral5::fitq1::launch_m5_fitq1_packed_linear(
+            m.fitq1_code, reinterpret_cast<const uint32_t*>(m.d_ptr), m.d_s_row, m.d_out_signs,
+            m.fitq1_unit, m.fitq1_c256, m.fitq1_rot_out,
+            rc.fitq1_scratch.x_i8, rc.fitq1_scratch.x_scale, rc.fitq1_scratch.x_sum, nullptr,
+            R, m.nrows, m.ncols, out_cols, false, false, det_mode, get_y(rk), rc.fitq1_scratch.y_tmp, rc.stream);
+      }
+    }
   }
 
   void lookup_embed(RankCtx& r0, const int32_t* d_toks, int R, float sc, float* d_out, cudaStream_t s) {
@@ -2968,9 +3075,14 @@ struct Gemma4Engine::Impl {
             /*bidirectional_block=*/false, 0, 0, det_mode,
             has_bidir_img ? rc.d_img_bidir_end : nullptr,
             contig_slot, contig_pos0);
-        run_linear(rc, lg.wo, rc.d_attn_out, rc.d_proj_tmp, R, q_dim, H, false);
-        ar_ptrs[static_cast<size_t>(rk)] = rc.d_proj_tmp;
       }
+      run_linear_tp_ksharded(
+          R, H,
+          [&](int rk) -> const DevMat& { return ranks[static_cast<size_t>(rk)].layers[static_cast<size_t>(l)].wo; },
+          [&](int rk) -> const float* { return ranks[static_cast<size_t>(rk)].d_attn_out; },
+          [&](int rk) -> float* { return ranks[static_cast<size_t>(rk)].d_proj_tmp; },
+          [&](int) { return true; });
+      for (int rk = 0; rk < world; ++rk) ar_ptrs[static_cast<size_t>(rk)] = ranks[static_cast<size_t>(rk)].d_proj_tmp;
       if (world > 1) allreduce_f32(ar_ptrs, static_cast<size_t>(R) * H);
 
       // Post-attention norm + residual -> d_x = attn_out
@@ -2983,7 +3095,7 @@ struct Gemma4Engine::Impl {
       }
 
       // ---- B) Parallel Shared MLP (m1) + Router + Sparse MoE (m2) ----
-      // B.1) Shared MLP branch + Router logits + Expert input norm
+      // B.1) Shared MLP gate/up + GeGLU
       for (int rk = 0; rk < world; ++rk) {
         auto& rc = ranks[static_cast<size_t>(rk)];
         auto& lg = rc.layers[static_cast<size_t>(l)];
@@ -2995,10 +3107,21 @@ struct Gemma4Engine::Impl {
           run_linear(rc, lg.w_sh_up, rc.d_x_norm, rc.d_sh_up, R, H, rc.sh_S_l, false);
           kern::launch_g4_geglu(rc.d_sh_gate, rc.d_sh_up, rc.d_sh_gate,
                                 static_cast<int64_t>(R) * rc.sh_S_l, rc.stream);
-          run_linear(rc, lg.w_sh_down, rc.d_sh_gate, rc.d_sh_out, R, rc.sh_S_l, H, false);
-        } else {
-          G4_CK(cudaMemsetAsync(rc.d_sh_out, 0, static_cast<size_t>(R) * H * sizeof(float), rc.stream));
         }
+      }
+      run_linear_tp_ksharded(
+          R, H,
+          [&](int rk) -> const DevMat& {
+            return ranks[static_cast<size_t>(rk)].layers[static_cast<size_t>(l)].w_sh_down;
+          },
+          [&](int rk) -> const float* { return ranks[static_cast<size_t>(rk)].d_sh_gate; },
+          [&](int rk) -> float* { return ranks[static_cast<size_t>(rk)].d_sh_out; },
+          [&](int rk) { return ranks[static_cast<size_t>(rk)].layers[static_cast<size_t>(l)].has_shared_mlp; });
+      // Router logits + Expert input norm
+      for (int rk = 0; rk < world; ++rk) {
+        auto& rc = ranks[static_cast<size_t>(rk)];
+        auto& lg = rc.layers[static_cast<size_t>(l)];
+        G4_CK(cudaSetDevice(rc.dev));
         ar_ptrs[static_cast<size_t>(rk)] = rc.d_sh_out;
 
         // Router (run on rank 0, or all ranks identically; doing on rank 0 + D2H keeps host routing unified!)

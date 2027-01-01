@@ -6727,28 +6727,29 @@ void Mistral5Engine::Impl::allocate_all_ranks_kv_cache() {
   }
   if (min_paged_usable != std::numeric_limits<int32_t>::max() && min_paged_usable < max_pages) {
     const int32_t cap_tokens = min_paged_usable * kern::kM5KvPage;
-    if (!cfg.max_context_explicit && cap_tokens >= kern::kM5KvPage) {
+    if (!cfg.max_context_explicit && !cfg.pp_tail.active && !remote_pp_active && cap_tokens >= kern::kM5KvPage) {
       std::fprintf(stderr,
                    "mistral5: warning: paged KV pool yielded %d usable page(s) (%d tok) < auto --ctx %d; "
                    "clamping max_context to %d\n",
                    min_paged_usable, cap_tokens, cfg.max_context, cap_tokens);
       cfg.max_context = cap_tokens;
-    } else if (!eff_pool_pages_set && !eff_ram_pages_set && eff_vram_mb <= 0) {
+    } else {
       fail("mistral5: allocated paged KV pool capacity ({} tokens = {} pages across VRAM+RAM) cannot fit "
-           "requested --ctx {}; lower --ctx, reduce --slots, or free host RAM",
+           "requested --ctx {}; lower --ctx, reduce --slots, adjust VX_KV_POOL_PAGES/VX_KV_RAM_PAGES, or free host RAM",
            cap_tokens, min_paged_usable, cfg.max_context);
-    } else if (cap_tokens < cfg.max_context && cap_tokens >= kern::kM5KvPage) {
-      cfg.max_context = cap_tokens;
-    } else if (cap_tokens < kern::kM5KvPage) {
-      fail("mistral5: allocated paged KV pool has 0 usable pages (cannot satisfy --ctx {})", cfg.max_context);
     }
   }
 }
 
 void Mistral5Engine::Impl::ensure_kv_pages(int slot, int end_pos) {
   if (slot < 0 || slot >= cfg.max_requests || end_pos <= 0) return;
+  if (end_pos > cfg.max_context) {
+    fail_request(slot,
+                 "mistral5: KV request end_pos {} exceeds engine max_context {} (slot {})",
+                 end_pos, cfg.max_context, slot);
+  }
   std::lock_guard<std::mutex> lk(kv_pool_mu);
-  const int32_t clamped_end = std::min<int32_t>(end_pos, cfg.max_context);
+  const int32_t clamped_end = static_cast<int32_t>(end_pos);
   bool any_work = false;
   for (int r = 0; r < W; ++r) {
     const RankCtx& Rk = ranks[static_cast<size_t>(r)];

@@ -3581,6 +3581,66 @@ __global__ void __launch_bounds__(256) k_g4_embed_lookup_fitq1_int8row(
   out[static_cast<int64_t>(r) * H + c] = sc * (static_cast<float>(q) - 128.0f) * embd_scale;
 }
 
+__global__ void __launch_bounds__(256) k_g4_row_amax_f32(
+    const float* __restrict__ X, float* __restrict__ row_amax, int R, int K) {
+  __shared__ float s_w[8];
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= R) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float* xr = X + static_cast<size_t>(r) * K;
+  float mx = 0.0f;
+  for (int c = tid; c < K; c += 256) {
+    mx = fmaxf(mx, fabsf(xr[c]));
+  }
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
+  if (lane == 0) s_w[warp] = mx;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 8) ? s_w[lane] : 0.0f;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) tot = fmaxf(tot, __shfl_xor_sync(0xFFFFFFFFu, tot, m));
+    if (lane == 0) row_amax[r] = tot;
+  }
+}
+
+__global__ void __launch_bounds__(256) k_g4_quantize_a8_with_amax(
+    const float* __restrict__ X, const float* row_amax,
+    int8_t* __restrict__ dst_i8, float* x_scale, int32_t* __restrict__ x_sum,
+    int R, int K) {
+  __shared__ int32_t s_w[8];
+  const int r = static_cast<int>(blockIdx.x);
+  if (r >= R) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const float amax = fmaxf(row_amax[r], 1e-8f);
+  const float inv_s_q = 127.0f / amax;
+  const float* xr = X + static_cast<size_t>(r) * K;
+  int8_t* yr = dst_i8 + static_cast<size_t>(r) * K;
+  int32_t sum = 0;
+  for (int c = tid; c < K; c += 256) {
+    const int q = max(-127, min(127, __float2int_rn(xr[c] * inv_s_q)));
+    yr[c] = static_cast<int8_t>(q);
+    sum += q;
+  }
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
+  if (lane == 0) s_w[warp] = sum;
+  __syncthreads();
+  if (warp == 0) {
+    int32_t tot = (lane < 8) ? s_w[lane] : 0;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) tot += __shfl_xor_sync(0xFFFFFFFFu, tot, m);
+    if (lane == 0) {
+      x_scale[r] = amax * (1.0f / 127.0f);
+      x_sum[r] = tot;
+    }
+  }
+}
+
 __global__ void __launch_bounds__(256) k_g4_geglu(
     const float* __restrict__ gate, const float* __restrict__ up,
     float* __restrict__ out, int64_t n) {
@@ -6006,6 +6066,18 @@ void launch_g4_fill_slot_pos(int32_t* d_slots, int32_t* d_pos, int32_t slot, int
 void launch_g4_argmax_simple(const float* logits, int R, int V, int32_t* argmax_out, cudaStream_t s) {
   if (R <= 0) return;
   k_g4_argmax_simple<<<R, 256, 0, s>>>(logits, R, V, argmax_out);
+}
+
+void launch_g4_row_amax_f32(const float* X, float* row_amax, int R, int K, cudaStream_t s) {
+  if (R <= 0 || K <= 0) return;
+  k_g4_row_amax_f32<<<static_cast<unsigned>(R), 256, 0, s>>>(X, row_amax, R, K);
+}
+
+void launch_g4_quantize_a8_with_amax(const float* X, const float* row_amax,
+                                     int8_t* dst_i8, float* x_scale, int32_t* x_sum,
+                                     int R, int K, cudaStream_t s) {
+  if (R <= 0 || K <= 0) return;
+  k_g4_quantize_a8_with_amax<<<static_cast<unsigned>(R), 256, 0, s>>>(X, row_amax, dst_i8, x_scale, x_sum, R, K);
 }
 
 

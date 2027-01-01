@@ -1189,24 +1189,64 @@ void test_v122_gemma4_fitq1_moe_routing_and_binding() {
     write_signed_fitq1(moe_path, meta_model, names, tensors, tsha, payload);
   }
 
-  // Minimal valid Dense FITQ 1.0 container (ensures Dense MoE gate does not reject genuine dense .fitq)
+  // Minimal complete 1-layer Dense FITQ 1.0 container (verifies genuine dense .fitq binds cleanly end-to-end)
   const fs::path dense_path = dir / "llama_dense_v122.fitq";
   {
-    std::vector<uint8_t> payload(64, 0u);
-    const std::string h_w = vx::core::sha256_hex(payload.data(), 64);
+    struct ExactSpec {
+      const char* name;
+      const char* role;
+      int layer;
+      const char* shape;
+      size_t bytes;
+    };
+    const ExactSpec specs[] = {
+        {"lm_head.weight", "head", -1, "[32,16]", 2048},
+        {"model.embed_tokens.weight", "embedding", -1, "[32,16]", 2048},
+        {"model.layers.0.input_layernorm.weight", "norm", 0, "[16]", 64},
+        {"model.layers.0.mlp.down_proj.weight", "mlp", 0, "[16,16]", 1024},
+        {"model.layers.0.mlp.gate_proj.weight", "mlp", 0, "[16,16]", 1024},
+        {"model.layers.0.mlp.up_proj.weight", "mlp", 0, "[16,16]", 1024},
+        {"model.layers.0.post_attention_layernorm.weight", "norm", 0, "[16]", 64},
+        {"model.layers.0.self_attn.k_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.layers.0.self_attn.o_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.layers.0.self_attn.q_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.layers.0.self_attn.v_proj.weight", "attn", 0, "[16,16]", 1024},
+        {"model.norm.weight", "norm", -1, "[16]", 64},
+    };
+    size_t total_b = 0;
+    for (const auto& s : specs) total_b += s.bytes;
+    std::vector<uint8_t> payload(total_b, 0u);
+    std::string tensors = "{";
+    std::string tsha = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); ++i) {
+      const auto& s = specs[i];
+      if (i > 0) {
+        tensors += ",";
+        tsha += ",";
+      }
+      const std::string h = vx::core::sha256_hex(payload.data() + off, s.bytes);
+      tensors += "\"" + std::string(s.name) + "\":{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":" +
+                 std::to_string(s.layer) + ",\"parts\":{\"data\":[" + std::to_string(off) + "," +
+                 std::to_string(s.bytes) + "]},\"role\":\"" + s.role + "\",\"shape\":" + s.shape + "}";
+      tsha += "\"" + std::string(s.name) + "\":\"" + h + "\"";
+      off += s.bytes;
+    }
+    tensors += "}";
+    tsha += "}";
     const std::string meta_model =
-        "{\"hidden_size\":16,\"model_type\":\"llama\",\"num_hidden_layers\":2,\"vocab_size\":32}";
+        "{\"head_dim\":16,\"hidden_size\":16,\"intermediate_size\":16,\"model_type\":\"llama\","
+        "\"num_attention_heads\":1,\"num_hidden_layers\":1,\"num_key_value_heads\":1,\"vocab_size\":32}";
     const std::string names =
         "{\"embedding\":\"model.embed_tokens.weight\",\"experts\":\"experts\",\"head\":\"lm_head.weight\",\"layers\":\"model.layers.\"}";
-    const std::string tensors =
-        "{\"model.norm.weight\":{\"dtype\":\"F32\",\"kind\":\"exact\",\"layer\":-1,\"parts\":{\"data\":[0,64]},\"role\":\"norm\",\"shape\":[16]}}";
-    const std::string tsha = "{\"model.norm.weight\":\"" + h_w + "\"}";
     write_signed_fitq1(dense_path, meta_model, names, tensors, tsha, payload);
   }
 
 #if defined(CX_ENABLE_DENSE_MODELS)
   check(!axd::cli::is_dense_model_path(moe_path),
         "#83: is_dense_model_path must return false for Gemma 4 MoE .fitq");
+  check(axd::cli::is_dense_model_path(dense_path),
+        "#83: is_dense_model_path must return true for genuine Dense .fitq");
   std::string moe_err;
   try {
     (void)axd::fitq::bind_dense_fitq(moe_path);
@@ -1215,14 +1255,10 @@ void test_v122_gemma4_fitq1_moe_routing_and_binding() {
   }
   check(moe_err.find("MoE") != std::string::npos,
         "#83: bind_dense_fitq must reject Gemma 4 MoE .fitq with MoE diagnostic");
-  std::string dense_err;
-  try {
-    (void)axd::fitq::bind_dense_fitq(dense_path);
-  } catch (const std::exception& e) {
-    dense_err = e.what();
-  }
-  check(!dense_err.empty() && dense_err.find("MoE") == std::string::npos,
-        "#83: genuine Dense .fitq passes MoE gate (fails only on synthetic missing layer weights)");
+  const auto dense_w = axd::fitq::bind_dense_fitq(dense_path);
+  check(dense_w.spec.n_layer == 1 && dense_w.spec.n_embd == 16 && dense_w.spec.n_vocab == 32 &&
+            dense_w.layers.size() == 1,
+        "#83: genuine Dense .fitq binds cleanly through bind_dense_fitq without false MoE rejection");
 #endif
 
   const auto mf = vx::gguf::ModelFiles::open(moe_path);

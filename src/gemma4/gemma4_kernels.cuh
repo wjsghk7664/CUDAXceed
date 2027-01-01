@@ -48,6 +48,17 @@ void launch_g4_embed_lookup_fitq1_int8row(const uint8_t* d_u8, const uint16_t* d
                                           const int32_t* d_tok_ids, int R, int H, int V,
                                           float embd_scale, float* d_x, cudaStream_t s);
 
+// Row-wise absolute maximum over FP32 X [R, K] -> row_amax[R] (for TP-shared FITQ 1.0 A8 scaling).
+void launch_g4_row_amax_f32(const float* X, float* row_amax, int R, int K, cudaStream_t s);
+
+// Quantize pre-rotated FP32 activations X [R, K] to INT8 using a shared per-row amax[R]:
+//   amax = max(row_amax[r], 1e-8f), dst_i8[r, c] = clamp(rint(X[r, c] * (127.0f / amax)), -127, 127),
+//   x_scale[r] = amax / 127.0f, x_sum[r] = sum_c dst_i8[r, c].
+// Safe when `row_amax == x_scale` (read completes across CTA before final write).
+void launch_g4_quantize_a8_with_amax(const float* X, const float* row_amax,
+                                     int8_t* dst_i8, float* x_scale, int32_t* x_sum,
+                                     int R, int K, cudaStream_t s);
+
 // ---- Normalization, Activations & Residuals ----
 // Direct RMSNorm: out = (x / rms(x)) * (w ? w : 1.0f), NO +1 offset.
 void launch_g4_rmsnorm(const float* x, const float* w_opt, float eps, float* out,
