@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/RELEASE_NOTES_v1.2.1.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.2.1-10B981.svg" alt="Version: v1.2.1" /></a>
+  <a href="docs/RELEASE_NOTES_v1.2.2.zh-CN.md"><img src="https://img.shields.io/badge/Version-v1.2.2-10B981.svg" alt="Version: v1.2.2" /></a>
   <a href="https://wjsghk7664.github.io/CUDAXceed/"><img src="https://img.shields.io/badge/Setup%20Hub-Interactive%20Web%20Guide-0EA5E9.svg" alt="交互式配置中心" /></a>
   <a href="https://karwin7664-xceed-simulator.static.hf.space"><img src="https://img.shields.io/badge/XceedSimulator-Live%20Web%20App-8B5CF6.svg" alt="XceedSimulator 在线应用" /></a>
   <a href="#架构--模型支持矩阵"><img src="https://img.shields.io/badge/GPUs-Volta%20..%20Hopper%20..%20Blackwell%20sm__70..sm__121a%20(%2Bsm__61)-76B900.svg" alt="GPUs: sm_70..sm_121a (+sm_61)" /></a>
@@ -358,6 +358,7 @@ flowchart TD
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| **[docs/RELEASE_NOTES_v1.2.2.zh-CN.md](docs/RELEASE_NOTES_v1.2.2.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.2.2.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.2.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.2.ja.md)** | `v1.2.2` 补丁发布说明：原生 Gemma 4 MoE FITQ 1.0 `.fitq` 服务（`VoltaXceed#83`，单卡与 TP+EP 全局 `amax` A8、`Int8Row` 词嵌入、V100 `42.78`/`56.81 tok/s` 实测）与 Mistral 5 `vtq_mod` 64 词元分页/混合 VRAM+RAM KV（`VoltaXceed#84`，`--kv-ram[=auto|0|1]`，256K/512K 释放 `+1.77 GB` 专家显存且 TTFT 较纯内存快 `2.86×`）、`163/163` 加固测试及 Codex `gpt-6.3-astra` 3 轮审查（`P0=0 · P1=0`） |
 | **[docs/RELEASE_NOTES_v1.2.1.zh-CN.md](docs/RELEASE_NOTES_v1.2.1.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.2.1.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.1.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.1.ja.md)** | `v1.2.1` 补丁发布说明：端到端真实场景加固（服务/API/分词器/CLI、多槽位/多卡/Paged-KV/Hopper、128 位 `GgmlTypeBitset` 与 WDDM 防护，修复 12 项 P0 + 17 项 P1 + 7 项 Codex R1）、永久 CI/GPU 防回归门禁（`144/144` 加固测试、`0` UBSan UB、`39/39` E2E Lane A）及 Codex `gpt-6.3-astra` `# READY TO MERGE`（`P0=0 · P1=0`） |
 | **[docs/RELEASE_NOTES_v1.2.0.zh-CN.md](docs/RELEASE_NOTES_v1.2.0.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.2.0.md)** · **[한국어](docs/RELEASE_NOTES_v1.2.0.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.2.0.ja.md)** | `v1.2.0` 次版本发布说明：CUDA 12.5+ Green Contexts SM 分区（零 `libcuda` 静态链接，辅助核延迟 `p50 212.0×` / `p95 104.5×` 隔离）、`M=1` `ATXQ`/`VXQ` FFN 单次启动 Persistent Megakernel（`0 B` 溢出）、合入 `VoltaXceed` PR `#77` `CpuLane` 代际缓存（+2 项并发修复）及 6 项实机修复（`CUDAXceed #37`、`VoltaXceed #78–#82`） |
 | **[docs/RELEASE_NOTES_v1.1.3.zh-CN.md](docs/RELEASE_NOTES_v1.1.3.zh-CN.md)** · **[English](docs/RELEASE_NOTES_v1.1.3.md)** · **[한국어](docs/RELEASE_NOTES_v1.1.3.ko.md)** · **[日本語](docs/RELEASE_NOTES_v1.1.3.ja.md)** | `v1.1.3` 补丁发布说明：V100·RTX 3060·H100 专用量化格式（`VXQ`/`ATXQ`/`TXQ`/`HXQ WGMMA+TMA`/`XQ-KV v2`/`FITQ 2.0 MoE`）物理屋顶线优化（`C=64` 最高 `6,137.5 tok/s`，`~5K` PF `3.76×`，`XQ-KV v2` `4.05×`–`5.56×`，`FITQ 2.0` `M=16/256` 最高 `3.19×`/`156.2 TOPS`，`0 B` 溢出） |

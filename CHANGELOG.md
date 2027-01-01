@@ -6,6 +6,69 @@ This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXc
 
 ---
 
+## [1.2.2] - 2027-01-01 — Native Gemma 4 MoE FITQ 1.0 Serving (`VoltaXceed#83`) & Mistral 5 `vtq_mod` Paged/Hybrid VRAM+RAM KV (`VoltaXceed#84`)
+
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.2.2.md](docs/RELEASE_NOTES_v1.2.2.md)** ([한국어](docs/RELEASE_NOTES_v1.2.2.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.2.2.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.2.2.ja.md))
+
+### English
+
+- **Native Gemma 4 MoE FITQ 1.0 (`.fitq`) Serving (`VoltaXceed #83`)**:
+  - Fixed MoE vs. Dense FITQ dispatch in `is_dense_model_path()` and `bind_dense_fitq()` (inspecting nested `meta.model.config.text_config`, `moe=true`, `num_experts > 1`, and expert tensor roles/names) and unwrapped nested `config.text_config` cleanly inside `ModelFiles::open()`.
+  - Implemented `bind_gemma4_fitq()` with untied `lm_head.weight` detection, ignored vision-tower byte accounting (`0` spurious `vx inspect` warnings), and required-tensor validation (permitting `v_proj` omission strictly when `!is_swa && hp.attention_k_eq_v`).
+  - Added GPU `launch_g4_embed_lookup_fitq1_int8row()` (`Exact`/`Int8Row`/unrotated `Plain8` embeddings, fail-closed on unsupported storage kinds), full single-GPU & multi-GPU TP+EP FITQ 1.0 routed-expert execution (fused `gate_up` & split `gate`+`up` + `down`, Tier 1/2/3 residency, load-time `rot_out <= 128`/`rot_in <= 4096` validation), and `run_linear_tp_ksharded()` with stream-ordered `cudaMemcpyAsync` + event sync for global per-row `amax` MAX-AllReduce on TP K-sharded A8 linears (`o_proj`, `mlp.down_proj`).
+  - Live `1×` & `2×` V100-SXM2-16GB (`sm_70`, PCIe Gen3 x16 `PIX`) verification on `karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw/model.fitq`: `vx inspect` `12,625` tensors (`0` unknown, `0` missing, `0` warnings); 1× V100 `vx serve --slots 1 --ctx 32768` `default` `42.78 tok/s` (`92.3%` residency, `520.5 ms` TTFT), `exact` `14.76 tok/s`, `100% LRU` `6.79 tok/s`, `vx run` `56.81 tok/s`, `vx-prefill` 4K `417.8 tok/s`; 2× V100 `PIX` (`--stages 0,1`) `default` (`63.3%` residency) & `exact` (`63.2%`) **100% bit-identical** to 1× V100 `default`.
+- **Mistral 5 `vtq_mod` 64-Token Paged/Hybrid VRAM+RAM KV Cache (`VoltaXceed #84`)**:
+  - Implemented 64-token paged KV pooling across hot VRAM pages and `cudaHostAlloc(Portable|Mapped)` zero-copy host RAM overflow pages for trunk MQA and Native MTP, with full `--kv-ram[=auto|0|1]` / `VX_KV_RAM`, `VX_KV_POOL_PAGES`, `VX_KV_RAM_PAGES`, and `VX_KV_BUDGET_MB` parity plus `64.0 MiB` row-sliced `d_idx_scores` cap.
+  - Added `kv_pool_mu` serialization for `ensure_kv_pages()`/`release_kv_pages()`, RAII-safe `h_bt`/`d_bt` registration before `kv_pool.init()`, immediate speculative-rollback release of rejected tail KV pages past `ceil(sm.pos / 64)`, remote PP snapshot/radix gating (`EngineInfo::has_remote_pp`), strict `end_pos <= cfg.max_context` rejection, and fail-closed init when allocated VRAM+RAM pages cannot fit an explicit `--ctx` or remote PP assignment.
+  - Live `1×` & `2×` V100-SXM2-16GB (`sm_70`, PCIe `PIX`) verification on `VX-NemoChonk-Nano-95B-VTQ-3.4bpw` + MTP (`256K`/`512K`, `--kv i8 --chunk 4096`): on 1× V100 `auto` Hybrid raised expert VRAM residency from `15.9%` (`6.27 GB`) to **`20.4%` (`8.04 GB`, `+1.77 GB`)** with 3,949-tok TTFT **`2.228 s`** (`2.86×` faster than `VX_KV_POOL_PAGES=0` pure RAM `6.376 s`) and `72.05 tok/s` decode; on 2× V100 `PIX` (`--stages 0,1 --parallel tp_ep`, `--vram-margin-gb 2.5` on shared GPUs) `auto` Hybrid recovered **`+3.19 GB`** expert VRAM (`0.0% → 8.1%`) with 4,395-tok TTFT **`4.250 s`** (`3.21×` faster than pure RAM `13.660 s`) and `30.26`/`34.87 tok/s` decode (`512K` `7.1%` residency), and `--mode exact` (`p32=2,048` spill + `4,096` radix reuse) matched monolithic VRAM identically on both 1× and 2× V100.
+- **Permanent Regression Gates & 3-Round Codex Review**:
+  - Added Suites #10 & #11 to `tests/realworld_hardening_fixture.cpp` (**`163/163` PASS**), synthetic `PagedHybridKV` F16/Int8 checks in `vx gpu-kcheck --synthetic` (`max_rel=0.000e+00`, `0 failure(s)`), Linux Host `41/41` CTest + `39/39` E2E Lane A + Multi-Arch CUDA `70;75;90a` `0` warnings / `0 B` spills + `12/12` fork profiles synced to `1.2.2`, and resolved all Codex (`gpt-6.3-astra`, read-only) R1–R3 findings (`P0=0 · P1=0` at `c40ff49`).
+
+### 한국어
+
+- **네이티브 Gemma 4 MoE FITQ 1.0 (`.fitq`) 서빙 (`VoltaXceed #83`)**:
+  - `is_dense_model_path()`와 `bind_dense_fitq()`의 MoE/Dense 판별을 보강(중첩 `meta.model.config.text_config`, `moe=true`, `num_experts > 1`, 전문가 텐서 역할/이름 검사)하고 `ModelFiles::open()`에서 중첩 `config.text_config`를 표준 `general.architecture=gemma4`로 언래핑하도록 수정했습니다.
+  - 비공유 `lm_head.weight` 감지, 비전 타워 바이트 정산(`vx inspect` 오경고 `0`건), 필수 텐서 누락 검증(`!is_swa && hp.attention_k_eq_v`에서만 `v_proj` 생략 허용)을 포함한 `bind_gemma4_fitq()`를 구현했습니다.
+  - `Int8Row` 임베딩 GPU 커널 `launch_g4_embed_lookup_fitq1_int8row()`(`Exact`/`Int8Row`/비회전 `Plain8` 지원, 미지원 형식 fail-closed), 단일·멀티-GPU TP+EP FITQ 1.0 라우팅 전문가 실행(fused `gate_up`·split `gate`+`up` + `down`, Tier 1/2/3 상주, `rot_out <= 128`/`rot_in <= 4096` 로드 검증), 그리고 스트림 순서 `cudaMemcpyAsync` + 이벤트 동기화로 TP K-분할 A8 리니어(`o_proj`, `mlp.down_proj`)의 행별 글로벌 `amax`를 MAX-AllReduce하는 `run_linear_tp_ksharded()`를 추가했습니다.
+  - 실물 `1×` 및 `2×` V100-SXM2-16GB (`sm_70`, PCIe Gen3 x16 `PIX`) `karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw/model.fitq` 실측: `vx inspect` `12,625` 텐서(경고 `0`); 1× V100 `vx serve --slots 1 --ctx 32768` `default` `42.78 tok/s`(상주 `92.3%`, TTFT `520.5 ms`), `exact` `14.76 tok/s`, `100% LRU` `6.79 tok/s`, `vx run` `56.81 tok/s`, `vx-prefill` 4K `417.8 tok/s`; 2× V100 `PIX` (`--stages 0,1`) `default`(`63.3%` 상주)·`exact`(`63.2%`) 출력이 1× V100 `default`와 **100% 비트 동일**.
+- **Mistral 5 `vtq_mod` 64-토큰 Paged/Hybrid VRAM+RAM KV 캐시 (`VoltaXceed #84`)**:
+  - 본체 MQA와 Native MTP 전반에 핫 VRAM 페이지 + `cudaHostAlloc(Portable|Mapped)` 제로카피 호스트 RAM 오버플로 64-토큰 페이징 KV 풀을 구현하고 `--kv-ram[=auto|0|1]` / `VX_KV_RAM`, `VX_KV_POOL_PAGES`, `VX_KV_RAM_PAGES`, `VX_KV_BUDGET_MB` 및 `64.0 MiB` 행 슬라이싱 `d_idx_scores` 상한을 추가했습니다.
+  - `ensure_kv_pages()`/`release_kv_pages()` `kv_pool_mu` 직렬화, `kv_pool.init()` 이전 `h_bt`/`d_bt` 등록, 투기 롤백 거절 꼬리 KV 페이지(`ceil(sm.pos / 64)` 초과) 즉시 반환, 원격 PP 스냅샷/라딕스 차단(`EngineInfo::has_remote_pp`), `end_pos <= cfg.max_context` 엄격 거부, 명시적 `--ctx`·원격 PP 할당량 미충족 시 초기화 실패를 적용했습니다.
+  - 실물 `1×` 및 `2×` V100-SXM2-16GB (`sm_70`, PCIe `PIX`) `VX-NemoChonk-Nano-95B-VTQ-3.4bpw` + MTP (`256K`/`512K`, `--kv i8 --chunk 4096`) 실측: 1× V100 `auto` Hybrid로 전문가 VRAM 상주율이 `15.9%`(`6.27 GB`)→**`20.4%`(`8.04 GB`, `+1.77 GB`)**로 상승하며 3,949토큰 TTFT **`2.228 s`**(순수 RAM `6.376 s` 대비 `2.86×` 고속) 및 디코드 `72.05 tok/s` 유지; 2× V100 `PIX`(`--stages 0,1 --parallel tp_ep`, 공용 GPU `--vram-margin-gb 2.5`) `auto` Hybrid로 **`+3.19 GB`** 전문가 VRAM 확보(`0.0% → 8.1%`)·4,395토큰 TTFT **`4.250 s`**(순수 RAM `13.660 s` 대비 `3.21×` 고속)·디코드 `30.26`/`34.87 tok/s`(`512K` `7.1%` 상주), 1×·2× 모두 `--mode exact`(`p32=2,048` 스필 + `4,096` 라딕스 재사용) 단일 VRAM과 완전 일치.
+- **영구 회귀 게이트 및 3라운드 Codex 리뷰**:
+  - `tests/realworld_hardening_fixture.cpp` 스위트 #10·#11(**`163/163` PASS**), `vx gpu-kcheck --synthetic` `PagedHybridKV` F16/Int8(`max_rel=0.000e+00`, 실패 `0`건), Linux Host `41/41` CTest + `39/39` E2E Lane A + Multi-Arch CUDA `70;75;90a` 경고 `0` / 스필 `0 B` + 12개 포크 프로필 `1.2.2` 동기화를 완료하고 Codex(`gpt-6.3-astra`, read-only) R1–R3 지적 전 항목을 해소했습니다(`c40ff49`, `P0=0 · P1=0`).
+
+### 简体中文
+
+- **原生 Gemma 4 MoE FITQ 1.0（`.fitq`）服务（`VoltaXceed #83`）**：
+  - 修复 `is_dense_model_path()` 与 `bind_dense_fitq()` 的 MoE/Dense 路由判定（检查嵌套 `meta.model.config.text_config`、`moe=true`、`num_experts > 1` 及专家张量角色/名称），并在 `ModelFiles::open()` 中展开嵌套 `config.text_config` 至标准 `general.architecture=gemma4`。
+  - 实现 `bind_gemma4_fitq()`，支持非共享 `lm_head.weight` 检测、被忽略视觉塔字节核算（消除 `vx inspect` 误报警告）及必需张量校验（仅在 `!is_swa && hp.attention_k_eq_v` 时允许省略 `v_proj`）。
+  - 新增 `Int8Row` 嵌入 GPU 内核 `launch_g4_embed_lookup_fitq1_int8row()`（支持 `Exact`/`Int8Row`/非旋转 `Plain8`，其余格式 fail-closed）、完整单卡与多卡 TP+EP FITQ 1.0 路由专家执行（融合 `gate_up` 与拆分 `gate`+`up` + `down`、Tier 1/2/3 常驻、加载期 `rot_out <= 128`/`rot_in <= 4096` 校验）以及采用流有序 `cudaMemcpyAsync` + 事件同步的 `run_linear_tp_ksharded()`，对 TP K 轴切分 A8 线性层（`o_proj`、`mlp.down_proj`）执行逐行全局 `amax` MAX-AllReduce。
+  - 真机 `1×` 与 `2×` V100-SXM2-16GB（`sm_70`，PCIe Gen3 x16 `PIX`）实测 `karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw/model.fitq`：`vx inspect` `12,625` 张量（`0` 警告）；1× V100 `vx serve --slots 1 --ctx 32768` `default` `42.78 tok/s`（常驻 `92.3%`，TTFT `520.5 ms`）、`exact` `14.76 tok/s`、`100% LRU` `6.79 tok/s`、`vx run` `56.81 tok/s`、`vx-prefill` 4K `417.8 tok/s`；2× V100 `PIX`（`--stages 0,1`）`default`（`63.3%` 常驻）与 `exact`（`63.2%`）输出与 1× V100 `default` **100% 逐比特一致**。
+- **Mistral 5 `vtq_mod` 64 词元分页/混合 VRAM+RAM KV 缓存（`VoltaXceed #84`）**：
+  - 为主干 MQA 与原生 MTP 实现热显存页 + `cudaHostAlloc(Portable|Mapped)` 零拷贝主机内存溢出 64 词元分页 KV 池，提供 `--kv-ram[=auto|0|1]` / `VX_KV_RAM`、`VX_KV_POOL_PAGES`、`VX_KV_RAM_PAGES`、`VX_KV_BUDGET_MB` 对等控制与 `64.0 MiB` 行切片 `d_idx_scores` 上限。
+  - 新增 `ensure_kv_pages()`/`release_kv_pages()` 的 `kv_pool_mu` 串行化、`kv_pool.init()` 前即时登记 `h_bt`/`d_bt`、推测回滚立即释放超出 `ceil(sm.pos / 64)` 的尾部 KV 页、远程 PP 快照/基数缓存禁用（`EngineInfo::has_remote_pp`）、严格 `end_pos <= cfg.max_context` 拒绝及显式 `--ctx`/远程 PP 容量不足时初始化 fail-closed。
+  - 真机 `1×` 与 `2×` V100-SXM2-16GB（`sm_70`，PCIe `PIX`）实测 `VX-NemoChonk-Nano-95B-VTQ-3.4bpw` + MTP（`256K`/`512K`，`--kv i8 --chunk 4096`）：1× V100 `auto` 混合将专家显存常驻率从 `15.9%`（`6.27 GB`）提升至 **`20.4%`（`8.04 GB`，`+1.77 GB`）**，3,949 词元 TTFT **`2.228 s`**（较纯内存 `6.376 s` 快 `2.86×`）与 `72.05 tok/s` 解码；2× V100 `PIX`（`--stages 0,1 --parallel tp_ep`，共享 GPU `--vram-margin-gb 2.5`）`auto` 混合回收 **`+3.19 GB`** 专家显存（`0.0% → 8.1%`），4,395 词元 TTFT **`4.250 s`**（较纯内存 `13.660 s` 快 `3.21×`）与 `30.26`/`34.87 tok/s` 解码（`512K` `7.1%` 常驻），且 1× 与 2× 下 `--mode exact`（`p32=2,048` 溢出 + `4,096` 基数复用）均与单片显存完全一致。
+- **永久防回归门禁与 3 轮 Codex 审查**：
+  - 在 `tests/realworld_hardening_fixture.cpp` 新增套件 #10 与 #11（**`163/163` PASS**），在 `vx gpu-kcheck --synthetic` 新增 `PagedHybridKV` F16/Int8（`max_rel=0.000e+00`，`0` 失败），通过 Linux Host `41/41` CTest + `39/39` E2E Lane A + 多架构 CUDA `70;75;90a` `0` 警告 / `0 B` 溢出 + 12 分支 `1.2.2` 对齐，并关闭全部 Codex（`gpt-6.3-astra`，只读）R1–R3 问题（`c40ff49`，`P0=0 · P1=0`）。
+
+### 日本語
+
+- **ネイティブ Gemma 4 MoE FITQ 1.0（`.fitq`）サービング（`VoltaXceed #83`）**：
+  - `is_dense_model_path()`・`bind_dense_fitq()` の MoE/Dense ルーティング判定（入れ子 `meta.model.config.text_config`、`moe=true`、`num_experts > 1`、エキスパートテンソル役割/名称を検査）を修正し、`ModelFiles::open()` で入れ子 `config.text_config` を標準 `general.architecture=gemma4` へ展開するようにしました。
+  - 非共有 `lm_head.weight` 検出、無視ビジョンタワーのバイト集計（`vx inspect` 誤警告 `0` 件）、必須テンソル検証（`!is_swa && hp.attention_k_eq_v` のみ `v_proj` 省略許可）を備えた `bind_gemma4_fitq()` を実装しました。
+  - `Int8Row` 埋め込み GPU カーネル `launch_g4_embed_lookup_fitq1_int8row()`（`Exact`/`Int8Row`/非回転 `Plain8` 対応、未対応形式 fail-closed）、単一・マルチ GPU TP+EP FITQ 1.0 ルーティングエキスパート実行（fused `gate_up`・split `gate`+`up` + `down`、Tier 1/2/3 常駐、`rot_out <= 128`/`rot_in <= 4096` ロード検証）、およびストリーム順序付き `cudaMemcpyAsync` + イベント同期による TP K 分割 A8 リニア（`o_proj`、`mlp.down_proj`）向けグローバル行別 `amax` MAX-AllReduce（`run_linear_tp_ksharded()`）を追加しました。
+  - 実機 `1×`・`2×` V100-SXM2-16GB（`sm_70`、PCIe Gen3 x16 `PIX`）`karwin7664/gemma-4-26B-A4B-it-uncensored-FITQ-4.5bpw/model.fitq` 実測：`vx inspect` `12,625` テンソル（警告 `0`）；1× V100 `vx serve --slots 1 --ctx 32768` `default` `42.78 tok/s`（常駐 `92.3%`、TTFT `520.5 ms`）、`exact` `14.76 tok/s`、`100% LRU` `6.79 tok/s`、`vx run` `56.81 tok/s`、`vx-prefill` 4K `417.8 tok/s`；2× V100 `PIX`（`--stages 0,1`）`default`（`63.3%` 常駐）・`exact`（`63.2%`）とも 1× V100 `default` と**100% ビット完全一致**。
+- **Mistral 5 `vtq_mod` 64 トークン Paged/Hybrid VRAM+RAM KV キャッシュ（`VoltaXceed #84`）**：
+  - 本体 MQA・Native MTP 向けにホット VRAM ページ + `cudaHostAlloc(Portable|Mapped)` ゼロコピーホスト RAM オーバーフローの 64 トークンページング KV プールを実装し、`--kv-ram[=auto|0|1]` / `VX_KV_RAM`、`VX_KV_POOL_PAGES`、`VX_KV_RAM_PAGES`、`VX_KV_BUDGET_MB` および `64.0 MiB` 行スライシング `d_idx_scores` 上限を追加しました。
+  - `ensure_kv_pages()`/`release_kv_pages()` の `kv_pool_mu` 直列化、`kv_pool.init()` 前の `h_bt`/`d_bt` 登録、投機ロールバック時の棄却末尾 KV ページ（`ceil(sm.pos / 64)` 超過分）即時返却、リモート PP スナップショット／基数キャッシュ無効化（`EngineInfo::has_remote_pp`）、厳格な `end_pos <= cfg.max_context` 拒否、明示的 `--ctx`・リモート PP 割り当て不足時の初期化 fail-closed を実装しました。
+  - 実機 `1×`・`2×` V100-SXM2-16GB（`sm_70`、PCIe `PIX`）`VX-NemoChonk-Nano-95B-VTQ-3.4bpw` + MTP（`256K`/`512K`、`--kv i8 --chunk 4096`）実測：1× V100 `auto` Hybrid でエキスパート VRAM 常駐率が `15.9%`（`6.27 GB`）→**`20.4%`（`8.04 GB`、`+1.77 GB`）**へ向上し 3,949 トークン TTFT **`2.228 s`**（純 RAM `6.376 s` 比 `2.86×` 高速）・デコード `72.05 tok/s`；2× V100 `PIX`（`--stages 0,1 --parallel tp_ep`、共有 GPU `--vram-margin-gb 2.5`）`auto` Hybrid で **`+3.19 GB`** エキスパート VRAM 確保（`0.0% → 8.1%`）・4,395 トークン TTFT **`4.250 s`**（純 RAM `13.660 s` 比 `3.21×` 高速）・デコード `30.26`/`34.87 tok/s`（`512K` `7.1%` 常駐）、1×・2× 双方で `--mode exact`（`p32=2,048` スピル + `4,096` 基数再利用）が単一 VRAM と完全一致。
+- **恒久回帰ゲートおよび 3 ラウンド Codex レビュー**：
+  - `tests/realworld_hardening_fixture.cpp` スイート #10・#11（**`163/163` PASS**）、`vx gpu-kcheck --synthetic` `PagedHybridKV` F16/Int8（`max_rel=0.000e+00`、失敗 `0` 件）、Linux Host `41/41` CTest + `39/39` E2E Lane A + マルチアーキテクチャ CUDA `70;75;90a` 警告 `0` / スピル `0 B` + 12 フォークプロファイル `1.2.2` 同期を完了し、Codex（`gpt-6.3-astra`、read-only）R1–R3 指摘をすべて解消しました（`c40ff49`、`P0=0 · P1=0`）。
+
+---
+
 ## [1.2.1] - 2027-01-01 — End-to-End Real-World Hardening (12 P0 + 17 P1 + 7 Codex R1 Fixes) & Permanent CI Regression Gates
 
 > Full 4-language release notes:
