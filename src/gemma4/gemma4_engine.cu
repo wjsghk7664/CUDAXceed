@@ -1327,8 +1327,9 @@ struct Gemma4Engine::Impl {
       auto& rc = ranks[static_cast<size_t>(rk)];
       const DevMat& m = get_m(rk);
       G4_CK(cudaSetDevice(rc.dev));
-      G4_CK(cudaMemcpy(rc.fitq1_scratch.x_scale, g_amax.data(),
-                       static_cast<size_t>(R) * sizeof(float), cudaMemcpyHostToDevice));
+      G4_CK(cudaMemcpyAsync(rc.fitq1_scratch.x_scale, g_amax.data(),
+                            static_cast<size_t>(R) * sizeof(float), cudaMemcpyHostToDevice, rc.stream));
+      G4_CK(cudaEventRecord(rc.fitq1_meta_h2d_done, rc.stream));
       const float* x_f32 = (m.fitq1_rot_in > 1 || m.d_sign_in != nullptr)
                                ? rc.fitq1_scratch.x_rot_f32
                                : get_x(rk);
@@ -1348,6 +1349,12 @@ struct Gemma4Engine::Impl {
             rc.fitq1_scratch.x_i8, rc.fitq1_scratch.x_scale, rc.fitq1_scratch.x_sum, nullptr,
             R, m.nrows, m.ncols, out_cols, false, false, det_mode, get_y(rk), rc.fitq1_scratch.y_tmp, rc.stream);
       }
+    }
+    for (int rk = 0; rk < world; ++rk) {
+      if (!rank_a8[static_cast<size_t>(rk)]) continue;
+      auto& rc = ranks[static_cast<size_t>(rk)];
+      G4_CK(cudaSetDevice(rc.dev));
+      G4_CK(cudaEventSynchronize(rc.fitq1_meta_h2d_done));
     }
   }
 
