@@ -4,10 +4,10 @@
   <a href="MODELS.md">English</a> &nbsp;|&nbsp; <a href="MODELS.ko.md">한국어</a> &nbsp;|&nbsp; <a href="MODELS.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
 </p>
 
-Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開されている全 **160** 件の事前量子化チェックポイント（公開済み **160** 件 + アップロード中 **0** 件）の完全カタログです。すべてのエンジン互換性は [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) に基づき [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **12** 特化アーキテクチャフォークに対応付けられています。
+Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開されている全 **178** 件の事前量子化チェックポイント（公開済み **178** 件 + アップロード中 **0** 件）の完全カタログです。すべてのエンジン互換性は [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) に基づき [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **12** 特化アーキテクチャフォークに対応付けられています。
 
 > [!NOTE]
-> **量子化フォーマット範囲（`v1.1.0` + `XQ v4.0` + Hopper Cycle 11b / `2× H200` Cycle 2）**：専用 **`FITQ 2.0`**（`Container v2`、15-code トレリス、Block-128 A8、Dense/MoE/AVX2、[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)）、**`XQ v4.0`**（`VXQ`/`ATXQ`/`TXQ`、[`wjsghk7664/XQ`](https://github.com/wjsghk7664/XQ)）、および **Hopper `sm_90a`** ネイティブカーネル（`HopperXceed` / `HopperXceed-Dense`：ネイティブ **`MXFP8`** WGMMA H100 `667.0 TFLOPS` / H200 `695.9–700.8 TFLOPS`、`FITQ 2.0` `wgmma.s8`、`NVFP4-SP`/`MXFP4` `W4A8-FP8`、`FITQ-128` 2-WG WGMMA、ならびに実機検証済みの 1× H100 大規模 MoE オフロードおよび `2× H200 141GB NV18` 100% HBM3e フル VRAM `NemoChonk-Flash-422B MXFP4`・`DeepSeek-V4.1-Flash VTQ-T3`）が正式搭載・実機検証され、`VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、標準 GGUF チェックポイントと併せて提供されています。
+> **量子化フォーマット範囲（`v1.1.0`）**：専用 **`FITQ 2.0`**（`Container v2`、15-code トレリス、Block-128 A8、Dense/MoE/AVX2、[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)）が **`v1.1.0`** で正式搭載され、検証済みの `VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、標準 GGUF チェックポイントと併せて提供されています。
 
 ---
 
@@ -20,10 +20,10 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開さ�
 | 3 | [**DeepSeek-V4.1-Flash-1214**](#3-deepseek-v41-flash-1214) | `MoE` | **8** (`8` 公開済み) | `Shared`, `VTQ 1.0`, `FITQ 1.0`, `Engram` |
 | 4 | [**NemoChonk-Nano-95B**](#4-nemochonk-nano-95b) | `MoE` | **18** (`18` 公開済み) | `VTQ 1.0`, `FITQ 1.0`, `MXFP4` |
 | 5 | [**Qwen3.8-Flash-Next (125.7B / VX-P6)**](#5-qwen38-flash-next-1257b--vx-p6) | `MoE` | **29** (`29` 公開済み) | `VTQ`, `FITQ`, `NL3/NL4`, `Q8_0`, `GGML`, `Drafters` |
-| 6 | [**Qwen4-35B-A3B**](#6-qwen4-35b-a3b) | `MoE` | **30** (`30` 公開済み) | `FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` |
+| 6 | [**Qwen4-35B-A3B**](#6-qwen4-35b-a3b) | `MoE` | **39** (`39` 公開済み) | `XQ v4.0`, `FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP` |
 | 7 | [**Gemma-4-26B-A4B (MoE)**](#7-gemma-4-26b-a4b-moe) | `MoE` | **5** (`5` 公開済み) | `FITQ 1.0` |
-| 8 | [**汎用 Dense & VLM**](#8-universal-dense--vlm) | `Dense/VLM` | **56** (`56` 公開済み) | `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` |
-| — | **合計** | `MoE + Dense` | **160** (`160` 公開済み) | `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
+| 8 | [**汎用 Dense & VLM**](#8-universal-dense--vlm) | `Dense/VLM` | **65** (`65` 公開済み) | `XQ v4.0`, `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ` |
+| — | **合計** | `MoE + Dense` | **178** (`178` 公開済み) | `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |
 
 ---
 
@@ -31,21 +31,21 @@ Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開さ�
 
 | リポジトリ | 対象 GPU アーキテクチャ | スコープ | 対応チェックポイント | 主要チェックポイント |
 | :--- | :--- | :--- | :--- | ---: |
-| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **160** (`160` 公開済み) | `160` |
-| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **144** (`144` 公開済み) | `96` |
-| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **144** (`144` 公開済み) | `57` |
-| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **144** (`144` 公開済み) | `63` |
-| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **160** (`160` 公開済み) | `27` |
-| [**HopperXceed**](https://github.com/wjsghk7664/HopperXceed) | Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) (`sm_90a`) | `MoE + Dense` | **160** (`160` 公開済み) | `63` |
-| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/103a/120a/121a`) | `MoE + Dense` | **160** (`160` 公開済み) | `25` |
-| [**VoltaXceed-Dense**](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta (V100 / Titan V) (`sm_70`) | `Dense/VLM` | **40** (`40` 公開済み) | `40` |
-| [**TuringXceed-Dense**](https://github.com/wjsghk7664/TuringXceed-Dense) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `Dense/VLM` | **40** (`40` 公開済み) | `8` |
-| [**AmpereXceed-Dense**](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `Dense/VLM` | **40** (`40` 公開済み) | `28` |
-| [**AdaXceed-Dense**](https://github.com/wjsghk7664/AdaXceed-Dense) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `Dense/VLM` | **56** (`56` 公開済み) | `10` |
-| [**HopperXceed-Dense**](https://github.com/wjsghk7664/HopperXceed-Dense) | Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) (`sm_90a`) | `Dense/VLM` | **56** (`56` 公開済み) | `8` |
-| [**BlackwellXceed-Dense**](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/103a/120a/121a`) | `Dense/VLM` | **56** (`56` 公開済み) | `22` |
+| [**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) | All NVIDIA GPUs (Volta..Blackwell + Pascal) (`sm_61..sm_121a`) | `MoE + Dense` | **178** (`178` 公開済み) | `178` |
+| [**VoltaXceed**](https://github.com/wjsghk7664/VoltaXceed) | Volta (V100 / Titan V) (`sm_70`) | `MoE + Dense` | **162** (`162` 公開済み) | `98` |
+| [**TuringXceed**](https://github.com/wjsghk7664/TuringXceed) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `MoE + Dense` | **162** (`162` 公開済み) | `61` |
+| [**AmpereXceed**](https://github.com/wjsghk7664/AmpereXceed) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `MoE + Dense` | **162** (`162` 公開済み) | `67` |
+| [**AdaXceed**](https://github.com/wjsghk7664/AdaXceed) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `MoE + Dense` | **178** (`178` 公開済み) | `31` |
+| [**HopperXceed**](https://github.com/wjsghk7664/HopperXceed) | Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) (`sm_90a`) | `MoE + Dense` | **178** (`178` 公開済み) | `70` |
+| [**BlackwellXceed**](https://github.com/wjsghk7664/BlackwellXceed) | Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/103a/120a/121a`) | `MoE + Dense` | **178** (`178` 公開済み) | `32` |
+| [**VoltaXceed-Dense**](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta (V100 / Titan V) (`sm_70`) | `Dense/VLM` | **49** (`49` 公開済み) | `43` |
+| [**TuringXceed-Dense**](https://github.com/wjsghk7664/TuringXceed-Dense) | Turing (Quadro RTX 6000/8000 / 2080 Ti / T4) (`sm_75`) | `Dense/VLM` | **49** (`49` 公開済み) | `11` |
+| [**AmpereXceed-Dense**](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere (A100 / CMP 170HX / RTX 30) (`sm_80/86`) | `Dense/VLM` | **49** (`49` 公開済み) | `31` |
+| [**AdaXceed-Dense**](https://github.com/wjsghk7664/AdaXceed-Dense) | Ada Lovelace (RTX 40 / L40S / RTX 6000 Ada) (`sm_89`) | `Dense/VLM` | **65** (`65` 公開済み) | `13` |
+| [**HopperXceed-Dense**](https://github.com/wjsghk7664/HopperXceed-Dense) | Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) (`sm_90a`) | `Dense/VLM` | **65** (`65` 公開済み) | `14` |
+| [**BlackwellXceed-Dense**](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark) (`sm_100a/103a/120a/121a`) | `Dense/VLM` | **65** (`65` 公開済み) | `28` |
 
-- **コンパニオン量子化ツールチェーン**: [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (FITQ 2.0 (Container v2) 15-code trellis quantizer, verifier & reference evaluator) · [**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) (XQ v4.0 マルチアーキテクチャ トレリス／マイクロスケーリング量子化器 & VTQ 1.0 GGUF v3 コーデック) · [**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) (FITQ 1.0 / FITQ-128 trellis quantizer & verifier) · [**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) (Zero-dependency DeepSeek-V4.1 FITQ Engram table assembler)
+- **コンパニオン量子化ツールチェーン**: [**Morrowmake/fitq**](https://github.com/Morrowmake/fitq) (FITQ 2.0 (Container v2) 15-code trellis quantizer, verifier & reference evaluator) · [**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) (XQ v4.0 multi-architecture trellis/microscaling quantizer & VTQ 1.0 GGUF v3 codec) · [**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) (FITQ 1.0 / FITQ-128 trellis quantizer & verifier) · [**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) (Zero-dependency DeepSeek-V4.1 FITQ Engram table assembler)
 
 ---
 
@@ -171,7 +171,7 @@ Mistral 5 Latent MoE（`mistral5`、95B / 7B 活性 — Preview・Uncensored、`
 <a id="6-qwen4-35b-a3b"></a>
 ## 6. Qwen4-35B-A3B
 
-MoE（`qwen4exp`、35B / 3B 活性 — KO・Uncensored、`FITQ 2.0`・`VTQ`・`FITQ-128`・`FITQ 1.0`・`Q8_0`・`DFlash2`/`DMTP` ドラフター） — **30** (`30` 公開済み).
+MoE（`qwen4exp`、35B / 3B 活性 — Standard・KO・Uncensored、`XQ v4.0`（`VXQ`・`ATXQ`・`BXQ`）・`FITQ 2.0`・`VTQ`・`FITQ-128`・`FITQ 1.0`・`Q8_0`・`DFlash2`/`DMTP` ドラフター） — **39** (`39` 公開済み).
 
 | Hugging Face リポジトリ（`karwin7664`） | バリアント | フォーマット | サイズ (GiB) | 主要・対応 Xceed エンジン |
 | :--- | :--- | :--- | ---: | :--- |
@@ -201,6 +201,15 @@ MoE（`qwen4exp`、35B / 3B 活性 — KO・Uncensored、`FITQ 2.0`・`VTQ`・`F
 | [VX-Qwen4-35B-A3B-Uncensored-VTQ-3.4bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-3.4bpw) | Uncensored | `VTQ 1.0 (GGUF)` | `27.16 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` |
 | [VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw) | Uncensored | `VTQ 1.0 (GGUF)` | `30.30 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` |
 | [VX-Qwen4-35B-A3B-Uncensored-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-Uncensored-VTQ-5.1bpw) | Uncensored | `VTQ 1.0 (GGUF)` | `34.05 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-ATXQ-Mixed-2.35bpw](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-ATXQ-Mixed-2.35bpw) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `21.43 GiB` | ⭐ `CUDAXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` · ✅ `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-ATXQ-T4F](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-ATXQ-T4F) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `29.27 GiB` | ⭐ `CUDAXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` · ✅ `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-ATXQ-Win12G](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-ATXQ-Win12G) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `21.54 GiB` | ⭐ `CUDAXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` · ✅ `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-ATXQ-Win16G](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-ATXQ-Win16G) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `23.71 GiB` | ⭐ `CUDAXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` · ✅ `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-BXQ-MXFP4](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-BXQ-MXFP4) | Uncensored | `XQ v4.0 BXQ-MXFP4 (GGUF)` | `29.80 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed`, `HopperXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-BXQ-MXFP8](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-BXQ-MXFP8) | Uncensored | `XQ v4.0 BXQ-MXFP8 (GGUF)` | `45.43 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed`, `HopperXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-BXQ-NVFP4](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-BXQ-NVFP4) | Uncensored | `XQ v4.0 BXQ-NVFP4 (GGUF)` | `30.74 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed`, `HopperXceed` · ✅ `AdaXceed`, `AmpereXceed`, `TuringXceed`, `VoltaXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-VXQ-Mixed-2.35bpw](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-VXQ-Mixed-2.35bpw) | Uncensored | `XQ v4.0 VXQ (Volta Specialized GGUF)` | `21.43 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` |
+| [XQ-Qwen4-35B-A3B-Uncensored-VXQ-T4F](https://huggingface.co/karwin7664/XQ-Qwen4-35B-A3B-Uncensored-VXQ-T4F) | Uncensored | `XQ v4.0 VXQ (Volta Specialized GGUF)` | `29.27 GiB` | ⭐ `CUDAXceed`, `VoltaXceed` · ✅ `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed` |
 | [Qwen4-35B-A3B-KO-DFlash2-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16) | ドラフター | `Speculative Drafter (DFlash2)` | `0.74 GiB` | ⭐ `CUDAXceed` + 全 6 MoE フォーク |
 | [Qwen4-35B-A3B-KO-DMTP-B16](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-B16) | ドラフター | `Speculative Drafter (DMTP)` | `0.75 GiB` | ⭐ `CUDAXceed` + 全 6 MoE フォーク |
 | [Qwen4-35B-A3B-KO-DMTP-v3](https://huggingface.co/karwin7664/Qwen4-35B-A3B-KO-DMTP-v3) | ドラフター | `Speculative Drafter (DMTP)` | `0.75 GiB` | ⭐ `CUDAXceed` + 全 6 MoE フォーク |
@@ -226,9 +235,9 @@ SWA+Global MoE（`gemma4`、26B / 4B 活性 — Standard・Uncensored・Heretic 
 <a id="8-universal-dense--vlm"></a>
 ## 8. 汎用 Dense & VLM
 
-`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` — `FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard・Uncensored） — **56** (`56` 公開済み).
+`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` — `XQ v4.0`（`VXQ`・`ATXQ`・`BXQ`）、`FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard・Uncensored） — **65** (`65` 公開済み).
 
-### 8.1 Muse-Glimmer-1.5-30B (26)
+### 8.1 Muse-Glimmer-1.5-30B (35)
 
 | Hugging Face リポジトリ（`karwin7664`） | バリアント | フォーマット | サイズ (GiB) | 主要・対応 Xceed エンジン |
 | :--- | :--- | :--- | ---: | :--- |
@@ -258,6 +267,15 @@ SWA+Global MoE（`gemma4`、26B / 4B 活性 — Standard・Uncensored・Heretic 
 | [BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win12G-NVFP4-VTQ) | Uncensored | `NVFP4 + VTQ 1.0 Hybrid (GGUF)` | `21.23 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed-Dense` · ✅ `AdaXceed-Dense`, `HopperXceed-Dense`, `BlackwellXceed`, `AdaXceed`, `HopperXceed` |
 | [BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ](https://huggingface.co/karwin7664/BX-Muse-Glimmer-1.5-30B-Uncensored-Win16G-NVFP4-VTQ) | Uncensored | `NVFP4 + VTQ 1.0 Hybrid (GGUF)` | `17.01 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed-Dense` · ✅ `AdaXceed-Dense`, `HopperXceed-Dense`, `BlackwellXceed`, `AdaXceed`, `HopperXceed` |
 | [VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ](https://huggingface.co/karwin7664/VX-Muse-Glimmer-1.5-30B-Uncensored-VTQ) | Uncensored | `VTQ 1.0 (GGUF)` | `45.27 GiB` | ⭐ `CUDAXceed`, `VoltaXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-ATXQ-Mixed-2.25](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-ATXQ-Mixed-2.25) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `8.59 GiB` | ⭐ `CUDAXceed`, `TuringXceed-Dense`, `AmpereXceed-Dense`, `AdaXceed-Dense`, `HopperXceed-Dense`, `BlackwellXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-ATXQ-Mixed-3.125](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-ATXQ-Mixed-3.125) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `11.15 GiB` | ⭐ `CUDAXceed`, `TuringXceed-Dense`, `AmpereXceed-Dense`, `AdaXceed-Dense`, `HopperXceed-Dense`, `BlackwellXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-ATXQ-T4F](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-ATXQ-T4F) | Uncensored | `XQ v4.0 ATXQ (Turing..Blackwell IMMA GGUF)` | `14.08 GiB` | ⭐ `CUDAXceed`, `TuringXceed-Dense`, `AmpereXceed-Dense`, `AdaXceed-Dense`, `HopperXceed-Dense`, `BlackwellXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-BXQ-MXFP4](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-BXQ-MXFP4) | Uncensored | `XQ v4.0 BXQ-MXFP4 (GGUF)` | `15.13 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed-Dense`, `HopperXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-BXQ-MXFP8](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-BXQ-MXFP8) | Uncensored | `XQ v4.0 BXQ-MXFP8 (GGUF)` | `26.85 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed-Dense`, `HopperXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-BXQ-NVFP4](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-BXQ-NVFP4) | Uncensored | `XQ v4.0 BXQ-NVFP4 (GGUF)` | `14.61 GiB` | ⭐ `CUDAXceed`, `BlackwellXceed-Dense`, `HopperXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-VXQ-Mixed-2.25](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-VXQ-Mixed-2.25) | Uncensored | `XQ v4.0 VXQ (Volta Specialized GGUF)` | `8.59 GiB` | ⭐ `CUDAXceed`, `VoltaXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-VXQ-Mixed-3.125](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-VXQ-Mixed-3.125) | Uncensored | `XQ v4.0 VXQ (Volta Specialized GGUF)` | `11.15 GiB` | ⭐ `CUDAXceed`, `VoltaXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
+| [XQ-Muse-Glimmer-1.5-30B-Uncensored-VXQ-T4F](https://huggingface.co/karwin7664/XQ-Muse-Glimmer-1.5-30B-Uncensored-VXQ-T4F) | Uncensored | `XQ v4.0 VXQ (Volta Specialized GGUF)` | `14.08 GiB` | ⭐ `CUDAXceed`, `VoltaXceed-Dense` · ✅ 全 6 Dense + 6 MoE フォーク |
 
 ### 8.2 Gemma-4-31B-it & G4-MeroMero-31B (11)
 
